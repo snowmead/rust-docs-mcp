@@ -1,12 +1,19 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
-use crate::cache::{CacheError, DocsCache};
+use crate::cache::{CacheError, DEFAULT_LRU_CAPACITY, DocsCache};
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
 use crate::docs_rs::{DocsRsClient, SourceError};
-use crate::domain::{CrateName, CrateVersion, DomainError, ItemPath, VersionSpec};
-use crate::query::{self, IncludeSection, QueryError};
+use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
+use crate::query::{self, IncludeSection, ItemSelector, QueryError};
+use crate::rustdoc::Crate;
+use crate::search::{
+    self, DEFAULT_SEARCH_LIMIT, SearchCache, SearchError, SearchItemsParams, SearchQuery,
+};
+use crate::source::{
+    self, DEFAULT_CONTEXT_LINES, MAX_CONTEXT_LINES, SourceReadError, SourceReader,
+};
 use crate::sources::{self, Source, SourceLoadError};
 use crate::surface;
 use rmcp::ErrorData;
@@ -26,6 +33,9 @@ use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_ro
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Maximum number of item targets accepted in a single batch `get_item` call.
+pub const MAX_BATCH_ITEMS: usize = 25;
 
 /// Errors returned while running the MCP stdio server.
 #[derive(Debug, Error)]
@@ -53,9 +63,18 @@ pub enum ToolError {
     /// Item lookup failed inside the parsed crate.
     #[error(transparent)]
     Query(#[from] QueryError),
+    /// Search parameter validation failed.
+    #[error(transparent)]
+    Search(#[from] SearchError),
+    /// Source file lookup or reading failed.
+    #[error(transparent)]
+    SourceRead(#[from] SourceReadError),
     /// Explicit Git or Path source lookup failed.
     #[error(transparent)]
     SourceLoad(#[from] SourceLoadError),
+    /// Blocking worker task failed.
+    #[error("background task failed: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Wire parameters for the `get_item` tool (shared by MCP and CLI `call`).
@@ -67,10 +86,14 @@ pub struct GetItemParams {
     pub crate_name: String,
     /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`).
     pub version: Option<String>,
-    /// Rust item path (for example `"serde::de::Deserialize"` or `"de::Deserialize"`).
-    pub path: String,
-    /// Sections to include (`"signature"`, `"docs"`, `"methods"`). Defaults to all three.
+    /// Rust item path (for example `"serde::de::Deserialize"`) or item ID (`"75"` / `"#75"`). Mutually exclusive with `items`.
+    pub path: Option<String>,
+    /// Batch of Rust item paths or item IDs to look up in one call (max: `25`). Mutually exclusive with `path`.
+    pub items: Option<Vec<String>>,
+    /// Sections to include (`"signature"`, `"docs"`, `"methods"`, `"source"`). Defaults to `["signature", "docs", "methods"]`.
     pub include: Option<Vec<IncludeSection>>,
+    /// Extra context lines before and after the item when `"source"` is included (default: `3`, max: `50`).
+    pub context_lines: Option<usize>,
     /// Optional explicit source (`registry`, `git`, or `path`) to address cached Git or Path entries.
     #[serde(default)]
     pub source: Option<SourceParam>,
@@ -83,6 +106,7 @@ pub struct GetItemParams {
 #[derive(Clone)]
 pub struct McpServer {
     cache: Arc<DocsCache>,
+    search: Arc<SearchCache>,
     source: DocsRsClient,
     tasks: TaskManager,
     tool_router: ToolRouter<Self>,
@@ -96,28 +120,29 @@ impl McpServer {
         surface::apply_tool_metadata(&mut tool_router);
         Self {
             cache: Arc::new(cache),
+            search: Arc::new(SearchCache::new(DEFAULT_LRU_CAPACITY)),
             source,
             tasks: TaskManager::new(),
             tool_router,
         }
     }
 
-    /// Look up a Rust item by its path in a crates.io crate and return compact Markdown with signature, docs, and methods.
+    /// Look up one or more Rust items by path or item ID and return compact Markdown with signature, docs, methods, and optional source.
     #[tool]
     pub async fn get_item(
         &self,
         Parameters(params): Parameters<GetItemParams>,
     ) -> Result<CallToolResult, String> {
         let rendered = self
-            .resolve_and_render_item(params)
+            .resolve_and_render_items(params)
             .await
             .map_err(|err| err.to_string())?;
-        let link = surface::item_resource_link(
-            &rendered.crate_name,
-            &rendered.version,
-            &rendered.canonical_path,
-        );
-        Ok(surface::markdown_result(rendered.markdown, vec![link]))
+        let links = rendered
+            .canonical_paths
+            .iter()
+            .map(|path| surface::item_resource_link(&rendered.crate_name, &rendered.version, path))
+            .collect();
+        Ok(surface::markdown_result(rendered.markdown, links))
     }
 
     /// Get a compact crate overview with its module tree (`structure`), `features`, direct `deps`, and local dependency `tree`.
@@ -125,8 +150,31 @@ impl McpServer {
     pub async fn crate_overview(
         &self,
         Parameters(params): Parameters<crate::overview::CrateOverviewParams>,
-    ) -> Result<String, String> {
-        crate::overview::crate_overview(&self.cache, &self.source, params).await
+    ) -> Result<surface::StructuredResult<crate::overview::CrateOverviewOutput>, String> {
+        let (text, data) =
+            crate::overview::crate_overview_structured(&self.cache, &self.source, params).await?;
+        Ok(surface::StructuredResult {
+            text,
+            data,
+            links: Vec::new(),
+        })
+    }
+
+    /// Search or browse items in a crate using an in-memory fuzzy/exact index; caches crates.io misses on first use.
+    #[tool]
+    pub async fn search_items(
+        &self,
+        Parameters(params): Parameters<SearchItemsParams>,
+    ) -> Result<surface::StructuredResult<search::SearchOutput>, String> {
+        let (text, data) = self
+            .run_search_structured(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(surface::StructuredResult {
+            text,
+            data,
+            links: Vec::new(),
+        })
     }
 
     /// Cache rustdoc JSON for a crates.io crate, Git repository, or local path (with optional workspace members and Cargo features). Explicit features, Git, and path sources build locally with nightly `cargo rustdoc`, which runs the crate's build code.
@@ -174,14 +222,65 @@ impl McpServer {
     }
 }
 
-struct RenderedItem {
+struct LoadedCrate {
+    name: CrateName,
+    version: CrateVersion,
+    krate: Arc<Crate>,
+}
+
+struct RenderedItems {
     crate_name: CrateName,
     version: CrateVersion,
-    canonical_path: String,
+    canonical_paths: Vec<String>,
     markdown: String,
 }
 
 impl McpServer {
+    /// Executes `search_items` returning a typed [`ToolError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] if input validation, version resolution, fetching,
+    /// caching, parsing, or search fails.
+    pub async fn run_search(&self, params: SearchItemsParams) -> Result<String, ToolError> {
+        self.run_search_structured(params)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    async fn run_search_structured(
+        &self,
+        params: SearchItemsParams,
+    ) -> Result<(String, search::SearchOutput), ToolError> {
+        let loaded = self
+            .load_crate(&params.crate_name, params.version.as_deref(), None, None)
+            .await?;
+        let index = self
+            .search
+            .get_or_build_async(Arc::clone(&loaded.krate), loaded.name.clone())
+            .await?;
+        let results = index.search(&SearchQuery {
+            query: params.query.as_deref(),
+            mode: params.mode.unwrap_or_default(),
+            kind: params.kind,
+            path_filter: params.path.as_deref(),
+            limit: params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+        })?;
+        let text = search::format_results(
+            &loaded.name,
+            &loaded.version,
+            params.query.as_deref(),
+            &results,
+        );
+        let data = search::SearchOutput::from_results(
+            &loaded.name,
+            &loaded.version,
+            params.query.as_deref(),
+            &results,
+        );
+        Ok((text, data))
+    }
+
     /// Executes `get_item` returning a typed [`ToolError`].
     ///
     /// # Errors
@@ -189,7 +288,7 @@ impl McpServer {
     /// Returns [`ToolError`] if input validation, version resolution, fetching,
     /// caching, parsing, or item lookup fails.
     pub async fn lookup_item(&self, params: GetItemParams) -> Result<String, ToolError> {
-        self.resolve_and_render_item(params)
+        self.resolve_and_render_items(params)
             .await
             .map(|rendered| rendered.markdown)
     }
@@ -213,21 +312,99 @@ impl McpServer {
             .await
     }
 
-    async fn resolve_and_render_item(
+    async fn resolve_and_render_items(
         &self,
         params: GetItemParams,
-    ) -> Result<RenderedItem, ToolError> {
-        let crate_name: CrateName = params.crate_name.parse()?;
-        let path: ItemPath = params.path.parse()?;
-        if let Some(m) = params.member.as_deref() {
+    ) -> Result<RenderedItems, ToolError> {
+        let raw_targets = match (params.path, params.items) {
+            (Some(single), None) => vec![single],
+            (None, Some(batch)) if batch.len() > MAX_BATCH_ITEMS => {
+                return Err(QueryError::InvalidTarget {
+                    reason: "batch `items` exceeds maximum of 25 items per call",
+                }
+                .into());
+            }
+            (None, Some(batch)) if !batch.is_empty() => batch,
+            (Some(_), Some(_)) => {
+                return Err(QueryError::InvalidTarget {
+                    reason: "specify either `path` or `items`, not both",
+                }
+                .into());
+            }
+            (None, None | Some(_)) => {
+                return Err(QueryError::InvalidTarget {
+                    reason: "specify `path` or a non-empty `items` list",
+                }
+                .into());
+            }
+        };
+        let is_batch = raw_targets.len() > 1;
+        let mut parsed_targets: Vec<Result<ItemSelector, DomainError>> = raw_targets
+            .iter()
+            .map(|raw| raw.parse::<ItemSelector>())
+            .collect();
+        if !is_batch && parsed_targets[0].is_err() {
+            return Err(parsed_targets.remove(0).unwrap_err().into());
+        }
+        let needs_id_paths = parsed_targets
+            .iter()
+            .any(|res| matches!(res, Ok(ItemSelector::Id(_))));
+
+        let loaded = self
+            .load_crate(
+                &params.crate_name,
+                params.version.as_deref(),
+                params.source,
+                params.member.as_deref(),
+            )
+            .await?;
+
+        let search_index = if needs_id_paths {
+            Some(
+                self.search
+                    .get_or_build_async(Arc::clone(&loaded.krate), loaded.name.clone())
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let sections = params
+            .include
+            .unwrap_or_else(|| IncludeSection::default_set().to_vec());
+        let ctx_lines = params
+            .context_lines
+            .unwrap_or(DEFAULT_CONTEXT_LINES)
+            .min(MAX_CONTEXT_LINES);
+        let cache_root = self.cache.root().to_path_buf();
+
+        tokio::task::spawn_blocking(move || {
+            render_targets_blocking(
+                loaded,
+                search_index.as_deref(),
+                &cache_root,
+                raw_targets,
+                parsed_targets,
+                &sections,
+                ctx_lines,
+            )
+        })
+        .await?
+    }
+
+    async fn load_crate(
+        &self,
+        raw_crate: &str,
+        raw_version: Option<&str>,
+        source: Option<SourceParam>,
+        member: Option<&str>,
+    ) -> Result<LoadedCrate, ToolError> {
+        let name: CrateName = raw_crate.parse()?;
+        if let Some(m) = member {
             crate::cache::validate_member_name(m)?;
         }
-        let explicit = params
-            .source
-            .map(cache_tools::parse_source_param)
-            .transpose()?;
-
-        let (resolved_version, krate) = match explicit {
+        let explicit = source.map(cache_tools::parse_source_param).transpose()?;
+        let (version, krate) = match explicit {
             Some(
                 ref src @ (Source::Git {
                     url: _,
@@ -236,19 +413,15 @@ impl McpServer {
                 }
                 | Source::Path { path: _, name: _ }),
             ) => {
-                let (slot, member, ver) = sources::resolve_cached_source(
-                    &self.cache,
-                    src,
-                    &crate_name,
-                    params.member.as_deref(),
-                )?;
+                let (slot, resolved_member, ver) =
+                    sources::resolve_cached_source(&self.cache, src, &name, member)?;
                 let krate = self
                     .cache
-                    .get_cached_slot(&slot, member.as_deref(), None)
+                    .get_cached_slot(&slot, resolved_member.as_deref(), None)
                     .await
                     .ok_or_else(|| {
                         SourceLoadError::Invalid(format!(
-                            "cached docs not found for `{crate_name}` in requested source; call `cache_crate` first"
+                            "cached docs not found for `{name}` in requested source; call `cache_crate` first"
                         ))
                     })?;
                 (ver, krate)
@@ -270,16 +443,13 @@ impl McpServer {
                 (ver, krate)
             }
             None => {
-                let version: VersionSpec = match params.version.as_deref() {
-                    Some(raw) => raw.parse()?,
-                    None => VersionSpec::Latest,
-                };
-                let ver = self.resolve_version(&crate_name, &version).await?;
+                let spec: VersionSpec = raw_version.map_or(Ok(VersionSpec::Latest), str::parse)?;
+                let ver = self.resolve_version(&name, &spec).await?;
                 let krate = self
                     .cache
-                    .get_or_load(&crate_name, &ver, || async {
+                    .get_or_load(&name, &ver, || async {
                         self.source
-                            .fetch_rustdoc_json(&crate_name, &ver)
+                            .fetch_rustdoc_json(&name, &ver)
                             .await
                             .map_err(ToolError::from)
                     })
@@ -287,24 +457,104 @@ impl McpServer {
                 (ver, krate)
             }
         };
-
-        let resolved_item = query::resolve_item(&krate, &crate_name, &resolved_version, &path)?;
-        let default_sections = IncludeSection::default_set();
-        let sections = params.include.as_deref().unwrap_or(&default_sections);
-        let markdown = query::render_item(
-            &krate,
-            &crate_name,
-            &resolved_version,
-            &resolved_item,
-            sections,
-        );
-        Ok(RenderedItem {
-            crate_name,
-            version: resolved_version,
-            canonical_path: resolved_item.path,
-            markdown,
+        Ok(LoadedCrate {
+            name,
+            version,
+            krate,
         })
     }
+}
+
+fn render_targets_blocking(
+    loaded: LoadedCrate,
+    search_index: Option<&search::SearchIndex>,
+    cache_root: &std::path::Path,
+    raw_targets: Vec<String>,
+    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
+    sections: &[IncludeSection],
+    ctx_lines: usize,
+) -> Result<RenderedItems, ToolError> {
+    let want_source = sections.contains(&IncludeSection::Source);
+    let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
+    let mut reader = want_source.then(|| {
+        let roots = source::candidate_source_roots(cache_root, &loaded.name, &loaded.version);
+        SourceReader::new(roots, loaded.name.clone(), loaded.version.clone())
+    });
+    let id_paths = search_index.map(search::SearchIndex::id_paths);
+
+    let is_batch = raw_targets.len() > 1;
+    let mut blocks = Vec::with_capacity(raw_targets.len());
+    let mut canonical_paths = Vec::with_capacity(raw_targets.len());
+    let mut first_err: Option<ToolError> = None;
+    let mut any_ok = false;
+
+    for (raw, parsed) in raw_targets.into_iter().zip(parsed_targets) {
+        let (label, res): (String, Result<Vec<(String, String)>, ToolError>) = match parsed {
+            Err(err) => (raw, Err(err.into())),
+            Ok(selector) => {
+                let label = selector.to_string();
+                let rendered = query::resolve_selector_all(
+                    &loaded.krate,
+                    &loaded.name,
+                    &loaded.version,
+                    &selector,
+                    id_paths,
+                )
+                .map_err(ToolError::from)
+                .and_then(|resolved_items| {
+                    let mut out = Vec::with_capacity(resolved_items.len());
+                    for resolved in resolved_items {
+                        let mut md = query::render_item(
+                            &loaded.krate,
+                            &loaded.name,
+                            &loaded.version,
+                            &resolved,
+                            sections,
+                        );
+                        if let Some(source_reader) = reader.as_mut() {
+                            match source_reader.read_span(resolved.item.span.as_ref(), ctx_lines) {
+                                Ok(src) => md.push_str(&format!("\n\n{src}")),
+                                Err(err) if source_only => return Err(err.into()),
+                                Err(err) => md.push_str(&format!(
+                                    "\n\n## Source\n\n*Source unavailable: {err}*"
+                                )),
+                            }
+                        }
+                        out.push((resolved.path, md));
+                    }
+                    Ok(out)
+                });
+                (label, rendered)
+            }
+        };
+        match res {
+            Ok(items) => {
+                any_ok = true;
+                for (path, md) in items {
+                    if !canonical_paths.contains(&path) {
+                        canonical_paths.push(path);
+                    }
+                    blocks.push(md);
+                }
+            }
+            Err(err) if !is_batch => return Err(err),
+            Err(err) => {
+                blocks.push(format!("# {label}\n\n*Error: {err}*"));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if !any_ok && let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(RenderedItems {
+        crate_name: loaded.name,
+        version: loaded.version,
+        canonical_paths,
+        markdown: blocks.join("\n\n---\n\n"),
+    })
 }
 
 #[tool_handler(router = self.tool_router)]

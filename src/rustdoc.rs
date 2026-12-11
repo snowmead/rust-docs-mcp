@@ -44,10 +44,50 @@ pub enum RustdocError {
 }
 
 /// An opaque rustdoc item identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(transparent)]
 pub struct ItemId {
     raw: u32,
+}
+
+impl ItemId {
+    /// Creates an [`ItemId`] from its numeric rustdoc identifier.
+    pub const fn new(raw: u32) -> Self {
+        Self { raw }
+    }
+
+    /// Returns the numeric rustdoc identifier.
+    pub const fn as_u32(self) -> u32 {
+        self.raw
+    }
+}
+
+impl fmt::Display for ItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.raw)
+    }
+}
+
+/// Source file location of an item in rustdoc JSON.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Span {
+    /// Source file path recorded by rustdoc (crate-relative for local items).
+    pub filename: String,
+    begin: [usize; 2],
+    end: [usize; 2],
+}
+
+impl Span {
+    /// Returns the 1-based starting line number.
+    pub const fn start_line(&self) -> usize {
+        self.begin[0]
+    }
+
+    /// Returns the 1-based ending line number.
+    pub const fn end_line(&self) -> usize {
+        self.end[0]
+    }
 }
 
 /// Wrapper that absorbs unrecognized future rustdoc enum variants as [`Lenient::Unknown`].
@@ -105,6 +145,8 @@ pub struct Item {
     pub id: ItemId,
     /// Item name (`None` for impls and `use` imports).
     pub name: Option<String>,
+    /// Source location of this item, when available.
+    pub span: Option<Span>,
     /// Visibility modifier.
     #[serde(default)]
     pub(crate) visibility: Lenient<Visibility>,
@@ -183,6 +225,26 @@ pub(crate) enum ItemKind {
 }
 
 impl ItemKind {
+    /// Returns direct named child items (trait items, enum variants, plain struct/union fields).
+    pub(crate) fn child_items(&self) -> &[ItemId] {
+        if let Self::Trait(tr) = self {
+            &tr.items
+        } else if let Self::Enum(en) = self {
+            &en.variants
+        } else if let Self::Struct(st) = self
+            && let Lenient::Known(StructKind::Plain {
+                fields,
+                has_stripped_fields: _,
+            }) = &st.kind
+        {
+            fields
+        } else if let Self::Union(un) = self {
+            &un.fields
+        } else {
+            &[]
+        }
+    }
+
     pub(crate) fn impls(&self) -> &[ItemId] {
         match self {
             Self::Struct(st) => &st.impls,

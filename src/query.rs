@@ -2,7 +2,7 @@
 //!
 //! [`Crate`]: crate::rustdoc::Crate
 
-use crate::domain::{CrateName, CrateVersion, ItemPath};
+use crate::domain::{CrateName, CrateVersion, DomainError, ItemPath};
 use crate::rustdoc::{
     Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, FunctionHeader,
     FunctionSignature, GenericArg, GenericArgs, GenericBound, GenericParam, GenericParamKind,
@@ -12,11 +12,12 @@ use crate::rustdoc::{
 };
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Write as _};
+use std::str::FromStr;
 use thiserror::Error;
 
-/// Sections that [`render_item`] can include in its Markdown output.
+/// Sections that [`render_item`] and `get_item` can include in Markdown output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +28,8 @@ pub enum IncludeSection {
     Docs,
     /// Inherent methods, trait associated items, and notable trait implementations.
     Methods,
+    /// Source file snippet around the item's span with surrounding context lines.
+    Source,
 }
 
 impl IncludeSection {
@@ -36,18 +39,61 @@ impl IncludeSection {
     }
 }
 
+/// Identifies an item inside a crate by either numeric rustdoc [`ItemId`] or [`ItemPath`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemSelector {
+    /// Lookup by numeric rustdoc item ID.
+    Id(ItemId),
+    /// Lookup by Rust item path.
+    Path(ItemPath),
+}
+
+impl FromStr for ItemSelector {
+    type Err = DomainError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let trimmed = input.trim();
+        let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let raw = digits
+                .parse::<u32>()
+                .map_err(|_| DomainError::InvalidItemPath {
+                    input: input.to_owned(),
+                    reason: "item ID must fit in u32",
+                })?;
+            return Ok(Self::Id(ItemId::new(raw)));
+        }
+        Ok(Self::Path(trimmed.parse()?))
+    }
+}
+
+impl fmt::Display for ItemSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(id) => write!(f, "#{id}"),
+            Self::Path(path) => write!(f, "{path}"),
+        }
+    }
+}
+
 /// Errors produced when looking up an item in a parsed [`Crate`].
 #[derive(Debug, Error)]
 pub enum QueryError {
-    /// No item in the crate matched the requested path.
-    #[error("item `{path}` not found in crate `{crate_name}` {version}")]
+    /// No item in the crate matched the requested path or ID.
+    #[error("item `{selector}` not found in crate `{crate_name}` {version}")]
     ItemNotFound {
         /// Requested crate name.
         crate_name: CrateName,
         /// Resolved crate version.
         version: CrateVersion,
-        /// Requested item path.
-        path: ItemPath,
+        /// Requested item path or ID.
+        selector: ItemSelector,
+    },
+    /// Caller provided neither `path` nor `items`, both at once, or an empty `items` list.
+    #[error("{reason}")]
+    InvalidTarget {
+        /// Explanation of the invalid target selection.
+        reason: &'static str,
     },
 }
 
@@ -57,6 +103,105 @@ pub struct ResolvedItem<'a> {
     pub item: &'a Item,
     /// Canonical `::`-joined path of the item.
     pub path: String,
+}
+
+/// Resolves either a Rust [`ItemPath`] or a numeric [`ItemId`] inside `krate`,
+/// returning all matching items (for example, both a method and a same-named field).
+///
+/// When `id_paths` is supplied (typically from [`crate::search::SearchIndex::id_paths`]),
+/// numeric ID lookups reuse its O(1) public path mapping instead of falling back to
+/// private `krate.paths` or scanning owners.
+///
+/// # Errors
+///
+/// Returns [`QueryError::ItemNotFound`] if no item matches.
+pub fn resolve_selector_all<'a>(
+    krate: &'a Crate,
+    crate_name: &CrateName,
+    version: &CrateVersion,
+    selector: &ItemSelector,
+    id_paths: Option<&HashMap<ItemId, String>>,
+) -> Result<Vec<ResolvedItem<'a>>, QueryError> {
+    match selector {
+        ItemSelector::Id(id) => {
+            let item = krate
+                .index
+                .get(id)
+                .ok_or_else(|| QueryError::ItemNotFound {
+                    crate_name: crate_name.clone(),
+                    version: version.clone(),
+                    selector: ItemSelector::Id(*id),
+                })?;
+            let path = id_paths
+                .and_then(|paths| paths.get(id).cloned())
+                .unwrap_or_else(|| canonical_path_for_id(krate, item, id_paths));
+            Ok(vec![ResolvedItem { item, path }])
+        }
+        ItemSelector::Path(path) => resolve_item_all(krate, crate_name, version, path),
+    }
+}
+
+/// Resolves either a Rust [`ItemPath`] or a numeric [`ItemId`] inside `krate`.
+///
+/// # Errors
+///
+/// Returns [`QueryError::ItemNotFound`] if no item matches.
+pub fn resolve_selector<'a>(
+    krate: &'a Crate,
+    crate_name: &CrateName,
+    version: &CrateVersion,
+    selector: &ItemSelector,
+) -> Result<ResolvedItem<'a>, QueryError> {
+    resolve_selector_all(krate, crate_name, version, selector, None)
+        .map(|mut items| items.remove(0))
+}
+
+/// Resolves `item_path` inside `krate`, returning all matching items when a type
+/// exposes both an associated method and a field under the same name.
+///
+/// # Errors
+///
+/// Returns [`QueryError::ItemNotFound`] if no item matches the path.
+pub fn resolve_item_all<'a>(
+    krate: &'a Crate,
+    crate_name: &CrateName,
+    version: &CrateVersion,
+    item_path: &ItemPath,
+) -> Result<Vec<ResolvedItem<'a>>, QueryError> {
+    let root_ident = krate
+        .index
+        .get(&krate.root)
+        .and_then(|item| item.name.as_deref())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate_name.lib_ident());
+
+    let candidate = normalize_path(&root_ident, crate_name, item_path);
+    if let Some(found) = lookup_exact(krate, &candidate) {
+        return Ok(vec![found]);
+    }
+
+    if let Some((assoc_name, parent_segments)) = candidate.split_last()
+        && !parent_segments.is_empty()
+        && let Some(parent) = lookup_exact(krate, parent_segments)
+    {
+        let members = find_associated_items(krate, parent.item, assoc_name);
+        if !members.is_empty() {
+            let path = format!("{}::{assoc_name}", parent.path);
+            return Ok(members
+                .into_iter()
+                .map(|item| ResolvedItem {
+                    item,
+                    path: path.clone(),
+                })
+                .collect());
+        }
+    }
+
+    Err(QueryError::ItemNotFound {
+        crate_name: crate_name.clone(),
+        version: version.clone(),
+        selector: ItemSelector::Path(item_path.clone()),
+    })
 }
 
 /// Resolves `item_path` inside `krate`, supporting canonical paths, re-exports,
@@ -71,34 +216,7 @@ pub fn resolve_item<'a>(
     version: &CrateVersion,
     item_path: &ItemPath,
 ) -> Result<ResolvedItem<'a>, QueryError> {
-    let root_ident = krate
-        .index
-        .get(&krate.root)
-        .and_then(|item| item.name.as_deref())
-        .map(str::to_owned)
-        .unwrap_or_else(|| crate_name.lib_ident());
-
-    let candidate = normalize_path(&root_ident, crate_name, item_path);
-    if let Some(found) = lookup_exact(krate, &candidate) {
-        return Ok(found);
-    }
-
-    if let Some((assoc_name, parent_segments)) = candidate.split_last()
-        && !parent_segments.is_empty()
-        && let Some(parent) = lookup_exact(krate, parent_segments)
-        && let Some(member) = find_associated_item(krate, parent.item, assoc_name)
-    {
-        return Ok(ResolvedItem {
-            item: member,
-            path: format!("{}::{assoc_name}", parent.path),
-        });
-    }
-
-    Err(QueryError::ItemNotFound {
-        crate_name: crate_name.clone(),
-        version: version.clone(),
-        path: item_path.clone(),
-    })
+    resolve_item_all(krate, crate_name, version, item_path).map(|mut items| items.remove(0))
 }
 
 /// Renders a resolved item into compact Markdown according to `include`.
@@ -157,22 +275,32 @@ fn normalize_path(root_ident: &str, crate_name: &CrateName, item_path: &ItemPath
 }
 
 fn lookup_exact<'a>(krate: &'a Crate, segments: &[String]) -> Option<ResolvedItem<'a>> {
-    let mut best: Option<ResolvedItem<'a>> = None;
+    let mut best: Option<(bool, ItemId, ResolvedItem<'a>)> = None;
     for (id, summary) in &krate.paths {
         if summary.path.as_slice() == segments
             && let Some(item) = krate.index.get(id)
         {
-            let found = ResolvedItem {
-                item,
-                path: summary.path.join("::"),
+            let is_non_local = summary.crate_id != LOCAL_CRATE_ID;
+            let replace = match &best {
+                None => true,
+                Some((best_non_local, best_id, _)) => {
+                    (is_non_local, *id) < (*best_non_local, *best_id)
+                }
             };
-            if summary.crate_id == LOCAL_CRATE_ID {
-                return Some(found);
+            if replace {
+                best = Some((
+                    is_non_local,
+                    *id,
+                    ResolvedItem {
+                        item,
+                        path: summary.path.join("::"),
+                    },
+                ));
             }
-            best = Some(found);
         }
     }
-    best.or_else(|| walk_module_path(krate, segments))
+    best.map(|(_, _, found)| found)
+        .or_else(|| walk_module_path(krate, segments))
 }
 
 fn walk_module_path<'a>(krate: &'a Crate, segments: &[String]) -> Option<ResolvedItem<'a>> {
@@ -288,41 +416,120 @@ fn find_module_child<'a>(
 }
 
 fn find_named<'a>(krate: &'a Crate, ids: &[ItemId], name: &str) -> Option<&'a Item> {
+    find_all_named(krate, ids, name).next()
+}
+
+fn find_all_named<'a, 'b>(
+    krate: &'a Crate,
+    ids: &'b [ItemId],
+    name: &'b str,
+) -> impl Iterator<Item = &'a Item> + use<'a, 'b> {
     ids.iter()
         .filter_map(|id| krate.index.get(id))
-        .find(|item| item.name.as_deref() == Some(name))
+        .filter(move |item| item.name.as_deref() == Some(name))
 }
 
-fn find_associated_item<'a>(krate: &'a Crate, parent: &'a Item, name: &str) -> Option<&'a Item> {
-    if let ItemKind::Trait(tr) = &parent.inner {
-        return find_named(krate, &tr.items, name);
+fn canonical_path_for_id(
+    krate: &Crate,
+    item: &Item,
+    id_paths: Option<&HashMap<ItemId, String>>,
+) -> String {
+    if let Some(public_path) = id_paths.and_then(|paths| paths.get(&item.id)) {
+        return public_path.clone();
     }
-    if let ItemKind::Enum(en) = &parent.inner
-        && let Some(variant) = find_named(krate, &en.variants, name)
+    if let Some(summary) = krate.paths.get(&item.id)
+        && !summary.path.is_empty()
     {
-        return Some(variant);
+        return summary.path.join("::");
     }
-    find_in_impls(krate, parent.inner.impls(), name)
+    let name = item
+        .name
+        .as_deref()
+        .or(if let ItemKind::Use(imp) = &item.inner {
+            Some(imp.name.as_str())
+        } else {
+            None
+        });
+    if let Some(name) = name {
+        let mut best_owner: Option<(u8, String, ItemId)> = None;
+        for (owner_id, owner) in &krate.index {
+            let direct = owner.inner.child_items().contains(&item.id)
+                || matches!(&owner.inner, ItemKind::Module(m) if m.items.contains(&item.id));
+            let mut impl_rank: Option<u8> = None;
+            if !direct {
+                for imp_id in owner.inner.impls() {
+                    if let Some(i) = krate.index.get(imp_id)
+                        && let ItemKind::Impl(imp) = &i.inner
+                        && imp.items.contains(&item.id)
+                    {
+                        let r = u8::from(imp.trait_path.is_some());
+                        impl_rank = Some(impl_rank.map_or(r, |prev| prev.min(r)));
+                    }
+                }
+            }
+            let Some(rank) = (if direct { Some(0u8) } else { impl_rank }) else {
+                continue;
+            };
+            let owner_path = id_paths
+                .and_then(|paths| paths.get(owner_id).cloned())
+                .or_else(|| {
+                    krate
+                        .paths
+                        .get(owner_id)
+                        .filter(|p| !p.path.is_empty())
+                        .map(|p| p.path.join("::"))
+                });
+            let Some(owner_path) = owner_path else {
+                continue;
+            };
+            let replace = match &best_owner {
+                None => true,
+                Some((best_rank, best_path, best_id)) => {
+                    (rank, owner_path.as_str(), *owner_id)
+                        < (*best_rank, best_path.as_str(), *best_id)
+                }
+            };
+            if replace {
+                best_owner = Some((rank, owner_path, *owner_id));
+            }
+        }
+        if let Some((_, owner_path, _)) = best_owner {
+            return format!("{owner_path}::{name}");
+        }
+        return name.to_owned();
+    }
+    format!("#{}", item.id)
 }
 
-fn find_in_impls<'a>(krate: &'a Crate, impl_ids: &[ItemId], name: &str) -> Option<&'a Item> {
+fn find_associated_items<'a>(krate: &'a Crate, parent: &'a Item, name: &str) -> Vec<&'a Item> {
+    let mut matches = Vec::new();
+    let mut seen = HashSet::new();
     for inherent_only in [true, false] {
-        for impl_id in impl_ids {
+        for impl_id in parent.inner.impls() {
             let Some(impl_item) = krate.index.get(impl_id) else {
                 continue;
             };
             let ItemKind::Impl(imp) = &impl_item.inner else {
                 continue;
             };
-            if inherent_only && imp.trait_path.is_some() {
+            if (inherent_only && imp.trait_path.is_some())
+                || (!inherent_only && imp.trait_path.is_none())
+            {
                 continue;
             }
-            if let Some(found) = find_named(krate, &imp.items, name) {
-                return Some(found);
+            for found in find_all_named(krate, &imp.items, name) {
+                if seen.insert(found.id) {
+                    matches.push(found);
+                }
             }
         }
     }
-    None
+    for found in find_all_named(krate, parent.inner.child_items(), name) {
+        if seen.insert(found.id) {
+            matches.push(found);
+        }
+    }
+    matches
 }
 
 fn render_methods_section(krate: &Crate, item: &Item, out: &mut String) {

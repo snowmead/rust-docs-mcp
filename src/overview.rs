@@ -61,6 +61,29 @@ pub struct CrateOverviewParams {
     pub member: Option<String>,
 }
 
+/// Structured JSON output payload for the `crate_overview` MCP tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct CrateOverviewOutput {
+    /// Crate name.
+    #[serde(rename = "crate")]
+    pub crate_name: String,
+    /// Resolved crate version.
+    pub version: String,
+    /// Indented module, item, and impl tree when `structure` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<String>,
+    /// Cargo features summary when `features` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<String>,
+    /// Direct dependencies summary when `deps` was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<String>,
+    /// Transitive dependency tree when `tree` was requested and local source was available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+}
+
 /// Builds a compact Markdown overview for a crate according to `params`.
 ///
 /// # Errors
@@ -72,6 +95,22 @@ pub async fn crate_overview(
     source: &DocsRsClient,
     params: CrateOverviewParams,
 ) -> Result<String, String> {
+    crate_overview_structured(cache, source, params)
+        .await
+        .map(|(markdown, _)| markdown)
+}
+
+/// Builds both compact Markdown and structured [`CrateOverviewOutput`] for `params`.
+///
+/// # Errors
+///
+/// Returns an error message if input validation, version resolution, rustdoc
+/// loading, focus lookup, or metadata retrieval fails.
+pub async fn crate_overview_structured(
+    cache: &DocsCache,
+    source: &DocsRsClient,
+    params: CrateOverviewParams,
+) -> Result<(String, CrateOverviewOutput), String> {
     let name: CrateName = params.crate_name.parse().map_err(err)?;
     if let Some(m) = params.member.as_deref() {
         cache::validate_member_name(m).map_err(err)?;
@@ -148,6 +187,10 @@ pub async fn crate_overview(
     ];
     let sections = params.sections.as_deref().unwrap_or(&defaults);
     let mut out = format!("# {name} {ver}\n");
+    let mut structure_out = None;
+    let mut features_out = None;
+    let mut deps_out = None;
+    let mut tree_out = None;
 
     if sections.contains(&OverviewSection::Structure) {
         let krate = if is_registry {
@@ -172,6 +215,7 @@ pub async fn crate_overview(
         };
         let tree = render_structure(&krate, &name, &ver, focus.as_ref(), params.max_depth)?;
         let _ = writeln!(out, "\n## Structure\n\n```text\n{tree}\n```");
+        structure_out = Some(tree);
     }
 
     if sections
@@ -181,9 +225,11 @@ pub async fn crate_overview(
         let meta = load_metadata(cache, &slot, &name, &ver, is_registry).await?;
         if sections.contains(&OverviewSection::Features) {
             let _ = writeln!(out, "\n## Features\n\n{}", meta.features);
+            features_out = Some(meta.features);
         }
         if sections.contains(&OverviewSection::Deps) {
             let _ = writeln!(out, "\n## Dependencies\n\n{}", meta.deps);
+            deps_out = Some(meta.deps);
         }
         if sections.contains(&OverviewSection::Tree) {
             let body = meta.tree.as_deref().map_or_else(
@@ -191,9 +237,18 @@ pub async fn crate_overview(
                 |t| format!("```text\n{t}\n```"),
             );
             let _ = writeln!(out, "\n## Dependency Tree\n\n{body}");
+            tree_out = meta.tree;
         }
     }
-    Ok(out.trim_end().to_owned())
+    let data = CrateOverviewOutput {
+        crate_name: name.as_str().to_owned(),
+        version: ver.to_string(),
+        structure: structure_out,
+        features: features_out,
+        deps: deps_out,
+        tree: tree_out,
+    };
+    Ok((out.trim_end().to_owned(), data))
 }
 
 /// Renders the indented module, item, and impl tree for `krate`.

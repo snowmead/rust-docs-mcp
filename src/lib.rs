@@ -10,5 +10,7 @@ pub mod mcp;
 pub mod overview;
 pub mod query;
 pub mod rustdoc;
+pub mod search;
+pub mod source;
 pub mod sources;
 pub mod surface;

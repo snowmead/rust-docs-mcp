@@ -1095,8 +1095,10 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
         .lookup_item(GetItemParams {
             crate_name: "git-ref-demo".into(),
             version: None,
-            path: "git_ref_demo::second_commit_fn".into(),
+            path: Some("git_ref_demo::second_commit_fn".into()),
+            items: None,
             include: None,
+            context_lines: None,
             source: Some(SourceParam::Git {
                 url: url.clone(),
                 branch: Some("main".into()),
@@ -1115,8 +1117,10 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
         .lookup_item(GetItemParams {
             crate_name: "git-ref-demo".into(),
             version: None,
-            path: "git_ref_demo::first_commit_fn".into(),
+            path: Some("git_ref_demo::first_commit_fn".into()),
+            items: None,
             include: None,
+            context_lines: None,
             source: Some(SourceParam::Git {
                 url,
                 branch: None,
@@ -1368,8 +1372,10 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
         .lookup_item(GetItemParams {
             crate_name: "same-crate".into(),
             version: None,
-            path: "same_crate::only_in_a".into(),
+            path: Some("same_crate::only_in_a".into()),
+            items: None,
             include: None,
+            context_lines: None,
             source: Some(SourceParam::Path {
                 path: dir_a.to_string_lossy().into_owned(),
                 crate_name: None,
@@ -1443,8 +1449,10 @@ async fn member_validation_rejects_traversal_and_absolute_paths() {
             .lookup_item(GetItemParams {
                 crate_name: "member-check".into(),
                 version: None,
-                path: "default_handler".into(),
+                path: Some("default_handler".into()),
+                items: None,
                 include: None,
+                context_lines: None,
                 source: Some(SourceParam::Path {
                     path: src_dir.path().to_string_lossy().into_owned(),
                     crate_name: None,
