@@ -1,0 +1,133 @@
+//! Cache atomicity, per-crate lock deduplication, and in-memory LRU tests.
+
+use rust_docs_mcp::cache::{CacheError, DocsCache, write_atomic};
+use rust_docs_mcp::domain::{CrateName, CrateVersion};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+
+const ITOA_V61: &[u8] = include_bytes!("fixtures/itoa-1.0.19-v61.json.zst");
+const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rust-docs-mcp-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn write_atomic_never_exposes_partial_contents_or_leaks_temp_files() {
+    let dir = TestDir::new("atomic");
+    let target = dir.path.join("nested").join("docs.json");
+
+    let payload_a = "A".repeat(64 * 1024);
+    let payload_b = "B".repeat(64 * 1024);
+    write_atomic(&target, payload_a.as_bytes()).unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_done = Arc::clone(&done);
+    let reader_target = target.clone();
+    let expected_a = payload_a.clone();
+    let expected_b = payload_b.clone();
+
+    let reader = thread::spawn(move || {
+        while !reader_done.load(Ordering::Relaxed) {
+            let bytes = fs::read(&reader_target).expect("target file must always exist");
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(
+                text == expected_a || text == expected_b,
+                "observed torn write of length {}",
+                text.len()
+            );
+        }
+    });
+
+    for round in 0..40 {
+        let body = if round % 2 == 0 {
+            payload_b.as_bytes()
+        } else {
+            payload_a.as_bytes()
+        };
+        write_atomic(&target, body).unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+
+    // Verify no sibling temp files remain.
+    let entries: Vec<String> = fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["docs.json".to_owned()]);
+}
+
+#[tokio::test]
+async fn per_crate_lock_deduplicates_concurrent_fetches_and_persists_to_disk() {
+    let dir = TestDir::new("dedup");
+    let cache = Arc::new(DocsCache::with_capacity(dir.path.clone(), 1));
+    let name: CrateName = "itoa".parse().unwrap();
+    let version = CrateVersion::new("1.0.19".parse().unwrap());
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let cache = Arc::clone(&cache);
+        let name = name.clone();
+        let version = version.clone();
+        let fetch_count = Arc::clone(&fetch_count);
+        handles.push(tokio::spawn(async move {
+            cache
+                .get_or_load::<CacheError, _, _>(&name, &version, || async move {
+                    fetch_count.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    Ok(ITOA_V61.to_vec())
+                })
+                .await
+        }));
+    }
+
+    for handle in handles {
+        let krate = handle.await.unwrap().unwrap();
+        assert_eq!(krate.format_version, 61);
+    }
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+    assert!(cache.crate_json_path(&name, &version).is_file());
+
+    // Evict `itoa` from the 1-slot LRU by loading `semver`, then confirm `itoa`
+    // reloads from disk without calling `fetch`.
+    let semver_name: CrateName = "semver".parse().unwrap();
+    let semver_ver = CrateVersion::new("1.0.28".parse().unwrap());
+    cache
+        .get_or_load::<CacheError, _, _>(&semver_name, &semver_ver, || async {
+            Ok(SEMVER_V61.to_vec())
+        })
+        .await
+        .unwrap();
+
+    let reloaded = cache
+        .get_or_load::<CacheError, _, _>(&name, &version, || async {
+            panic!("should have hit on-disk cache after LRU eviction");
+        })
+        .await
+        .unwrap();
+    assert_eq!(reloaded.format_version, 61);
+}

@@ -1,56 +1,42 @@
+# Standalone package; prevents nested git worktrees from inheriting an ancestor workspace.
 [workspace]
-members = ["rust-docs-mcp", "cargo-modules"]
-resolver = "2"
-exclude = ["cargo-modules/tests/projects/**"]
 
-[patch.crates-io]
-# See patches/ra_ap_project_model/README.md for why this vendored crate exists.
-ra_ap_project_model = { path = "patches/ra_ap_project_model" }
+[package]
+name = "rust-docs-mcp"
+version = "1.0.0-dev"
+edition = "2024"
+rust-version = "1.100"
+authors = ["Michael Assaf <michael@snowmead.com>"]
+description = "MCP server providing Rust crate documentation from docs.rs rustdoc JSON"
+license = "MIT"
+documentation = "https://docs.rs/rust-docs-mcp"
+repository = "https://github.com/snowmead/rust-docs-mcp"
+readme = "README.md"
+keywords = ["mcp", "rust", "documentation", "rustdoc", "docs-rs"]
+categories = ["development-tools", "command-line-utilities"]
 
-# Profile configuration for the workspace
-[profile.dev-opt]
-inherits = "dev"
-opt-level = 2
-debug = true
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+etcetera = "0.11"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rmcp = { version = "3.13", default-features = false, features = ["server", "macros", "transport-io"] }
+ruzstd = "0.9"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "io-std", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] }
 
-[profile.dev.package."ra_ap_base_db"]
-inherits = "dev-opt"
+[lints.rust]
+unreachable_pub = "warn"
+missing_docs = "warn"
+raw_borrows_via_references = "warn"
 
-[profile.dev.package."ra_ap_cfg"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_hir"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_hir_def"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_hir_ty"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_ide"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_ide_db"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_load-cargo"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_paths"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_proc_macro_api"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_project_model"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_syntax"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_text_edit"]
-inherits = "dev-opt"
-
-[profile.dev.package."ra_ap_vfs"]
-inherits = "dev-opt"
+[lints.clippy]
+definition_in_module_root = "warn"
+inline_modules = "warn"
+mod_module_files = "warn"
+rest_pattern_accessible_field = "warn"
+unnecessary_rest_pattern = "warn"
