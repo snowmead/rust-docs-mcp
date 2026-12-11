@@ -7,3 +7,5 @@ pub mod domain;
 pub mod mcp;
 pub mod query;
 pub mod rustdoc;
+pub mod search;
+pub mod source;

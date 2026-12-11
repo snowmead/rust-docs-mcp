@@ -3,6 +3,7 @@
 use crate::cache::{self, CacheError, DEFAULT_LRU_CAPACITY, DocsCache};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::mcp::{self, GetItemParams, McpError, McpServer};
+use crate::search::SearchItemsParams;
 use clap::{Parser, Subcommand, ValueEnum};
 use rmcp::handler::server::wrapper::Parameters;
 use std::path::PathBuf;
@@ -65,9 +66,12 @@ pub enum Command {
 /// Tools available via `rust-docs-mcp call <tool>`.
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ToolName {
-    /// Look up a Rust item by path (`get_item` or `get-item`).
+    /// Look up one or more Rust items by path or ID (`get_item` or `get-item`).
     #[value(name = "get_item", alias = "get-item")]
     GetItem,
+    /// Search or browse items in a crate (`search_items` or `search-items`).
+    #[value(name = "search_items", alias = "search-items")]
+    SearchItems,
 }
 
 /// Executes the parsed CLI command.
@@ -111,6 +115,13 @@ async fn dispatch_call(
             let params: GetItemParams = serde_json::from_str(params_json)?;
             server
                 .get_item(Parameters(params))
+                .await
+                .map_err(CliError::Tool)
+        }
+        ToolName::SearchItems => {
+            let params: SearchItemsParams = serde_json::from_str(params_json)?;
+            server
+                .search_items(Parameters(params))
                 .await
                 .map_err(CliError::Tool)
         }
