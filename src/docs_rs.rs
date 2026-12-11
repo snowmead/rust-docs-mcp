@@ -47,7 +47,7 @@ pub enum SourceError {
         limit_bytes: u64,
     },
     /// Crate was not found in the crates.io sparse index.
-    #[error("crate `{crate_name}` was not found on crates.io")]
+    #[error("crate `{crate_name}` was not found on crates.io{}", hyphen_hint(.crate_name))]
     CrateNotFound {
         /// Missing crate name.
         crate_name: CrateName,
@@ -300,6 +300,20 @@ pub(crate) fn resolve_from_index_lines(
         })
 }
 
+/// Suggests the `-` spelling for a missing crate name that contains `_`.
+///
+/// A Rust path spells a package's `-` as `_`, but the sparse index knows only the package name.
+fn hyphen_hint(name: &CrateName) -> String {
+    if name.as_str().contains('_') {
+        format!(
+            "; package names often use `-` where Rust paths use `_`: try `{}`",
+            name.as_str().replace('_', "-")
+        )
+    } else {
+        String::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +323,18 @@ mod tests {
 {"vers":"1.0.220","yanked":true}
 {"vers":"1.1.0-alpha.1","yanked":false}
 "#;
+
+    #[test]
+    fn missing_crate_with_underscores_suggests_the_hyphen_spelling() {
+        let err = SourceError::CrateNotFound {
+            crate_name: "tower_http".parse().unwrap(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "crate `tower_http` was not found on crates.io; \
+             package names often use `-` where Rust paths use `_`: try `tower-http`"
+        );
+    }
 
     #[test]
     fn resolves_latest_skipping_yanked_and_prerelease() {

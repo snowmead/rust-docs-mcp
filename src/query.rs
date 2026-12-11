@@ -80,7 +80,7 @@ impl fmt::Display for ItemSelector {
 #[derive(Debug, Error)]
 pub enum QueryError {
     /// No item in the crate matched the requested path or ID.
-    #[error("item `{selector}` not found in crate `{crate_name}` {version}")]
+    #[error("item `{selector}` not found in crate `{crate_name}` {version}{reexports}")]
     ItemNotFound {
         /// Requested crate name.
         crate_name: CrateName,
@@ -88,6 +88,8 @@ pub enum QueryError {
         version: CrateVersion,
         /// Requested item path or ID.
         selector: ItemSelector,
+        /// Other crates where the item may live.
+        reexports: GlobReexports,
     },
     /// Caller provided neither `path` nor `items`, both at once, or an empty `items` list.
     #[error("{reason}")]
@@ -95,6 +97,66 @@ pub enum QueryError {
         /// Explanation of the invalid target selection.
         reason: &'static str,
     },
+}
+
+/// Sources of the glob re-exports from other crates (`pub use other::*`) in one module.
+///
+/// Rustdoc JSON does not inline their items, so a failed path lookup names them.
+#[derive(Debug, Default)]
+pub struct GlobReexports {
+    sources: Vec<String>,
+}
+
+impl GlobReexports {
+    /// Collects the external glob re-exports of the module where `segments` stops resolving.
+    ///
+    /// A path that stops inside a type or other non-module item gets none: its members are local.
+    fn nearest(krate: &Crate, segments: &[String]) -> Self {
+        let Some(mut current) = krate.index.get(&krate.root) else {
+            return Self::default();
+        };
+        for seg in segments.iter().skip(1) {
+            let ItemKind::Module(module) = &current.inner else {
+                break;
+            };
+            let mut visited = HashSet::from([current.id]);
+            if let Some(child) = find_module_child(krate, module, seg, &mut visited) {
+                current = child;
+                continue;
+            }
+            let sources = module
+                .items
+                .iter()
+                .filter_map(|id| krate.index.get(id))
+                .filter_map(|item| {
+                    if let ItemKind::Use(import) = &item.inner
+                        && import.is_glob
+                        && import.id.is_none_or(|id| !krate.index.contains_key(&id))
+                    {
+                        Some(import.source.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            return Self { sources };
+        }
+        Self::default()
+    }
+}
+
+impl fmt::Display for GlobReexports {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.sources.is_empty() {
+            return Ok(());
+        }
+        let globs: Vec<String> = self.sources.iter().map(|s| format!("`{s}::*`")).collect();
+        write!(
+            f,
+            "; the module re-exports {}: look the item up in the crate it comes from",
+            globs.join(", ")
+        )
+    }
 }
 
 /// Resolved item reference alongside its canonical display path.
@@ -131,6 +193,7 @@ pub fn resolve_selector_all<'a>(
                     crate_name: crate_name.clone(),
                     version: version.clone(),
                     selector: ItemSelector::Id(*id),
+                    reexports: GlobReexports::default(),
                 })?;
             let path = id_paths
                 .and_then(|paths| paths.get(id).cloned())
@@ -186,6 +249,7 @@ pub fn resolve_item_all<'a>(
         crate_name: crate_name.clone(),
         version: version.clone(),
         selector: ItemSelector::Path(item_path.clone()),
+        reexports: GlobReexports::nearest(krate, &candidate),
     })
 }
 

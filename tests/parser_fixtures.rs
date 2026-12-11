@@ -245,3 +245,48 @@ fn resolves_glob_reexports_and_package_lib_name_mismatch() {
         assert!(md.contains("pub struct Md5;"), "for `{raw}` got:\n{md}");
     }
 }
+
+#[test]
+fn missing_item_names_the_external_glob_reexports_of_its_module() {
+    // `facade` glob-re-exports the external `facade_core` (item 9 is not in the index).
+    let json = br#"{
+        "root": 0,
+        "index": {
+            "0": { "id": 0, "name": "facade", "visibility": "public",
+                   "inner": { "module": { "items": [1, 2, 3] } } },
+            "1": { "id": 1, "name": null, "visibility": "public",
+                   "inner": { "use": { "source": "facade_core", "name": "facade_core", "id": 9, "is_glob": true } } },
+            "2": { "id": 2, "name": "local", "visibility": "public",
+                   "inner": { "module": { "items": [] } } },
+            "3": { "id": 3, "name": "Local", "visibility": "public",
+                   "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } }
+        },
+        "paths": {}
+    }"#;
+    let krate = rustdoc::parse_bytes(json).unwrap();
+    let crate_name: CrateName = "facade".parse().unwrap();
+    let version = CrateVersion::new("1.0.0".parse().unwrap());
+    let not_found = |raw: &str| {
+        let item_path: ItemPath = raw.parse().unwrap();
+        match resolve_item(&krate, &crate_name, &version, &item_path) {
+            Ok(found) => panic!("`{raw}` resolved to `{}`", found.path),
+            Err(err) => err.to_string(),
+        }
+    };
+
+    assert_eq!(
+        not_found("facade::Thing"),
+        "item `facade::Thing` not found in crate `facade` 1.0.0; the module re-exports \
+         `facade_core::*`: look the item up in the crate it comes from"
+    );
+    // The hint comes from the module where the path stops, and `local` re-exports nothing.
+    assert_eq!(
+        not_found("facade::local::Thing"),
+        "item `facade::local::Thing` not found in crate `facade` 1.0.0"
+    );
+    // A missing member of a local type cannot come from a glob re-export.
+    assert_eq!(
+        not_found("facade::Local::nope"),
+        "item `facade::Local::nope` not found in crate `facade` 1.0.0"
+    );
+}
