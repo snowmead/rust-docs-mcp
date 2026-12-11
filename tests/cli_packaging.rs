@@ -1153,3 +1153,63 @@ fn install_sh_resolves_relative_install_dir_to_absolute_path() {
         expected.display()
     );
 }
+
+#[test]
+fn version_tag_validation_accepts_semver_tags_and_rejects_invalid_strings() {
+    for valid in ["v0.1.0", "v1.2.3", "v10.20.30-rc.1", "v1.0.0-alpha-1.2"] {
+        assert!(cli::validate_release_tag(valid).is_ok(), "{valid} should be valid");
+    }
+    for invalid in [
+        "",
+        "1.0.0",
+        "v1.0",
+        "v1.0.0.0",
+        "v1.0.0-",
+        "v1.0.0+meta",
+        "../v1.0.0",
+        "v1.0.0/../../etc",
+        "v1.0.0;id",
+    ] {
+        assert!(
+            matches!(
+                cli::validate_release_tag(invalid),
+                Err(CliError::InvalidVersionTag { tag: _ })
+            ),
+            "{invalid} should be rejected"
+        );
+    }
+
+    // CLI binary rejects invalid --version before touching network.
+    let bin = env!("CARGO_BIN_EXE_rust-docs-mcp");
+    let out = Command::new(bin)
+        .args(["update", "--version", "../evil"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid version tag"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        for invalid in ["1.0.0", "../evil", "v1.0", "v1.0.0;id", "v1.0.0-"] {
+            let out = Command::new("bash")
+                .arg(install_sh_path())
+                .args(["--dry-run", "--version", invalid])
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "install.sh must reject invalid version {invalid}"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("Invalid version tag"),
+                "stderr for {invalid}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}

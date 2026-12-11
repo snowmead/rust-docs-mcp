@@ -86,6 +86,12 @@ pub enum CliError {
         /// Computed SHA-256 hex digest.
         actual: String,
     },
+    /// Version tag did not match `vMAJOR.MINOR.PATCH[-PRERELEASE]`.
+    #[error("invalid version tag `{tag}`; expected vMAJOR.MINOR.PATCH[-PRERELEASE]")]
+    InvalidVersionTag {
+        /// Rejected version tag string.
+        tag: String,
+    },
     /// Filesystem I/O failure while replacing the binary.
     #[error("I/O error at `{path}`: {source}")]
     Io {
@@ -301,11 +307,50 @@ pub fn install_verified_binary(
     Ok(digest)
 }
 
+/// Validates a release tag against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`.
+///
+/// # Errors
+///
+/// Returns [`CliError::InvalidVersionTag`] if `tag` does not match.
+pub fn validate_release_tag(tag: &str) -> Result<(), CliError> {
+    let invalid = || CliError::InvalidVersionTag {
+        tag: tag.to_owned(),
+    };
+    let rest = tag.strip_prefix('v').ok_or_else(invalid)?;
+    let (core, prerelease) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let valid_part = |p: Option<&str>| {
+        p.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !(valid_part(parts.next())
+        && valid_part(parts.next())
+        && valid_part(parts.next())
+        && parts.next().is_none())
+    {
+        return Err(invalid());
+    }
+    if let Some(pre) = prerelease
+        && (pre.is_empty()
+            || !pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 async fn run_update(
     version: Option<&str>,
     release_url: Option<&str>,
     target: &Path,
 ) -> Result<(&'static str, String), CliError> {
+    if let Some(tag) = version {
+        validate_release_tag(tag)?;
+    }
     let asset = release_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
     let base = match (release_url, version) {
         (Some(url), _) => url.trim_end_matches('/').to_owned(),

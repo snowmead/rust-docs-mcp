@@ -68,6 +68,13 @@ detect_asset() {
     esac
 }
 
+validate_version_tag() {
+    local tag="$1"
+    if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+        error "Invalid version tag '${tag}'; expected vMAJOR.MINOR.PATCH[-PRERELEASE]"
+    fi
+}
+
 release_base_url() {
     if [[ -n "${RELEASE_URL}" ]]; then
         printf '%s' "${RELEASE_URL%/}"
@@ -558,6 +565,9 @@ make_abs_path() {
 
 main() {
     INSTALL_DIR="$(make_abs_path "${INSTALL_DIR}")"
+    if [[ "${VERSION}" != "latest" ]]; then
+        validate_version_tag "${VERSION}"
+    fi
     local base_url asset=""
     base_url="$(release_base_url)"
 
