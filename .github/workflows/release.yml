@@ -28,11 +28,11 @@ jobs:
             target: x86_64-apple-darwin
             asset: rust-docs-mcp-x86_64-apple-darwin
             ext: ""
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset: rust-docs-mcp-x86_64-unknown-linux-gnu
             ext: ""
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             asset: rust-docs-mcp-aarch64-unknown-linux-gnu
             ext: ""
@@ -71,6 +71,24 @@ jobs:
         run: |
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/rust-docs-mcp${{ matrix.ext }}" "dist/${{ matrix.asset }}"
+
+      - name: Check Linux glibc floor
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          max_glibc="$(objdump -T "dist/${{ matrix.asset }}" \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' \
+            | sed 's/^GLIBC_//' \
+            | sort -V \
+            | tail -n 1 || true)"
+          echo "Max GLIBC symbol version: ${max_glibc:-none}"
+          if [[ -n "${max_glibc}" ]]; then
+            highest="$(printf '%s\n2.35\n' "${max_glibc}" | sort -V | tail -n 1)"
+            if [[ "${highest}" != "2.35" ]]; then
+              echo "Binary requires GLIBC_${max_glibc}, exceeding 2.35 floor" >&2
+              exit 1
+            fi
+          fi
 
       - name: Upload release asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

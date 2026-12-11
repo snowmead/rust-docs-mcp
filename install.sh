@@ -776,8 +776,27 @@ main() {
             rc=0
             download_verified_release "${asset}" "${DOWNLOAD_BASE}" || rc=$?
             if [[ "${rc}" -eq 0 ]]; then
+                local dest="${INSTALL_DIR}/${name}"
+                local had_prev=0
+                if [[ -f "${dest}" ]]; then
+                    cp -p "${dest}" "${TEMP_DIR}/prev-binary"
+                    had_prev=1
+                fi
                 install_binary_file "${TEMP_DIR}/${asset}"
-                info "Changed: installed ${name} to ${INSTALL_DIR}/${name} (prebuilt ${asset})"
+                if "${dest}" --version >/dev/null 2>&1; then
+                    info "Changed: installed ${name} to ${dest} (prebuilt ${asset})"
+                else
+                    warn "Prebuilt binary ${dest} failed '--version' check; falling back to cargo"
+                    rm -f "${dest}"
+                    if command_exists cargo; then
+                        fallback_cargo_install
+                    else
+                        if [[ "${had_prev}" -eq 1 ]]; then
+                            mv -f "${TEMP_DIR}/prev-binary" "${dest}"
+                        fi
+                        error "Prebuilt binary failed '--version' check and cargo is not installed"
+                    fi
+                fi
             elif [[ "${rc}" -eq 2 ]]; then
                 fallback_cargo_install
             else

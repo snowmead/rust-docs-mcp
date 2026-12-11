@@ -2437,3 +2437,80 @@ fn release_workflow_pins_all_actions_by_sha_and_disables_checkout_credentials() 
     assert!(wf.contains("persist-credentials: false"));
     assert!(wf.contains("toolchain:"));
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_falls_back_to_cargo_when_installed_binary_fails_version_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let wf = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release.yml"),
+    )
+    .unwrap();
+    assert!(wf.contains("ubuntu-22.04"));
+    assert!(wf.contains("objdump -T"));
+
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let release_dir = tmp.path().join("release");
+    let install_dir = tmp.path().join("bin");
+    let stub_bin = tmp.path().join("stub-bin");
+    let cargo_log = tmp.path().join("cargo.log");
+    fs::create_dir_all(&release_dir).unwrap();
+    fs::create_dir_all(&stub_bin).unwrap();
+
+    // Prebuilt payload exits 127 on --version (simulating missing GLIBC symbol).
+    let broken_payload = b"#!/bin/sh\nexit 127\n";
+    let sum = sha256_hex(broken_payload);
+    fs::write(release_dir.join(asset), broken_payload).unwrap();
+    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+
+    let fake_cargo = stub_bin.join("cargo");
+    fs::write(
+        &fake_cargo,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             root=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--root\" ]; then root=\"$2\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             mkdir -p \"$root/bin\"\n\
+             printf '#!/bin/sh\\necho cargo-fallback-ok\\n' > \"$root/bin/rust-docs-mcp\"\n\
+             chmod 0755 \"$root/bin/rust-docs-mcp\"\n",
+            cargo_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let shim_path = format!(
+        "{}:{}",
+        stub_bin.display(),
+        path_without_bins(tmp.path(), &["claude", "gh"])
+    );
+
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &shim_path)
+        .args(["--install-dir"])
+        .arg(&install_dir)
+        .args([
+            "--release-url",
+            &format!("file://{}", release_dir.display()),
+        ])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected cargo fallback to succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cargo_log.exists(), "cargo fallback should have been invoked");
+    let installed = fs::read_to_string(install_dir.join("rust-docs-mcp")).unwrap();
+    assert!(installed.contains("cargo-fallback-ok"));
+}
