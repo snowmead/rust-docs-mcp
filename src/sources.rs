@@ -39,6 +39,8 @@ const RUSTDOC_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_FINGERPRINT_FILES: usize = 50_000;
 const MAX_FINGERPRINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FINGERPRINT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Shortest hex prefix of a cache slot name that may select a cached Git commit.
+const MIN_REV_PREFIX_LEN: usize = 4;
 const LIB_KINDS: &[&str] = &["lib", "proc-macro", "rlib", "dylib", "cdylib", "staticlib"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,6 +437,9 @@ pub enum SourceOrigin {
         reference: String,
         /// Short commit hash.
         commit: String,
+        /// Full commit object id; absent in `source.json` files written before it was recorded.
+        #[serde(default)]
+        full_commit: Option<String>,
     },
     /// Local path read in place.
     LocalPath {
@@ -453,6 +458,7 @@ impl fmt::Display for SourceOrigin {
                 url: _,
                 reference,
                 commit,
+                full_commit: _,
             } => write!(f, "git ({reference} @ {commit})"),
             Self::LocalPath { path } => write!(f, "path ({})", path.display()),
         }
@@ -742,15 +748,31 @@ async fn load_inner(
                     .into_iter()
                     .find_map(|v| env::var(v).ok().filter(|s| !s.trim().is_empty()))
             });
-            let (staged, commit) = clone_git_staging(
+            let (staged, fetched) = clone_git_staging(
                 url,
                 reference,
                 &cache.root().join("staging"),
                 token.flatten().as_deref(),
             )
             .await?;
+            let commit = fetched.short;
             let slot = CacheSlot::git(url.as_str(), commit.clone());
             let _slot_lock = cache.lock_slot(&slot).await?;
+            // Slots are named by a 12-character prefix: never serve another commit's source.
+            if let Some(SourceOrigin::Git {
+                url: _,
+                reference: _,
+                commit: _,
+                full_commit: Some(cached),
+            }) = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"))
+                .map(|m| m.origin)
+                && cached != fetched.full
+            {
+                return Err(SourceLoadError::Invalid(format!(
+                    "git commit `{}` shares cache slot `{commit}` with cached commit `{cached}`; remove the cached source first",
+                    fetched.full
+                )));
+            }
             let src_dir = cache.slot_dir(&slot).join("source");
             commit_staged_dir(staged, &src_dir, options.force)?;
             let ws = inspect_manifest(&src_dir).await?;
@@ -764,6 +786,7 @@ async fn load_inner(
                 url: url.as_str().into(),
                 reference: reference.label(),
                 commit: commit.clone(),
+                full_commit: Some(fetched.full),
             };
             let loaded = build_workspace(
                 cache,
@@ -1112,12 +1135,18 @@ async fn download_crate_archive(
     Ok(buf)
 }
 
+/// A fetched Git commit: its 12-character cache slot name and its full object id.
+struct FetchedCommit {
+    short: String,
+    full: String,
+}
+
 async fn clone_git_staging(
     url: &GitUrl,
     reference: &GitRef,
     staging_parent: &Path,
     token: Option<&str>,
-) -> Result<(tempfile::TempDir, String), SourceLoadError> {
+) -> Result<(tempfile::TempDir, FetchedCommit), SourceLoadError> {
     fs::create_dir_all(staging_parent).map_err(io_err(staging_parent))?;
     let staging = tempfile::tempdir_in(staging_parent).map_err(io_err(staging_parent))?;
     let gh_token = token
@@ -1160,16 +1189,20 @@ async fn clone_git_staging(
             .await?;
         }
     }
-    let commit = run_git(&["rev-parse", "--short=12", "HEAD"], Some(dest), None)
+    let short = run_git(&["rev-parse", "--short=12", "HEAD"], Some(dest), None)
         .await?
         .trim()
         .to_owned();
-    if commit.is_empty() {
+    let full = run_git(&["rev-parse", "HEAD"], Some(dest), None)
+        .await?
+        .trim()
+        .to_owned();
+    if short.is_empty() || full.is_empty() {
         return Err(SourceLoadError::Command(
             "git rev-parse returned empty hash".into(),
         ));
     }
-    Ok((staging, commit))
+    Ok((staging, FetchedCommit { short, full }))
 }
 
 const GITHUB_CRED_HELPER: &str = "!f() { test \"$1\" = get && printf 'username=x-access-token\\npassword=%s\\n' \"$RUST_DOCS_MCP_GIT_TOKEN\"; }; f";
@@ -1959,40 +1992,16 @@ pub(crate) fn resolve_cached_source(
                     .map(|(c, _, _)| c.clone())
             };
             let picked = match reference {
-                GitRef::Rev(r) => {
-                    let is_hex = r.bytes().all(|b| b.is_ascii_hexdigit());
-                    if let Some((c, _, _)) = candidates.iter().find(|(c, _, _)| {
-                        c == r || (is_hex && r.len() > c.len() && r.starts_with(c.as_str()))
-                    }) {
-                        Some(c.clone())
-                    } else if let Some(c) = refs_index
+                GitRef::Rev(r) => pick_git_rev(
+                    r,
+                    &candidates,
+                    refs_index
                         .refs
                         .get(&label)
                         .filter(|e| has_commit(&e.commit))
                         .map(|e| e.commit.clone())
-                        .or_else(|| newest_matching_meta(&label))
-                    {
-                        Some(c)
-                    } else if is_hex && r.len() >= 4 {
-                        let matches: Vec<&str> = candidates
-                            .iter()
-                            .filter(|(c, _, _)| c.starts_with(r.as_str()))
-                            .map(|(c, _, _)| c.as_str())
-                            .collect();
-                        match matches.as_slice() {
-                            [] => None,
-                            [only] => Some((*only).to_owned()),
-                            many => {
-                                return Err(SourceLoadError::Invalid(format!(
-                                    "ambiguous git rev `{r}` matches multiple cached commits ({}); pass a longer commit hash",
-                                    many.join(", ")
-                                )));
-                            }
-                        }
-                    } else {
-                        None
-                    }
-                }
+                        .or_else(|| newest_matching_meta(&label)),
+                )?,
                 GitRef::Branch(_) | GitRef::Tag(_) => refs_index
                     .refs
                     .get(&label)
@@ -2058,6 +2067,55 @@ pub(crate) fn resolve_cached_source(
     Ok((slot, resolved_member, ver))
 }
 
+/// Picks the cached commit slot for a requested Git `rev`.
+///
+/// A slot name matches exactly. A longer hex rev matches only a slot whose `source.json`
+/// records a full commit that starts with it, because slot names keep 12 characters and
+/// another commit can share them. Next comes `by_label`, the commit recorded for this rev,
+/// then a unique hex prefix of a slot name.
+fn pick_git_rev(
+    rev: &str,
+    candidates: &[(String, Option<CrateMetadata>, Option<SystemTime>)],
+    by_label: Option<String>,
+) -> Result<Option<String>, SourceLoadError> {
+    let is_hex = rev.bytes().all(|b| b.is_ascii_hexdigit());
+    let full_commit_matches = |meta: &Option<CrateMetadata>| {
+        matches!(
+            meta.as_ref().map(|m| &m.origin),
+            Some(SourceOrigin::Git {
+                url: _,
+                reference: _,
+                commit: _,
+                full_commit: Some(full),
+            }) if full.starts_with(rev)
+        )
+    };
+    if let Some((slot, _, _)) = candidates.iter().find(|(slot, meta, _)| {
+        slot == rev || (is_hex && rev.len() > slot.len() && full_commit_matches(meta))
+    }) {
+        return Ok(Some(slot.clone()));
+    }
+    if by_label.is_some() {
+        return Ok(by_label);
+    }
+    if !is_hex || rev.len() < MIN_REV_PREFIX_LEN {
+        return Ok(None);
+    }
+    let matches: Vec<&str> = candidates
+        .iter()
+        .map(|(slot, _, _)| slot.as_str())
+        .filter(|slot| slot.starts_with(rev))
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some((*only).to_owned())),
+        many => Err(SourceLoadError::Invalid(format!(
+            "ambiguous git rev `{rev}` matches multiple cached commits ({}); pass a longer commit hash",
+            many.join(", ")
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct GitRefsIndex {
     refs: BTreeMap<String, GitRefEntry>,
@@ -2103,6 +2161,7 @@ fn git_ref_matches(meta: &Option<CrateMetadata>, label: &str) -> bool {
             url: _,
             reference,
             commit: _,
+            full_commit: _,
         }) if reference == label
     )
 }
@@ -2596,17 +2655,40 @@ beta-aarch64-apple-darwin
     }
 
     #[test]
-    fn git_rev_rejects_ambiguous_or_too_short_prefix_and_matches_unique_or_full_sha() {
+    fn git_rev_matches_exact_unique_prefix_or_recorded_full_commit_only() {
         let dir = tempfile::TempDir::new().unwrap();
         let cache = DocsCache::new(dir.path().to_path_buf(), crate::cache::DEFAULT_LRU_CAPACITY);
         let url = GitUrl::parse("https://github.com/example/demo.git").unwrap();
         let crate_name: CrateName = "demo".parse().unwrap();
+        let full = "deadbeef00020123456789abcdef0123456789ab";
 
-        for commit in ["deadbeef0001", "deadbeef0002", "cafebabe0001"] {
+        // Only `deadbeef0002` records its full commit, as `cache_crate` now writes it.
+        for (commit, full_commit) in [
+            ("deadbeef0001", None),
+            ("deadbeef0002", Some(full)),
+            ("cafebabe0001", None),
+        ] {
             let slot = CacheSlot::git(url.as_str(), commit.to_owned());
             let slot_dir = cache.slot_dir(&slot);
             fs::create_dir_all(&slot_dir).unwrap();
             fs::write(slot_dir.join("docs.json"), b"{}").unwrap();
+            let origin = SourceOrigin::Git {
+                url: url.as_str().to_owned(),
+                reference: "branch:main".to_owned(),
+                commit: commit.to_owned(),
+                full_commit: full_commit.map(str::to_owned),
+            };
+            let meta = CrateMetadata {
+                crate_name: Some("demo".to_owned()),
+                version: Some("0.1.0".to_owned()),
+                origin,
+                source_path: None,
+            };
+            fs::write(
+                slot_dir.join("source.json"),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
         }
 
         let resolve = |rev: &str| {
@@ -2615,36 +2697,35 @@ beta-aarch64-apple-darwin
                 reference: GitRef::Rev(rev.to_owned()),
                 name: None,
             };
-            resolve_cached_source(&cache, &src, &crate_name, None, None)
+            resolve_cached_source(&cache, &src, &crate_name, None, None).map(|(slot, _, _)| slot)
         };
+        let slot = |commit: &str| CacheSlot::git(url.as_str(), commit.to_owned());
 
-        // Ambiguous prefix matching two cached commits MUST error instead of picking the first.
-        let ambig = resolve("deadbeef").unwrap_err().to_string();
+        assert_eq!(resolve("deadbeef0002").unwrap(), slot("deadbeef0002"));
+        assert_eq!(resolve("cafebabe").unwrap(), slot("cafebabe0001"));
+        assert_eq!(resolve(full).unwrap(), slot("deadbeef0002"));
+
+        let Err(SourceLoadError::Invalid(ambiguous)) = resolve("deadbeef") else {
+            panic!("an ambiguous prefix must not pick a commit");
+        };
         assert!(
-            ambig.contains("ambiguous"),
-            "expected ambiguous rev error, got: {ambig}"
+            ambiguous.contains("deadbeef0001") && ambiguous.contains("deadbeef0002"),
+            "got: {ambiguous}"
         );
-
-        // Prefix shorter than 4 hex chars must not match.
-        assert!(resolve("caf").is_err());
-
-        // Unique 4+ char prefix matches.
-        let (slot_uniq, _, _) = resolve("cafebabe").unwrap();
-        assert_eq!(
-            slot_uniq,
-            CacheSlot::git(url.as_str(), "cafebabe0001".into())
-        );
-
-        // Exact 12-char and full 40-char SHA match.
-        let (slot_exact, _, _) = resolve("deadbeef0002").unwrap();
-        assert_eq!(
-            slot_exact,
-            CacheSlot::git(url.as_str(), "deadbeef0002".into())
-        );
-        let (slot_full, _, _) = resolve("deadbeef00020123456789abcdef0123456789ab").unwrap();
-        assert_eq!(
-            slot_full,
-            CacheSlot::git(url.as_str(), "deadbeef0002".into())
-        );
+        for rev in [
+            // Shorter than the minimum prefix.
+            "caf",
+            // Not hex, although it starts with a cached commit.
+            "deadbeef0002zz",
+            // Shares the 12-character slot name but not the recorded full commit.
+            "deadbeef0002ffffffffffffffffffffffffffff",
+            // Its slot records no full commit to compare with.
+            "deadbeef00010123456789abcdef0123456789ab",
+        ] {
+            assert!(
+                matches!(resolve(rev), Err(SourceLoadError::Invalid(_))),
+                "`{rev}` must not resolve"
+            );
+        }
     }
 }

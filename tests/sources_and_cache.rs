@@ -1067,13 +1067,14 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
             }),
         );
         let resp = read_json_line(&mut stdout);
-        assert_ne!(resp["result"]["isError"], true, "got: {resp}");
         drop(stdin);
         assert!(child.wait().unwrap().success());
+        resp
     };
+    let cached_ok = |resp: Value| assert_ne!(resp["result"]["isError"], true, "got: {resp}");
 
     // Cache branch `main` at commit 1.
-    cache_branch(&url);
+    cached_ok(cache_branch(&url));
 
     // Advance branch `main` to commit 2 and cache again.
     fs::write(
@@ -1085,7 +1086,7 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
     run(&["commit", "-m", "commit 2"]);
     let sha2 = run(&["rev-parse", "HEAD"]);
     assert_ne!(sha1, sha2);
-    cache_branch(&url);
+    cached_ok(cache_branch(&url));
 
     let server = McpServer::new(
         DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
@@ -1117,7 +1118,7 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
         .unwrap();
     assert!(branch_md.contains("second_commit_fn"), "got:\n{branch_md}");
 
-    // Reading by full 40-char SHA of commit 1 MUST match `r.starts_with(c)`.
+    // Reading by the full 40-char SHA of commit 1 MUST match the full commit it recorded.
     let rev_md = server
         .lookup_item(GetItemParams {
             crate_name: "git-ref-demo".into(),
@@ -1127,7 +1128,7 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
             include: None,
             context_lines: None,
             source: Some(SourceParam::Git {
-                url,
+                url: url.clone(),
                 branch: None,
                 tag: None,
                 rev: Some(sha1),
@@ -1141,6 +1142,27 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
         .await
         .unwrap();
     assert!(rev_md.contains("first_commit_fn"), "got:\n{rev_md}");
+
+    // A different commit that shares commit 2's 12-character slot name must not reuse it.
+    let url_dir = fs::read_dir(cache_dir.path().join("git"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let meta_path = url_dir.join(&sha2[..12]).join("source.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["origin"]["full_commit"], sha2.as_str());
+    let other_commit = format!("{}{}", &sha2[..12], "0".repeat(28));
+    meta["origin"]["full_commit"] = json!(other_commit);
+    fs::write(&meta_path, meta.to_string()).unwrap();
+    let collision = cache_branch(&url);
+    assert_eq!(collision["result"]["isError"], true, "got: {collision}");
+    let text = collision["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&sha2) && text.contains(&other_commit),
+        "got: {text}"
+    );
 }
 
 #[test]
