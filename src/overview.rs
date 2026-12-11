@@ -644,13 +644,7 @@ async fn load_disk_metadata(
         // A failed copy falls back like a failed `cargo metadata`; a failed task does not.
         tokio::task::spawn_blocking(move || -> Result<MetadataManifest, String> {
             let dir = tempfile::tempdir().map_err(err)?;
-            sources::copy_tree(
-                &manifest_dir,
-                &manifest_dir,
-                dir.path(),
-                &["target", ".git"],
-            )
-            .map_err(err)?;
+            sources::copy_tree(&manifest_dir, dir.path(), &["target", ".git"]).map_err(err)?;
             Ok(MetadataManifest::TempCopy { dir })
         })
         .await
