@@ -2722,11 +2722,11 @@ async fn read_tools_read_feature_variant_builds() {
     assert!(!actix_md.contains("axum_handler"), "got:\n{actix_md}");
 
     // Registry `reg-feat`: 0.1.0 holds automatic docs and `axum`; 0.2.0 holds `axum` and
-    // `actix`. The axum build stands in for the automatic docs.
-    let reg_name: CrateName = "reg-feat".parse().unwrap();
-    let variant_path = |version: &str, feature: Option<&str>| {
+    // `actix`. `reg-pick` 0.1.0 holds only `axum` and `actix`. The axum build stands in for
+    // the automatic docs.
+    let variant_path = |name: &str, version: &str, feature: Option<&str>| {
         let slot = CacheSlot::registry(
-            reg_name.clone(),
+            name.parse().unwrap(),
             CrateVersion::new(version.parse().unwrap()),
         );
         let key = feature.map(|f| feature_opts(f).features.variant_key().unwrap().unwrap());
@@ -2735,15 +2735,25 @@ async fn read_tools_read_feature_variant_builds() {
     let axum_json = fs::read(&axum.entries[0].json_path).unwrap();
     let actix_json = fs::read(&actix.entries[0].json_path).unwrap();
     for (path, json) in [
-        (variant_path("0.1.0", None), &axum_json),
-        (variant_path("0.1.0", Some("axum")), &axum_json),
-        (variant_path("0.2.0", Some("axum")), &axum_json),
-        (variant_path("0.2.0", Some("actix")), &actix_json),
+        (variant_path("reg-feat", "0.1.0", None), &axum_json),
+        (variant_path("reg-feat", "0.1.0", Some("axum")), &axum_json),
+        (variant_path("reg-feat", "0.2.0", Some("axum")), &axum_json),
+        (
+            variant_path("reg-feat", "0.2.0", Some("actix")),
+            &actix_json,
+        ),
+        (variant_path("reg-pick", "0.1.0", Some("axum")), &axum_json),
+        (
+            variant_path("reg-pick", "0.1.0", Some("actix")),
+            &actix_json,
+        ),
     ] {
         write_atomic(&path, json).unwrap();
     }
     // Written later, as `cache_crate` would build it next to the newest automatic docs.
-    let default_feat_path = variant_path("0.1.0", Some("default_feat"));
+    let default_feat_path = variant_path("reg-feat", "0.1.0", Some("default_feat"));
+    let pick_keys =
+        ["axum", "actix"].map(|f| feature_opts(f).features.variant_key().unwrap().unwrap());
 
     let server = McpServer::new(cache, docs_rs);
     let get_item = |crate_name: &str,
@@ -2824,6 +2834,18 @@ async fn read_tools_read_feature_variant_builds() {
         .await
         .unwrap();
     assert!(readable.contains("reg-feat 0.1.0"), "got:\n{readable}");
+
+    // When every cached version needs that choice, the read asks for it without crates.io.
+    let err = get_item("reg-pick", None, "axum_handler", None, None)
+        .await
+        .unwrap_err();
+    let ToolError::SourceLoad(SourceLoadError::Invalid(msg)) = &err else {
+        panic!("expected an ambiguous-variant error, got: {err:?}");
+    };
+    assert!(
+        pick_keys.iter().all(|key| msg.contains(key.as_str())),
+        "got: {msg}"
+    );
 
     // 4. Each feature set resolves `latest` on its own, even right after another one did.
     let latest_actix = get_item(

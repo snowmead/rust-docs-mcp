@@ -531,12 +531,20 @@ pub(crate) async fn resolve_target(
         .resolve_version_for(&reg_name, &spec, docs, || async {
             // Read tools never build a feature variant, so a remote version cannot be loaded
             // for one, and caching it would hide the version that `cache_crate` builds.
+            // A cached version whose variants need a choice still beats crates.io, so the
+            // ambiguity error appears offline.
             match &variant {
                 Some(_) => Err(variant_not_cached(&reg_name, &features)),
-                None => docs_rs
-                    .resolve_version(&reg_name, &spec)
-                    .await
-                    .map_err(ToolError::from),
+                None => match cache
+                    .find_cached_version(&reg_name, &spec, CachedDocs::Any)
+                    .await?
+                {
+                    Some(version) => Ok(version),
+                    None => docs_rs
+                        .resolve_version(&reg_name, &spec)
+                        .await
+                        .map_err(ToolError::from),
+                },
             }
         })
         .await?;

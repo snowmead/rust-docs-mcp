@@ -177,6 +177,8 @@ pub(crate) enum CachedDocs {
     Readable,
     /// One explicit feature variant key.
     Variant(String),
+    /// Automatic docs or any feature variant, even when a read must pick between several.
+    Any,
 }
 
 /// The docs that a read with omitted feature options loads from a slot or member directory.
@@ -658,7 +660,7 @@ impl DocsCache {
                 member: None,
                 variant: match &docs {
                     CachedDocs::Variant(key) => Some(key.clone()),
-                    CachedDocs::Automatic | CachedDocs::Readable => None,
+                    CachedDocs::Automatic | CachedDocs::Readable | CachedDocs::Any => None,
                 },
             };
             if self.lru.lock().await.get(&key).is_some() {
@@ -695,6 +697,12 @@ impl CachedDocs {
                 ReadableDocs::Ambiguous(_) | ReadableDocs::Missing => false,
             },
             Self::Variant(key) => dir.join("variants").join(key).join("docs.json").is_file(),
+            Self::Any => match ReadableDocs::in_dir(dir) {
+                ReadableDocs::Automatic | ReadableDocs::Variant(_) | ReadableDocs::Ambiguous(_) => {
+                    true
+                }
+                ReadableDocs::Missing => false,
+            },
         }
     }
 }
