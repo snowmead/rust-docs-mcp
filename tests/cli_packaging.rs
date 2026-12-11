@@ -736,7 +736,7 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
 
 #[cfg(unix)]
 fn install_sh_base_cmd(tmp: &Path, extra_excluded: &[&str]) -> Command {
-    let mut excluded: Vec<&str> = vec!["claude"];
+    let mut excluded: Vec<&str> = vec!["claude", "gh"];
     excluded.extend_from_slice(extra_excluded);
     let filtered = path_without_bins(tmp, &excluded);
     let mut cmd = Command::new("bash");
@@ -792,8 +792,8 @@ fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
     fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
     let release_url = format!("file://{}", release_dir.display());
 
-    let no_py_path = path_without_bins(tmp.path(), &["python3", "claude"]);
-    let py_path = path_without_bins(tmp.path(), &["claude"]);
+    let no_py_path = path_without_bins(tmp.path(), &["python3", "claude", "gh"]);
+    let py_path = path_without_bins(tmp.path(), &["claude", "gh"]);
     let modes: &[(&str, &str)] = &[("python3", &py_path), ("jq", &no_py_path)];
 
     for (label, custom_path) in modes {
@@ -916,7 +916,7 @@ fn install_sh_warns_on_invalid_json_or_jsonc_and_probes_python3() {
     let fake_py = stub_bin.join("python3");
     fs::write(&fake_py, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
-    let py_path = path_without_bins(tmp.path(), &["claude"]);
+    let py_path = path_without_bins(tmp.path(), &["claude", "gh"]);
     let stub_path = format!("{}:{}", stub_bin.display(), py_path);
 
     let cases: &[(&str, &str)] = &[
@@ -1032,7 +1032,7 @@ fn install_sh_jq_leaves_empty_settings_file_untouched() {
     fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
     let release_url = format!("file://{}", release_dir.display());
 
-    let no_py_path = path_without_bins(tmp.path(), &["python3", "claude"]);
+    let no_py_path = path_without_bins(tmp.path(), &["python3", "claude", "gh"]);
     for (name, content) in [("empty", ""), ("whitespace", "   \n\t\n")] {
         let settings = tmp.path().join(format!("{name}.json"));
         fs::write(&settings, content).unwrap();
@@ -1088,7 +1088,7 @@ fn install_sh_uses_mktemp_for_staging_and_cleans_up_on_failure() {
     let shim_path = format!(
         "{}:{}",
         shim_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
+        path_without_bins(tmp.path(), &["claude", "gh"])
     );
 
     let payload = b"#!/bin/sh\necho ok\n";
@@ -1221,6 +1221,7 @@ async fn release_downloads_refuse_http_urls_by_default() {
             current_version: env!("CARGO_PKG_VERSION"),
             transport: cli::TransportSecurity::HttpsOnly,
             timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::SkipMissingGh,
         },
         &target,
     )
@@ -1439,6 +1440,7 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
             current_version: env!("CARGO_PKG_VERSION"),
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
             timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::SkipMissingGh,
         },
         &cli_target,
     )
@@ -1450,6 +1452,7 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
             asset,
             sha256: sum.clone(),
             tag: Some("v2.0.0".to_owned()),
+            attestation: cli::AttestationStatus::SkippedGhMissing,
         }
     );
     assert_eq!(fs::read(&cli_target).unwrap(), payload);
@@ -1513,6 +1516,7 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
                 current_version: env!("CARGO_PKG_VERSION"),
                 transport: cli::TransportSecurity::AllowInsecureHttpForTests,
                 timeouts: cli::UpdateTimeouts::default(),
+                attestation: cli::AttestationPolicy::SkipMissingGh,
             },
             &target,
         )
@@ -1580,6 +1584,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             current_version: "1.5.0",
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
             timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::SkipMissingGh,
         },
         &target,
     )
@@ -1603,6 +1608,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             current_version: "1.5.0",
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
             timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::SkipMissingGh,
         },
         &target,
     )
@@ -1629,6 +1635,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             current_version: "1.5.0",
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
             timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::SkipMissingGh,
         },
         &target,
     )
@@ -1640,6 +1647,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             asset,
             sha256: sum.clone(),
             tag: Some("v1.4.0".to_owned()),
+            attestation: cli::AttestationStatus::SkippedGhMissing,
         }
     );
     assert_eq!(fs::read(&target).unwrap(), payload);
@@ -1654,6 +1662,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             current_version: "1.5.0",
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
             timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::SkipMissingGh,
         },
         &target,
     )
@@ -1665,6 +1674,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             asset,
             sha256: sum,
             tag: Some("v1.4.0".to_owned()),
+            attestation: cli::AttestationStatus::SkippedGhMissing,
         }
     );
     assert_eq!(fs::read(&target).unwrap(), payload);
@@ -1703,7 +1713,7 @@ fn install_sh_cargo_fallback_passes_tag_and_errors_on_404_explicit_version() {
     let shim_path = format!(
         "{}:{}",
         stub_bin.display(),
-        path_without_bins(tmp.path(), &["claude"])
+        path_without_bins(tmp.path(), &["claude", "gh"])
     );
 
     // Server: v2.0.0 exists (SHA256SUMS.txt 200) without this platform's asset (404);
@@ -1858,7 +1868,7 @@ fn install_sh_reads_claude_registration_prompt_from_dev_tty_when_piped() {
     let shim_path = format!(
         "{}:{}",
         stub_bin.display(),
-        path_without_bins(tmp.path(), &["claude"])
+        path_without_bins(tmp.path(), &["claude", "gh"])
     );
 
     // Run `bash -s -- ...` with install.sh piped over stdin (like `curl | bash`)
@@ -2064,7 +2074,7 @@ fn install_sh_detects_platforms_musl_and_windows_exe_fallback() {
     let path = format!(
         "{}:{}",
         win_shim.display(),
-        path_without_bins(tmp.path(), &["claude"])
+        path_without_bins(tmp.path(), &["claude", "gh"])
     );
     let out = Command::new("bash")
         .arg(install_sh_path())
@@ -2181,6 +2191,7 @@ async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_
                 read: std::time::Duration::from_millis(150),
                 total: std::time::Duration::from_millis(250),
             },
+            attestation: cli::AttestationPolicy::SkipMissingGh,
         },
         &stall_target,
     )
@@ -2192,4 +2203,190 @@ async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_
         "expected HTTP timeout error, got {err:?}"
     );
     assert!(!stall_target.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absent() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let payload = b"#!/bin/sh\necho attested\n".to_vec();
+    let sum = sha256_hex(&payload);
+    let sums_body = format!("{sum}  {asset}\n").into_bytes();
+
+    let mut routes = HashMap::new();
+    routes.insert("/direct/SHA256SUMS.txt".to_owned(), MockHttpResponse::Ok(sums_body));
+    routes.insert(format!("/direct/{asset}"), MockHttpResponse::Ok(payload.clone()));
+    let server = LocalHttpServer::start(routes);
+    let direct_url = format!("{}/direct", server.base_url);
+
+    let tmp = TempDir::new().unwrap();
+    let ok_gh_dir = tmp.path().join("gh-ok");
+    let fail_gh_dir = tmp.path().join("gh-fail");
+    fs::create_dir_all(&ok_gh_dir).unwrap();
+    fs::create_dir_all(&fail_gh_dir).unwrap();
+    let gh_log = tmp.path().join("gh-args.log");
+
+    let ok_gh = ok_gh_dir.join("gh");
+    fs::write(
+        &ok_gh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            gh_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ok_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_gh = fail_gh_dir.join("gh");
+    fs::write(&fail_gh, "#!/bin/sh\necho 'invalid bundle' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&fail_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. CLI update with passing gh verifies attestation.
+    let cli_ok = tmp.path().join("cli-ok");
+    let res = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&direct_url),
+            force: false,
+            current_version: env!("CARGO_PKG_VERSION"),
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::ExplicitGh(ok_gh.clone()),
+        },
+        &cli_ok,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res,
+        cli::UpdateOutcome::Updated {
+            asset,
+            sha256: sum.clone(),
+            tag: None,
+            attestation: cli::AttestationStatus::Verified,
+        }
+    );
+    assert!(
+        fs::read_to_string(&gh_log)
+            .unwrap()
+            .contains("attestation verify")
+    );
+    assert!(
+        fs::read_to_string(&gh_log)
+            .unwrap()
+            .contains("--repo snowmead/rust-docs-mcp")
+    );
+
+    // 2. CLI update with failing gh refuses to install and leaves target untouched.
+    let cli_fail = tmp.path().join("cli-fail");
+    fs::write(&cli_fail, b"keep-old").unwrap();
+    let err = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&direct_url),
+            force: false,
+            current_version: env!("CARGO_PKG_VERSION"),
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::ExplicitGh(fail_gh.clone()),
+        },
+        &cli_fail,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, CliError::AttestationFailed { asset: _, detail: _ }),
+        "expected AttestationFailed, got {err:?}"
+    );
+    assert_eq!(fs::read(&cli_fail).unwrap(), b"keep-old");
+
+    // 3. CLI update when gh binary is missing falls back to checksum only.
+    let cli_missing = tmp.path().join("cli-missing");
+    let res = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&direct_url),
+            force: false,
+            current_version: env!("CARGO_PKG_VERSION"),
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::ExplicitGh(tmp.path().join("no-such-gh")),
+        },
+        &cli_missing,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res,
+        cli::UpdateOutcome::Updated {
+            asset,
+            sha256: sum,
+            tag: None,
+            attestation: cli::AttestationStatus::SkippedGhMissing,
+        }
+    );
+
+    // 4. install.sh with stubbed passing gh, failing gh, and missing gh.
+    let no_gh_path = path_without_bins(tmp.path(), &["claude", "gh"]);
+    let ok_path = format!("{}:{no_gh_path}", ok_gh_dir.display());
+    let fail_path = format!("{}:{no_gh_path}", fail_gh_dir.display());
+
+    let sh_ok_dir = tmp.path().join("sh-ok");
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &ok_path)
+        .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
+        .args(["--install-dir"])
+        .arg(&sh_ok_dir)
+        .args(["--release-url", &direct_url])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("Verified GitHub build provenance attestation")
+    );
+
+    let sh_fail_dir = tmp.path().join("sh-fail");
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &fail_path)
+        .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
+        .args(["--install-dir"])
+        .arg(&sh_fail_dir)
+        .args(["--release-url", &direct_url])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "failing gh attestation must refuse install");
+    assert!(!sh_fail_dir.join("rust-docs-mcp").exists());
+
+    let sh_fallback_dir = tmp.path().join("sh-fallback");
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &no_gh_path)
+        .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
+        .args(["--install-dir"])
+        .arg(&sh_fallback_dir)
+        .args(["--release-url", &direct_url])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("gh not installed; verified SHA-256 checksum only")
+    );
+    assert_eq!(fs::read(sh_fallback_dir.join("rust-docs-mcp")).unwrap(), payload);
 }

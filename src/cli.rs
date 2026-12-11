@@ -26,6 +26,7 @@ use thiserror::Error;
 use tracing_subscriber::EnvFilter;
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+const REPO_SLUG: &str = "snowmead/rust-docs-mcp";
 const RELEASES_ROOT: &str = "https://github.com/snowmead/rust-docs-mcp/releases";
 const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -98,6 +99,14 @@ pub enum CliError {
         expected: String,
         /// Computed SHA-256 hex digest.
         actual: String,
+    },
+    /// `gh attestation verify` rejected the downloaded binary.
+    #[error("GitHub attestation verification failed for `{asset}`: {detail}")]
+    AttestationFailed {
+        /// Release asset filename.
+        asset: String,
+        /// Verification stderr/stdout detail.
+        detail: String,
     },
     /// Version tag did not match `vMAJOR.MINOR.PATCH[-PRERELEASE]`.
     #[error("invalid version tag `{tag}`; expected vMAJOR.MINOR.PATCH[-PRERELEASE]")]
@@ -271,6 +280,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     current_version: env!("CARGO_PKG_VERSION"),
                     transport: TransportSecurity::HttpsOnly,
                     timeouts: UpdateTimeouts::default(),
+                    attestation: AttestationPolicy::SystemGh,
                 },
                 &path,
             )
@@ -283,7 +293,13 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     asset,
                     sha256,
                     tag: _,
+                    attestation,
                 } => {
+                    if attestation == AttestationStatus::SkippedGhMissing {
+                        eprintln!(
+                            "note: gh not installed; verified SHA-256 checksum only (install gh to verify GitHub attestations)"
+                        );
+                    }
                     println!("Updated {} ({asset}, sha256 {sha256})", path.display());
                 }
             }
@@ -515,6 +531,26 @@ impl Default for UpdateTimeouts {
     }
 }
 
+/// How release updates run GitHub build-provenance attestation verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttestationPolicy {
+    /// Run `gh attestation verify` when `gh` is on `PATH`; otherwise fall back to SHA-256.
+    SystemGh,
+    /// Run an explicit `gh` binary path (used in tests).
+    ExplicitGh(PathBuf),
+    /// Skip `gh` invocation as if `gh` were not installed.
+    SkipMissingGh,
+}
+
+/// Result of GitHub attestation verification during an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttestationStatus {
+    /// Verified via `gh attestation verify`.
+    Verified,
+    /// `gh` was not installed; fell back to SHA-256 verification only.
+    SkippedGhMissing,
+}
+
 /// Options controlling [`run_update_with_options`].
 #[derive(Debug, Clone)]
 pub struct UpdateOptions<'a> {
@@ -530,6 +566,8 @@ pub struct UpdateOptions<'a> {
     pub transport: TransportSecurity,
     /// Network timeouts for slow or stalled connections.
     pub timeouts: UpdateTimeouts,
+    /// Attestation verification policy.
+    pub attestation: AttestationPolicy,
 }
 
 /// Outcome of [`run_update_with_options`].
@@ -548,6 +586,8 @@ pub enum UpdateOutcome {
         sha256: String,
         /// Resolved release tag, when known.
         tag: Option<String>,
+        /// Outcome of GitHub build provenance verification.
+        attestation: AttestationStatus,
     },
 }
 
@@ -614,12 +654,57 @@ pub async fn run_update_with_options(
 
     let sums = fetch_bytes(&client, &format!("{base}/{CHECKSUMS_FILE}")).await?;
     let binary = fetch_bytes(&client, &format!("{base}/{asset}")).await?;
-    let sha256 = install_verified_binary(&String::from_utf8_lossy(&sums), asset, &binary, target)?;
+    let sha256 = verify_sha256(&String::from_utf8_lossy(&sums), asset, &binary)?;
+    let attestation = verify_binary_attestation(asset, &binary, &options.attestation)?;
+    replace_binary_atomic(target, &binary)?;
     Ok(UpdateOutcome::Updated {
         asset,
         sha256,
         tag: resolved_tag,
+        attestation,
     })
+}
+
+fn verify_binary_attestation(
+    asset: &str,
+    bytes: &[u8],
+    policy: &AttestationPolicy,
+) -> Result<AttestationStatus, CliError> {
+    let gh_program: &Path = match policy {
+        AttestationPolicy::SystemGh => Path::new("gh"),
+        AttestationPolicy::ExplicitGh(path) => path.as_path(),
+        AttestationPolicy::SkipMissingGh => return Ok(AttestationStatus::SkippedGhMissing),
+    };
+    let mut tmp = NamedTempFile::new().map_err(io_err(Path::new("attestation_temp")))?;
+    let tmp_path = tmp.path().to_path_buf();
+    tmp.write_all(bytes).map_err(io_err(&tmp_path))?;
+    tmp.as_file().sync_all().map_err(io_err(&tmp_path))?;
+
+    let output = match std::process::Command::new(gh_program)
+        .args(["attestation", "verify"])
+        .arg(&tmp_path)
+        .args(["--repo", REPO_SLUG])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AttestationStatus::SkippedGhMissing);
+        }
+        Err(err) => return Err(io_err(gh_program)(err)),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            format!("exited with {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(CliError::AttestationFailed {
+            asset: asset.to_owned(),
+            detail,
+        });
+    }
+    Ok(AttestationStatus::Verified)
 }
 
 async fn resolve_release_base(

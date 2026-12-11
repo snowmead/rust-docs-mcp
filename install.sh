@@ -351,7 +351,20 @@ download_verified_release() {
     fi
 
     info "Verified SHA-256 for ${asset}: ${actual}"
+    verify_attestation "${bin_file}"
     return 0
+}
+
+verify_attestation() {
+    local bin_file="$1"
+    if command_exists gh; then
+        if ! gh attestation verify "${bin_file}" --repo "${REPO_SLUG}" >/dev/null 2>&1; then
+            error "GitHub attestation verification failed for $(basename "${bin_file}"); refusing to install"
+        fi
+        info "Verified GitHub build provenance attestation for $(basename "${bin_file}")"
+    else
+        info "gh not installed; verified SHA-256 checksum only (install gh to verify GitHub attestations)"
+    fi
 }
 
 install_binary_file() {
