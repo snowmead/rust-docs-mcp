@@ -244,14 +244,14 @@ async fn run_with_progress<C: Future<Output = ()>>(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(LoadPhase, String)>();
     let (peer, token) = (context.peer.clone(), context.meta.get_progress_token());
     let forwarder = tokio::spawn(async move {
-        while let Some((phase, msg)) = rx.recv().await {
+        let mut step = 0u64;
+        while let Some((_phase, msg)) = rx.recv().await {
+            step += 1;
             if let Some(ctx) = &task_ctx {
                 ctx.set_status_message(msg.clone());
             }
             if let Some(tok) = &token {
-                let p = ProgressNotificationParam::new(tok.clone(), f64::from(phase as u8))
-                    .with_total(3.0)
-                    .with_message(msg);
+                let p = ProgressNotificationParam::new(tok.clone(), step as f64).with_message(msg);
                 let _ = peer.notify_progress(p).await;
             }
         }

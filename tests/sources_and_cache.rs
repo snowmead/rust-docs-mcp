@@ -1461,6 +1461,80 @@ fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
 }
 
 #[test]
+fn mcp_progress_strictly_increases_for_two_member_workspace() {
+    let ws_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_workspace_fixture(ws_dir.path());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "prog-test", "version": "1.0" }
+            }
+        }),
+    );
+    let _ = read_json_line(&mut stdout);
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "_meta": { "progressToken": "ws-prog" },
+                "arguments": {
+                    "source": { "type": "path", "path": ws_dir.path().to_str().unwrap() }
+                }
+            }
+        }),
+    );
+    let mut steps = Vec::new();
+    let resp = loop {
+        let msg = read_json_line(&mut stdout);
+        if msg["method"] == "notifications/progress" {
+            assert_eq!(msg["params"]["progressToken"], "ws-prog");
+            steps.push(msg["params"]["progress"].as_f64().unwrap());
+        } else {
+            break msg;
+        }
+    };
+    assert_ne!(resp["result"]["isError"], true, "got: {resp}");
+    assert!(
+        steps.len() >= 5,
+        "expected at least 5 progress notifications for 2-member workspace, got: {steps:?}"
+    );
+    assert!(
+        steps.windows(2).all(|w| w[0] < w[1]),
+        "progress values must strictly increase, got: {steps:?}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn parse_cache_request_rejects_invalid_tagged_sources() {
     let bad = CacheCrateParams {
         source: SourceParam::Path {
