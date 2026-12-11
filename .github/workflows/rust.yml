@@ -51,3 +51,36 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+
+  lint-scripts:
+    name: Shellcheck, Actionlint, mawk
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run shellcheck
+        run: shellcheck install.sh
+
+      - name: Run actionlint
+        run: |
+          version="1.7.12"
+          tarball="actionlint_${version}_linux_amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "${tarball}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${version}/${tarball}"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${tarball}" | sha256sum -c -
+          tar -xzf "${tarball}" actionlint
+          ./actionlint
+
+      - name: Test install.sh checksum lookup with mawk 1.3.4
+        run: |
+          mawk -W version 2>&1 | head -n 1
+          eval "$(sed -n '/^lookup_expected_sha256()/,/^}/p' install.sh | sed 's/awk /mawk /')"
+          sums="$(mktemp)"
+          trap 'rm -f "${sums}"' EXIT
+          valid="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          printf '%s  rust-docs-mcp-linux\nshort  bad-asset\n' "${valid}" > "${sums}"
+          test "$(lookup_expected_sha256 "${sums}" rust-docs-mcp-linux)" = "${valid}"
+          test -z "$(lookup_expected_sha256 "${sums}" bad-asset)"

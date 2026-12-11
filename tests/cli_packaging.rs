@@ -2514,3 +2514,92 @@ fn install_sh_falls_back_to_cargo_when_installed_binary_fails_version_check() {
     let installed = fs::read_to_string(install_dir.join("rust-docs-mcp")).unwrap();
     assert!(installed.contains("cargo-fallback-ok"));
 }
+
+#[test]
+fn release_matrix_assets_match_cli_and_installer() {
+    let wf = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release.yml"),
+    )
+    .unwrap();
+    assert!(wf.contains("workflow_dispatch:"));
+    assert!(wf.contains("pull_request:"));
+
+    let mut matrix_assets: Vec<String> = wf
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("asset:")
+                .map(|rest| rest.trim().to_owned())
+        })
+        .collect();
+    matrix_assets.sort();
+    assert_eq!(matrix_assets.len(), 5, "expected 5 release targets");
+
+    let mut cli_assets: Vec<String> = [
+        ("macos", "aarch64"),
+        ("macos", "x86_64"),
+        ("linux", "x86_64"),
+        ("linux", "aarch64"),
+        ("windows", "x86_64"),
+    ]
+    .into_iter()
+    .map(|(os, arch)| cli::release_asset_for(os, arch).unwrap().to_owned())
+    .collect();
+    cli_assets.sort();
+    assert_eq!(
+        matrix_assets, cli_assets,
+        "release.yml matrix assets must match cli::release_asset_for"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let mut sh_assets = Vec::new();
+        for (os, arch) in [
+            ("Darwin", "arm64"),
+            ("Darwin", "x86_64"),
+            ("Linux", "x86_64"),
+            ("Linux", "aarch64"),
+            ("MINGW64_NT-10.0", "x86_64"),
+        ] {
+            let shim = tmp.path().join(format!("mat-{os}-{arch}"));
+            fs::create_dir_all(&shim).unwrap();
+            let fake_uname = shim.join("uname");
+            fs::write(
+                &fake_uname,
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in -s) echo '{os}' ;; -m) echo '{arch}' ;; esac\n"
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
+            let fake_ldd = shim.join("ldd");
+            fs::write(&fake_ldd, "#!/bin/sh\necho 'ldd (GNU libc) 2.35'\n").unwrap();
+            fs::set_permissions(&fake_ldd, fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                shim.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = Command::new("bash")
+                .env("PATH", path)
+                .args([
+                    "-c",
+                    r#"eval "$(sed -n '/^command_exists()/,/^}/p; /^is_musl_linux()/,/^}/p; /^detect_asset()/,/^}/p' "$1")"; detect_asset"#,
+                    "--",
+                ])
+                .arg(install_sh_path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "detect_asset failed for {os}/{arch}");
+            sh_assets.push(String::from_utf8(out.stdout).unwrap().trim().to_owned());
+        }
+        sh_assets.sort();
+        assert_eq!(
+            matrix_assets, sh_assets,
+            "release.yml matrix assets must match install.sh detect_asset"
+        );
+    }
+}
