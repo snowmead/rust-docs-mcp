@@ -2614,9 +2614,7 @@ async fn path_build_does_not_mark_concurrent_source_edit_as_fresh_but_absorbs_ca
 async fn read_tools_read_feature_variant_builds() {
     use rmcp::handler::server::wrapper::Parameters;
     use rust_docs_mcp::mcp::{GetItemParams, McpServer};
-    use rust_docs_mcp::overview::{
-        CrateOverviewParams, OverviewSection, crate_overview_structured,
-    };
+    use rust_docs_mcp::overview::{CrateOverviewParams, OverviewSection, crate_overview};
     use rust_docs_mcp::search::SearchItemsParams;
 
     let src_dir = TempDir::new().unwrap();
@@ -2649,7 +2647,7 @@ async fn read_tools_read_feature_variant_builds() {
     };
 
     // 1. crate_overview reads the sole cached feature variant even when `features` is omitted.
-    let (ov_md, _) = crate_overview_structured(
+    let (ov_md, _) = crate_overview(
         &cache,
         &docs_rs,
         CrateOverviewParams {

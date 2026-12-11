@@ -141,21 +141,6 @@ pub fn resolve_selector_all<'a>(
     }
 }
 
-/// Resolves either a Rust [`ItemPath`] or a numeric [`ItemId`] inside `krate`.
-///
-/// # Errors
-///
-/// Returns [`QueryError::ItemNotFound`] if no item matches.
-pub fn resolve_selector<'a>(
-    krate: &'a Crate,
-    crate_name: &CrateName,
-    version: &CrateVersion,
-    selector: &ItemSelector,
-) -> Result<ResolvedItem<'a>, QueryError> {
-    resolve_selector_all(krate, crate_name, version, selector, None)
-        .map(|mut items| items.remove(0))
-}
-
 /// Resolves `item_path` inside `krate`, returning all matching items when a type
 /// exposes both an associated method and a field under the same name.
 ///

@@ -312,11 +312,6 @@ impl SearchIndex {
         }
     }
 
-    /// Returns the preferred public path for `id` if present in this index.
-    pub fn path_for_id(&self, id: ItemId) -> Option<&str> {
-        self.id_paths.get(&id).map(String::as_str)
-    }
-
     /// Returns the map from indexed [`ItemId`]s to their preferred public paths.
     pub fn id_paths(&self) -> &HashMap<ItemId, String> {
         &self.id_paths
@@ -479,15 +474,6 @@ impl SearchCache {
             capacity,
             entries: StdMutex::new(VecDeque::new()),
         }
-    }
-
-    /// Returns a cached [`SearchIndex`] for `krate`, building it outside the lock on first use.
-    pub fn get_or_build(&self, krate: &Arc<Crate>, crate_name: &CrateName) -> Arc<SearchIndex> {
-        if let Some(hit) = self.lookup(Arc::as_ptr(krate)) {
-            return hit;
-        }
-        let built = Arc::new(SearchIndex::build(krate, crate_name));
-        self.insert(krate, built)
     }
 
     /// Returns a cached [`SearchIndex`] for `krate`, building it on a blocking worker thread on miss.

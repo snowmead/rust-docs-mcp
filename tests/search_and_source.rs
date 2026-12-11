@@ -7,7 +7,7 @@ use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion};
 use rust_docs_mcp::mcp::{GetItemParams, MAX_BATCH_ITEMS, McpServer, ToolError};
-use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector, resolve_selector_all};
+use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector_all};
 use rust_docs_mcp::rustdoc::{self, Span};
 use rust_docs_mcp::search::{
     DEFAULT_SEARCH_LIMIT, ItemKindFilter, SearchError, SearchIndex, SearchItemsParams, SearchMode,
@@ -255,14 +255,14 @@ fn lookup_by_id_and_struct_field_resolves_canonical_paths() {
 
     // Inherent method ID (`151` = `VersionReq::parse`) not present in `krate.paths`.
     let method_sel: ItemSelector = "#151".parse().unwrap();
-    let resolved_method = resolve_selector(&krate, &name, &version, &method_sel).unwrap();
-    assert_eq!(resolved_method.path, "semver::VersionReq::parse");
+    let resolved_method = resolve_selector_all(&krate, &name, &version, &method_sel, None).unwrap();
+    assert_eq!(resolved_method[0].path, "semver::VersionReq::parse");
 
     // Struct field path lookup (`semver::Version::major`).
     let field_sel: ItemSelector = "semver::Version::major".parse().unwrap();
-    let resolved_field = resolve_selector(&krate, &name, &version, &field_sel).unwrap();
-    assert_eq!(resolved_field.item.name.as_deref(), Some("major"));
-    assert_eq!(resolved_field.item.kind_tag(), "field");
+    let resolved_field = resolve_selector_all(&krate, &name, &version, &field_sel, None).unwrap();
+    assert_eq!(resolved_field[0].item.name.as_deref(), Some("major"));
+    assert_eq!(resolved_field[0].item.kind_tag(), "field");
 }
 
 #[test]
@@ -312,13 +312,15 @@ fn id_lookup_reuses_public_reexport_path_and_deterministic_owner_fallback() {
     // Deterministic owner fallback for blanket/trait impl items shared across owners (`#25` in semver).
     let (semver_krate, semver_name, semver_ver) = semver_crate();
     let id_sel: ItemSelector = "#25".parse().unwrap();
-    let first_path = resolve_selector(&semver_krate, &semver_name, &semver_ver, &id_sel)
+    let first_path = resolve_selector_all(&semver_krate, &semver_name, &semver_ver, &id_sel, None)
         .unwrap()
+        .remove(0)
         .path;
     for _ in 0..8 {
         let reparsed = rustdoc::parse_bytes(SEMVER_V61).unwrap();
-        let next_path = resolve_selector(&reparsed, &semver_name, &semver_ver, &id_sel)
+        let next_path = resolve_selector_all(&reparsed, &semver_name, &semver_ver, &id_sel, None)
             .unwrap()
+            .remove(0)
             .path;
         assert_eq!(next_path, first_path);
     }

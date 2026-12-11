@@ -93,29 +93,13 @@ pub struct CrateOverviewOutput {
     pub tree: Option<String>,
 }
 
-/// Builds a compact Markdown overview for a crate according to `params`.
-///
-/// # Errors
-///
-/// Returns an error message if input validation, version resolution, rustdoc
-/// loading, focus lookup, or metadata retrieval fails.
-pub async fn crate_overview(
-    cache: &DocsCache,
-    source: &DocsRsClient,
-    params: CrateOverviewParams,
-) -> Result<String, String> {
-    crate_overview_structured(cache, source, params)
-        .await
-        .map(|(markdown, _)| markdown)
-}
-
 /// Builds both compact Markdown and structured [`CrateOverviewOutput`] for `params`.
 ///
 /// # Errors
 ///
 /// Returns an error message if input validation, version resolution, rustdoc
 /// loading, focus lookup, or metadata retrieval fails.
-pub async fn crate_overview_structured(
+pub async fn crate_overview(
     cache: &DocsCache,
     source: &DocsRsClient,
     params: CrateOverviewParams,

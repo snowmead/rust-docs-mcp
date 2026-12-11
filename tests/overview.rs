@@ -8,8 +8,7 @@ use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion, ItemPath};
 use rust_docs_mcp::mcp::{GetItemParams, McpServer};
 use rust_docs_mcp::overview::{
-    CrateOverviewParams, OverviewSection, crate_overview, crate_overview_structured,
-    render_structure,
+    CrateOverviewParams, OverviewSection, crate_overview, render_structure,
 };
 use rust_docs_mcp::query::IncludeSection;
 use rust_docs_mcp::rustdoc;
@@ -324,7 +323,7 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
     write_atomic(&json_path, nested_fixture_json()).unwrap();
     write_multi_target_local_crate(&json_path.parent().unwrap().join("source"));
 
-    let full = crate_overview(
+    let (full, _) = crate_overview(
         &cache,
         &source,
         CrateOverviewParams {
@@ -383,7 +382,7 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
     );
 
     // Empty sections returns header only.
-    let header_only = crate_overview(
+    let (header_only, _) = crate_overview(
         &cache,
         &source,
         CrateOverviewParams {
@@ -406,7 +405,7 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
     // Warm call uses cached metadata.json quickly.
     let t0 = Instant::now();
     for _ in 0..20 {
-        let out = crate_overview(
+        let (out, _) = crate_overview(
             &cache,
             &source,
             CrateOverviewParams {
@@ -575,7 +574,7 @@ async fn live_docs_rs_crate_overview_clap() {
     let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
     let source = DocsRsClient::new().unwrap();
 
-    let out = crate_overview(
+    let (out, _) = crate_overview(
         &cache,
         &source,
         CrateOverviewParams {
@@ -606,7 +605,7 @@ async fn live_docs_rs_crate_overview_clap() {
 
     // Warm focused call should be fast and offline.
     let t0 = Instant::now();
-    let focused = crate_overview(
+    let (focused, _) = crate_overview(
         &cache,
         &source,
         CrateOverviewParams {
@@ -658,7 +657,7 @@ async fn explicit_registry_source_uses_source_crate_for_load_and_labels() {
         version: Some("1.0.28".to_owned()),
     };
 
-    let (md, data) = crate_overview_structured(
+    let (md, data) = crate_overview(
         &cache,
         &source,
         CrateOverviewParams {
@@ -738,7 +737,7 @@ async fn registry_slot_with_source_json_renders_dependency_tree_offline() {
     )
     .unwrap();
 
-    let (md, data) = crate_overview_structured(
+    let (md, data) = crate_overview(
         &cache,
         &source,
         CrateOverviewParams {

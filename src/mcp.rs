@@ -161,7 +161,7 @@ impl McpServer {
         Parameters(params): Parameters<crate::overview::CrateOverviewParams>,
     ) -> Result<surface::StructuredResult<crate::overview::CrateOverviewOutput>, String> {
         let (text, data) =
-            crate::overview::crate_overview_structured(&self.cache, &self.source, params).await?;
+            crate::overview::crate_overview(&self.cache, &self.source, params).await?;
         Ok(surface::StructuredResult {
             text,
             data,
@@ -262,18 +262,6 @@ struct RenderedItems {
 }
 
 impl McpServer {
-    /// Executes `search_items` returning a typed [`ToolError`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ToolError`] if input validation, version resolution, fetching,
-    /// caching, parsing, or search fails.
-    pub async fn run_search(&self, params: SearchItemsParams) -> Result<String, ToolError> {
-        self.run_search_structured(params)
-            .await
-            .map(|(text, _)| text)
-    }
-
     async fn run_search_structured(
         &self,
         params: SearchItemsParams,
