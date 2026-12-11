@@ -558,6 +558,7 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
             SourceReadError::Io { path: _, source: _ } => internal_err(err),
         },
         ToolError::SourceLoad(_) => invalid_err(err),
+        ToolError::TaskJoin(_) => internal_err(err),
     }
 }
 

@@ -10,7 +10,6 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use thiserror::Error;
 
@@ -18,20 +17,12 @@ use thiserror::Error;
 pub const DEFAULT_SEARCH_LIMIT: usize = 20;
 
 const MAX_SEARCH_LIMIT: usize = 200;
+const MAX_QUERY_TOKENS: usize = 16;
 const MAX_SUMMARY_CHARS: usize = 120;
-const VALID_KINDS: &str = "module,re-export,struct,field,enum,variant,union,fn,trait,\
-trait alias,type,const,static,macro,proc macro,assoc const,assoc type,\
-extern crate,extern type,primitive";
 
 /// Errors produced when validating search parameters.
 #[derive(Debug, Error)]
 pub enum SearchError {
-    /// Unrecognized item kind filter value.
-    #[error("invalid item kind `{input}`")]
-    InvalidKind {
-        /// Original caller input.
-        input: String,
-    },
     /// Limit was zero.
     #[error("search limit must be at least 1")]
     InvalidLimit,
@@ -51,7 +42,7 @@ pub struct SearchItemsParams {
     /// Matching mode: `"fuzzy"` (default) or `"exact"`.
     pub mode: Option<SearchMode>,
     /// Optional item kind filter (for example `"struct"`, `"fn"`, `"trait"`, `"enum"`, `"macro"`).
-    pub kind: Option<String>,
+    pub kind: Option<ItemKindFilter>,
     /// Optional path prefix or module segment filter (for example `"serde::de"` or `"de"`).
     pub path: Option<String>,
     /// Maximum number of one-line rows to return (default: `20`, max: `200`).
@@ -73,33 +64,94 @@ pub enum SearchMode {
 }
 
 /// Validated item kind filter normalized to [`Item::kind_tag`] labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ItemKindFilter {
-    tag: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKindFilter {
+    /// Rust module (`mod`).
+    #[serde(alias = "mod")]
+    Module,
+    /// Public re-export (`pub use`).
+    #[serde(
+        rename = "re-export",
+        alias = "re_export",
+        alias = "reexport",
+        alias = "use"
+    )]
+    ReExport,
+    /// Struct definition.
+    Struct,
+    /// Struct field.
+    #[serde(alias = "struct_field")]
+    Field,
+    /// Enum definition.
+    Enum,
+    /// Enum variant.
+    Variant,
+    /// Union definition.
+    Union,
+    /// Function or method.
+    #[serde(alias = "function", alias = "method")]
+    Fn,
+    /// Trait definition.
+    Trait,
+    /// Trait alias.
+    #[serde(alias = "trait alias")]
+    TraitAlias,
+    /// Type alias.
+    #[serde(alias = "type_alias")]
+    Type,
+    /// Constant item.
+    #[serde(alias = "constant")]
+    Const,
+    /// Static item.
+    Static,
+    /// Declarative macro (`macro_rules!`).
+    Macro,
+    /// Procedural macro.
+    #[serde(alias = "proc macro")]
+    ProcMacro,
+    /// Associated constant.
+    #[serde(alias = "assoc const")]
+    AssocConst,
+    /// Associated type.
+    #[serde(alias = "assoc type")]
+    AssocType,
+    /// Extern crate declaration.
+    #[serde(alias = "extern crate")]
+    ExternCrate,
+    /// Extern type declaration.
+    #[serde(alias = "extern type")]
+    ExternType,
+    /// Primitive type.
+    Primitive,
 }
 
-impl FromStr for ItemKindFilter {
-    type Err = SearchError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
-        let mapped = match norm.as_str() {
-            "mod" => "module",
-            "use" | "reexport" | "re_export" => "re-export",
-            "struct_field" => "field",
-            "function" | "method" => "fn",
-            "type_alias" => "type",
-            "constant" => "const",
-            other => other,
-        };
-        let spaced = mapped.replace('_', " ");
-        VALID_KINDS
-            .split(',')
-            .find(|k| *k == mapped || *k == spaced)
-            .map(|tag| Self { tag })
-            .ok_or_else(|| SearchError::InvalidKind {
-                input: raw.to_owned(),
-            })
+impl ItemKindFilter {
+    /// Returns the matching [`Item::kind_tag`] label.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Module => "module",
+            Self::ReExport => "re-export",
+            Self::Struct => "struct",
+            Self::Field => "field",
+            Self::Enum => "enum",
+            Self::Variant => "variant",
+            Self::Union => "union",
+            Self::Fn => "fn",
+            Self::Trait => "trait",
+            Self::TraitAlias => "trait alias",
+            Self::Type => "type",
+            Self::Const => "const",
+            Self::Static => "static",
+            Self::Macro => "macro",
+            Self::ProcMacro => "proc macro",
+            Self::AssocConst => "assoc const",
+            Self::AssocType => "assoc type",
+            Self::ExternCrate => "extern crate",
+            Self::ExternType => "extern type",
+            Self::Primitive => "primitive",
+        }
     }
 }
 
@@ -143,12 +195,13 @@ pub struct SearchResults<'a> {
 pub struct SearchIndex {
     entries: Vec<SearchEntry>,
     postings: HashMap<String, Vec<Posting>>,
+    id_paths: HashMap<ItemId, String>,
 }
 
 impl SearchIndex {
     /// Builds an in-memory search index from `krate`.
     pub fn build(krate: &Crate, crate_name: &CrateName) -> Self {
-        let mut entries = collect_entries(krate, crate_name);
+        let (mut entries, id_paths) = collect_entries(krate, crate_name);
         entries.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.id.cmp(&b.id)));
         let mut postings: HashMap<String, Vec<Posting>> = HashMap::new();
         for (idx, entry) in entries.iter().enumerate() {
@@ -174,7 +227,21 @@ impl SearchIndex {
                 });
             }
         }
-        Self { entries, postings }
+        Self {
+            entries,
+            postings,
+            id_paths,
+        }
+    }
+
+    /// Returns the preferred public path for `id` if present in this index.
+    pub fn path_for_id(&self, id: ItemId) -> Option<&str> {
+        self.id_paths.get(&id).map(String::as_str)
+    }
+
+    /// Returns the map from indexed [`ItemId`]s to their preferred public paths.
+    pub fn id_paths(&self) -> &HashMap<ItemId, String> {
+        &self.id_paths
     }
 
     /// Runs a fuzzy, exact, or browse search against this index.
@@ -207,7 +274,7 @@ impl SearchIndex {
         let q_lower = query.to_ascii_lowercase();
         let mut q_tokens = Vec::new();
         for_each_token(query, false, |t| {
-            if !q_tokens.contains(&t) {
+            if q_tokens.len() < MAX_QUERY_TOKENS && !q_tokens.contains(&t) {
                 q_tokens.push(t);
             }
         });
@@ -336,8 +403,49 @@ impl SearchCache {
         }
     }
 
-    /// Returns a cached [`SearchIndex`] for `krate`, building it once on first use.
+    /// Returns a cached [`SearchIndex`] for `krate`, building it outside the lock on first use.
     pub fn get_or_build(&self, krate: &Arc<Crate>, crate_name: &CrateName) -> Arc<SearchIndex> {
+        if let Some(hit) = self.lookup(Arc::as_ptr(krate)) {
+            return hit;
+        }
+        let built = Arc::new(SearchIndex::build(krate, crate_name));
+        self.insert(krate, built)
+    }
+
+    /// Returns a cached [`SearchIndex`] for `krate`, building it on a blocking worker thread on miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`tokio::task::JoinError`] if the blocking build task panics or is cancelled.
+    pub async fn get_or_build_async(
+        &self,
+        krate: Arc<Crate>,
+        crate_name: CrateName,
+    ) -> Result<Arc<SearchIndex>, tokio::task::JoinError> {
+        if let Some(hit) = self.lookup(Arc::as_ptr(&krate)) {
+            return Ok(hit);
+        }
+        let krate_for_build = Arc::clone(&krate);
+        let built = tokio::task::spawn_blocking(move || {
+            Arc::new(SearchIndex::build(&krate_for_build, &crate_name))
+        })
+        .await?;
+        Ok(self.insert(&krate, built))
+    }
+
+    fn lookup(&self, ptr: *const Crate) -> Option<Arc<SearchIndex>> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.krate.strong_count() > 0);
+        let pos = guard
+            .iter()
+            .position(|e| std::ptr::eq(e.krate.as_ptr(), ptr))?;
+        let entry = guard.remove(pos)?;
+        let hit = Arc::clone(&entry.index);
+        guard.push_back(entry);
+        Some(hit)
+    }
+
+    fn insert(&self, krate: &Arc<Crate>, built: Arc<SearchIndex>) -> Arc<SearchIndex> {
         let ptr = Arc::as_ptr(krate);
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|e| e.krate.strong_count() > 0);
@@ -350,7 +458,6 @@ impl SearchCache {
             guard.push_back(entry);
             return hit;
         }
-        let built = Arc::new(SearchIndex::build(krate, crate_name));
         if guard.len() >= self.capacity.get() {
             guard.pop_front();
         }
@@ -383,16 +490,19 @@ struct ScoredEntry {
 struct Collector<'a> {
     krate: &'a Crate,
     entries: Vec<SearchEntry>,
-    seen_paths: HashSet<String>,
+    seen: HashSet<(String, ItemId)>,
+    id_paths: HashMap<ItemId, (bool, String)>,
     visited: HashSet<ItemId>,
     active_mods: HashSet<ItemId>,
+    from_root: bool,
 }
 
 impl<'a> Collector<'a> {
     fn push(&mut self, item: &Item, name: &str, path: String, fallback: Option<&str>) {
-        if matches!(item.inner, ItemKind::Impl(_)) || !self.seen_paths.insert(path.clone()) {
+        if matches!(item.inner, ItemKind::Impl(_)) || !self.seen.insert((path.clone(), item.id)) {
             return;
         }
+        self.record_id_path(item.id, &path);
         self.entries.push(SearchEntry {
             id: item.id,
             name_lower: name.to_ascii_lowercase(),
@@ -403,6 +513,22 @@ impl<'a> Collector<'a> {
                 .or_else(|| fallback.map(str::to_owned))
                 .unwrap_or_default(),
         });
+    }
+
+    fn record_id_path(&mut self, id: ItemId, candidate: &str) {
+        let from_root = self.from_root;
+        match self.id_paths.get_mut(&id) {
+            Some((existing_root, existing_path)) => {
+                if is_better_public_path(from_root, candidate, *existing_root, existing_path) {
+                    *existing_root = from_root;
+                    existing_path.clear();
+                    existing_path.push_str(candidate);
+                }
+            }
+            None => {
+                self.id_paths.insert(id, (from_root, candidate.to_owned()));
+            }
+        }
     }
 
     fn descend(&mut self, item: &'a Item, name: &str, path: String) {
@@ -476,13 +602,18 @@ impl<'a> Collector<'a> {
     }
 }
 
-fn collect_entries(krate: &Crate, crate_name: &CrateName) -> Vec<SearchEntry> {
+fn collect_entries(
+    krate: &Crate,
+    crate_name: &CrateName,
+) -> (Vec<SearchEntry>, HashMap<ItemId, String>) {
     let mut c = Collector {
         krate,
         entries: Vec::new(),
-        seen_paths: HashSet::new(),
+        seen: HashSet::new(),
+        id_paths: HashMap::new(),
         visited: HashSet::new(),
         active_mods: HashSet::new(),
+        from_root: true,
     };
     if let Some(root) = krate.index.get(&krate.root) {
         let name = root
@@ -491,6 +622,7 @@ fn collect_entries(krate: &Crate, crate_name: &CrateName) -> Vec<SearchEntry> {
             .map_or_else(|| crate_name.lib_ident(), str::to_owned);
         c.descend(root, &name, name.clone());
     }
+    c.from_root = false;
     for (id, summary) in &krate.paths {
         if summary.crate_id == LOCAL_CRATE_ID
             && !c.visited.contains(id)
@@ -504,7 +636,20 @@ fn collect_entries(krate: &Crate, crate_name: &CrateName) -> Vec<SearchEntry> {
             c.descend(item, name, summary.path.join("::"));
         }
     }
-    c.entries
+    let id_paths = c
+        .id_paths
+        .into_iter()
+        .map(|(id, (_, path))| (id, path))
+        .collect();
+    (c.entries, id_paths)
+}
+
+fn is_better_public_path(cand_root: bool, cand: &str, existing_root: bool, existing: &str) -> bool {
+    if cand_root != existing_root {
+        return cand_root;
+    }
+    (cand.matches("::").count(), cand.len(), cand)
+        < (existing.matches("::").count(), existing.len(), existing)
 }
 
 fn token_match_factor(qt: &str, tok: &str, mode: SearchMode, max_dist: usize) -> Option<f64> {
@@ -524,7 +669,7 @@ fn token_match_factor(qt: &str, tok: &str, mode: SearchMode, max_dist: usize) ->
 }
 
 fn matches_filters(entry: &SearchEntry, kind: Option<ItemKindFilter>, path: Option<&str>) -> bool {
-    if kind.is_some_and(|expected| entry.kind != expected.tag) {
+    if kind.is_some_and(|expected| entry.kind != expected.tag()) {
         return false;
     }
     let Some(f) = path else {

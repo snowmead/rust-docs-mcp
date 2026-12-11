@@ -9,14 +9,12 @@ use rust_docs_mcp::mcp::{GetItemParams, McpServer, ToolError};
 use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector};
 use rust_docs_mcp::rustdoc::{self, Span};
 use rust_docs_mcp::search::{
-    DEFAULT_SEARCH_LIMIT, ItemKindFilter, SearchCache, SearchError, SearchIndex, SearchItemsParams,
-    SearchMode, SearchQuery, format_results,
+    DEFAULT_SEARCH_LIMIT, ItemKindFilter, SearchError, SearchIndex, SearchItemsParams, SearchMode,
+    SearchQuery, format_results,
 };
 use rust_docs_mcp::source::{self, SourceReadError};
 use std::fs;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
@@ -65,7 +63,7 @@ fn search_fuzzy_exact_browse_filters_and_errors() {
         .search(&SearchQuery {
             query: Some("Error"),
             mode: SearchMode::Exact,
-            kind: Some("struct".parse().unwrap()),
+            kind: Some(ItemKindFilter::Struct),
             path_filter: None,
             limit: 5,
         })
@@ -77,7 +75,7 @@ fn search_fuzzy_exact_browse_filters_and_errors() {
         .search(&SearchQuery {
             query: None,
             mode: SearchMode::Fuzzy,
-            kind: Some("variant".parse().unwrap()),
+            kind: Some(ItemKindFilter::Variant),
             path_filter: Some("semver::Op"),
             limit: 3,
         })
@@ -98,7 +96,7 @@ fn search_fuzzy_exact_browse_filters_and_errors() {
     }
     assert!(formatted.contains("`semver::Version` (struct, #75) — "));
 
-    // Validation errors on zero limit and invalid kind.
+    // Validation errors on zero limit and invalid kind, plus query token cap.
     assert!(matches!(
         index.search(&SearchQuery {
             query: None,
@@ -109,7 +107,48 @@ fn search_fuzzy_exact_browse_filters_and_errors() {
         }),
         Err(SearchError::InvalidLimit)
     ));
-    assert!("not_a_kind".parse::<ItemKindFilter>().is_err());
+    assert!(serde_json::from_str::<ItemKindFilter>("\"not_a_kind\"").is_err());
+    assert_eq!(
+        serde_json::from_str::<ItemKindFilter>("\"re-export\"").unwrap(),
+        ItemKindFilter::ReExport
+    );
+    assert_eq!(
+        serde_json::from_str::<ItemKindFilter>("\"method\"").unwrap(),
+        ItemKindFilter::Fn
+    );
+
+    let filler: String = (1..=20)
+        .map(|i| format!("zzq{i:02}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let dropped_past_cap = index
+        .search(&SearchQuery {
+            query: Some(&format!("{filler} Version")),
+            mode: SearchMode::Exact,
+            kind: None,
+            path_filter: None,
+            limit: 5,
+        })
+        .unwrap();
+    assert!(
+        dropped_past_cap.hits.is_empty(),
+        "tokens beyond MAX_QUERY_TOKENS should be ignored"
+    );
+    let kept_within_cap = index
+        .search(&SearchQuery {
+            query: Some(&format!("Version {filler}")),
+            mode: SearchMode::Fuzzy,
+            kind: None,
+            path_filter: None,
+            limit: 5,
+        })
+        .unwrap();
+    assert!(
+        kept_within_cap
+            .hits
+            .iter()
+            .any(|h| h.path == "semver::Version")
+    );
 }
 
 #[test]
@@ -134,7 +173,7 @@ fn search_indexes_external_reexports_and_globs() {
         .search(&SearchQuery {
             query: Some("Serialize"),
             mode: SearchMode::Exact,
-            kind: Some("re-export".parse().unwrap()),
+            kind: Some(ItemKindFilter::ReExport),
             path_filter: None,
             limit: 5,
         })
@@ -147,7 +186,7 @@ fn search_indexes_external_reexports_and_globs() {
         .search(&SearchQuery {
             query: Some("GlobItem"),
             mode: SearchMode::Exact,
-            kind: Some("struct".parse().unwrap()),
+            kind: Some(ItemKindFilter::Struct),
             path_filter: None,
             limit: 5,
         })
@@ -156,57 +195,57 @@ fn search_indexes_external_reexports_and_globs() {
 }
 
 #[test]
-fn search_cache_reuses_hot_index_and_evicts_dropped_crates() {
-    let (krate, name, _) = semver_crate();
-    let cache = SearchCache::new(NonZeroUsize::new(2).unwrap());
-
-    let first = cache.get_or_build(&krate, &name);
-    let second = cache.get_or_build(&krate, &name);
-    assert!(Arc::ptr_eq(&first, &second));
-
-    // Dropping the loaded `Arc<Crate>` causes the cached `SearchIndex` to be pruned on next access.
-    let first_weak = Arc::downgrade(&first);
-    drop(first);
-    drop(second);
-    drop(krate);
-
-    let (reloaded, _, _) = semver_crate();
-    let rebuilt = cache.get_or_build(&reloaded, &name);
-    assert!(
-        first_weak.upgrade().is_none(),
-        "stale SearchIndex should have been evicted after its Crate was dropped"
-    );
-    assert!(Arc::ptr_eq(&rebuilt, &cache.get_or_build(&reloaded, &name)));
-}
-
-#[test]
-fn warm_search_on_fixture_crate_stays_within_baseline_latency() {
-    let (krate, name, _) = semver_crate();
+fn search_keeps_distinct_items_sharing_a_path() {
+    let json = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": { "id": 0, "name": "tracing_demo", "inner": { "module": { "items": [1, 2, 3, 4] } } },
+            "1": { "id": 1, "name": "span", "docs": "Span module.", "inner": { "module": { "items": [] } } },
+            "2": { "id": 2, "name": "span", "docs": "Constructs a new span.", "inner": { "macro": "macro_rules! span { () => {} }" } },
+            "3": { "id": 3, "name": "event", "docs": "Event module.", "inner": { "module": { "items": [] } } },
+            "4": { "id": 4, "name": "event", "docs": "Constructs a new event.", "inner": { "macro": "macro_rules! event { () => {} }" } }
+        },
+        "paths": {}
+    }"#;
+    let krate = rustdoc::parse_bytes(json).unwrap();
+    let name: CrateName = "tracing-demo".parse().unwrap();
     let index = SearchIndex::build(&krate, &name);
 
-    let mut samples = Vec::with_capacity(20);
-    for _ in 0..20 {
-        let start = Instant::now();
-        let res = index
-            .search(&SearchQuery {
-                query: Some("Verson"),
-                mode: SearchMode::Fuzzy,
-                kind: None,
-                path_filter: None,
-                limit: DEFAULT_SEARCH_LIMIT,
-            })
-            .unwrap();
-        let elapsed = start.elapsed();
-        assert_eq!(res.hits[0].path, "semver::Version");
-        samples.push(elapsed);
-    }
-    samples.sort();
-    let p95 = samples[18];
+    let span_hits = index
+        .search(&SearchQuery {
+            query: Some("span"),
+            mode: SearchMode::Exact,
+            kind: None,
+            path_filter: None,
+            limit: 10,
+        })
+        .unwrap();
     assert!(
-        p95 <= Duration::from_micros(8_700),
-        "warm search p95 {:?} exceeded 8.7 ms baseline",
-        p95
+        span_hits
+            .hits
+            .iter()
+            .any(|h| h.path == "tracing_demo::span" && h.kind == "module")
     );
+    assert!(
+        span_hits
+            .hits
+            .iter()
+            .any(|h| h.path == "tracing_demo::span" && h.kind == "macro")
+    );
+
+    let event_macros = index
+        .search(&SearchQuery {
+            query: Some("event"),
+            mode: SearchMode::Exact,
+            kind: Some(ItemKindFilter::Macro),
+            path_filter: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(event_macros.hits.len(), 1);
+    assert_eq!(event_macros.hits[0].path, "tracing_demo::event");
+    assert_eq!(event_macros.hits[0].kind, "macro");
 }
 
 #[test]

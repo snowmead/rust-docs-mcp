@@ -9,8 +9,7 @@ use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::query::{self, IncludeSection, ItemSelector, QueryError};
 use crate::rustdoc::Crate;
 use crate::search::{
-    self, DEFAULT_SEARCH_LIMIT, ItemKindFilter, SearchCache, SearchError, SearchItemsParams,
-    SearchQuery,
+    self, DEFAULT_SEARCH_LIMIT, SearchCache, SearchError, SearchItemsParams, SearchQuery,
 };
 use crate::source::{self, DEFAULT_CONTEXT_LINES, SourceReadError};
 use crate::sources::{self, Source, SourceLoadError};
@@ -68,6 +67,9 @@ pub enum ToolError {
     /// Explicit Git or Path source lookup failed.
     #[error(transparent)]
     SourceLoad(#[from] SourceLoadError),
+    /// Blocking worker task failed.
+    #[error("background task failed: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 /// Wire parameters for the `get_item` tool (shared by MCP and CLI `call`).
@@ -222,15 +224,17 @@ impl McpServer {
     /// Returns [`ToolError`] if input validation, version resolution, fetching,
     /// caching, parsing, or search fails.
     pub async fn run_search(&self, params: SearchItemsParams) -> Result<String, ToolError> {
-        let kind: Option<ItemKindFilter> = params.kind.as_deref().map(str::parse).transpose()?;
         let loaded = self
             .load_crate(&params.crate_name, params.version.as_deref(), None, None)
             .await?;
-        let index = self.search.get_or_build(&loaded.krate, &loaded.name);
+        let index = self
+            .search
+            .get_or_build_async(Arc::clone(&loaded.krate), loaded.name.clone())
+            .await?;
         let results = index.search(&SearchQuery {
             query: params.query.as_deref(),
             mode: params.mode.unwrap_or_default(),
-            kind,
+            kind: params.kind,
             path_filter: params.path.as_deref(),
             limit: params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
         })?;
