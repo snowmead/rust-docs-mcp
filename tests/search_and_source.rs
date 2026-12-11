@@ -1,11 +1,14 @@
 //! Offline tests for `search_items`, warm search latency, batch/ID `get_item`,
 //! and safe cached/registry source reading.
 
+mod common;
+
+use common::mock_http::{MockHttp, response};
 use rmcp::handler::server::wrapper::Parameters;
 use rust_docs_mcp::cache::{CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::cache_tools::SourceParam;
-use rust_docs_mcp::docs_rs::DocsRsClient;
-use rust_docs_mcp::domain::{CrateName, CrateVersion};
+use rust_docs_mcp::docs_rs::{DocsRsClient, Endpoints, SourceError};
+use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
 use rust_docs_mcp::mcp::{GetItemParams, MAX_BATCH_ITEMS, McpServer, ToolError};
 use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector, resolve_selector_all};
 use rust_docs_mcp::rustdoc::{self, Span};
@@ -797,83 +800,75 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use sha2::{Digest as _, Sha256};
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
     use tar::{Builder, EntryType, Header};
 
-    // Build a valid `.crate` tar.gz containing `src/lib.rs` covering `Version`'s span (158..164).
+    // A valid `.crate` tar.gz whose `src/lib.rs` covers `Version`'s span (158..164).
     let mut lines: Vec<String> = (1..=180).map(|n| format!("// line {n}")).collect();
     lines[157] = "pub struct Version { /* FETCHED_CRATE_ARCHIVE */".to_owned();
     lines[163] = "}".to_owned();
-    let lib_src = lines.join("\n");
-
-    let enc = GzEncoder::new(Vec::new(), Compression::fast());
-    let mut builder = Builder::new(enc);
-    let add_file = |b: &mut Builder<GzEncoder<Vec<u8>>>, path: &str, body: &[u8]| {
+    let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (path, body) in [
+        (
+            "pkg-0.1.0/Cargo.toml",
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n".to_owned(),
+        ),
+        ("pkg-0.1.0/src/lib.rs", lines.join("\n")),
+    ] {
         let mut h = Header::new_gnu();
         h.set_entry_type(EntryType::Regular);
         h.set_size(body.len() as u64);
         h.set_mode(0o644);
         h.set_cksum();
-        b.append_data(&mut h, path, body).unwrap();
-    };
-    add_file(
-        &mut builder,
-        "docs-rs-src-demo-0.1.0/Cargo.toml",
-        b"[package]\nname = \"docs-rs-src-demo\"\nversion = \"0.1.0\"\n",
-    );
-    add_file(
-        &mut builder,
-        "docs-rs-src-demo-0.1.0/src/lib.rs",
-        lib_src.as_bytes(),
-    );
-    let archive_bytes = builder.into_inner().unwrap().finish().unwrap();
-    let cksum: String = Sha256::digest(&archive_bytes)
+        builder.append_data(&mut h, path, body.as_bytes()).unwrap();
+    }
+    let archive = builder.into_inner().unwrap().finish().unwrap();
+    let cksum: String = Sha256::digest(&archive)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let index_body = format!(
-        "{{\"name\":\"docs-rs-src-demo\",\"vers\":\"0.1.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
-    );
+    let zero_cksum = "0".repeat(64);
+    let served_zero_cksum = zero_cksum.clone();
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let archive_clone = archive_bytes.clone();
-    let index_clone = index_body.clone();
-    let server_thread = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 2048];
-            let n = stream.read(&mut req_buf).unwrap();
-            let req = String::from_utf8_lossy(&req_buf[..n]);
-            let body: &[u8] = if req.contains(".crate") {
-                &archive_clone
-            } else {
-                index_clone.as_bytes()
-            };
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(header.as_bytes()).unwrap();
-            stream.write_all(body).unwrap();
+    // `src-ok` serves a matching archive, `src-bad` a checksum mismatch, `src-down` HTTP 500.
+    let server = MockHttp::start(move |path| {
+        let index = |sum: &str| {
+            let line = format!(r#"{{"name":"pkg","vers":"0.1.0","cksum":"{sum}","yanked":false}}"#);
+            response("200 OK", line.as_bytes())
+        };
+        match path.rsplit('/').next().unwrap_or_default() {
+            "src-ok" | "src-down" => index(&cksum),
+            "src-bad" => index(&served_zero_cksum),
+            "src-ok-0.1.0.crate" | "src-bad-0.1.0.crate" => response("200 OK", &archive),
+            _ => response("500 Internal Server Error", b""),
         }
     });
 
     let cache_dir = TempDir::new().unwrap();
     let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
-    let name: CrateName = "docs-rs-src-demo".parse().unwrap();
     let version = CrateVersion::new("0.1.0".parse().unwrap());
     let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
-    write_atomic(&cache.crate_json_path(&name, &version), &json_bytes).unwrap();
+    let source_manifest = |name: &str| {
+        let name: CrateName = name.parse().unwrap();
+        write_atomic(&cache.crate_json_path(&name, &version), &json_bytes).unwrap();
+        cache
+            .crate_json_path(&name, &version)
+            .with_file_name("source")
+            .join("Cargo.toml")
+    };
+    let ok_manifest = source_manifest("src-ok");
+    let bad_manifest = source_manifest("src-bad");
+    let down_manifest = source_manifest("src-down");
 
-    let base = format!("http://{addr}");
-    let docs_rs = DocsRsClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
+    let docs_rs = DocsRsClient::with_endpoints(Endpoints {
+        index: server.url(),
+        docs: server.url(),
+        archive: server.url(),
+    })
+    .unwrap();
     let server = McpServer::new(cache, docs_rs);
-
-    let md = server
-        .lookup_item(GetItemParams {
-            crate_name: "docs-rs-src-demo".to_owned(),
+    let get_source = |crate_name: &str| {
+        server.lookup_item(GetItemParams {
+            crate_name: crate_name.to_owned(),
             version: Some("0.1.0".to_owned()),
             path: Some("75".to_owned()),
             items: None,
@@ -885,36 +880,76 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
             no_default_features: None,
             all_features: None,
         })
+    };
+
+    let ok_md = get_source("src-ok").await.unwrap();
+    assert!(ok_md.contains("FETCHED_CRATE_ARCHIVE"), "got:\n{ok_md}");
+    assert!(ok_manifest.is_file());
+
+    // A failed fetch keeps the signature and says why the source is missing.
+    for (crate_name, manifest, cause) in [
+        ("src-bad", &bad_manifest, zero_cksum.as_str()),
+        ("src-down", &down_manifest, "HTTP 500"),
+    ] {
+        let md = get_source(crate_name).await.unwrap();
+        assert!(md.contains("pub struct Version"), "got:\n{md}");
+        assert!(md.contains(cause), "got:\n{md}");
+        assert!(md.contains("cache_crate"), "got:\n{md}");
+        assert!(!md.contains("FETCHED_CRATE_ARCHIVE"), "got:\n{md}");
+        assert!(
+            !manifest.exists(),
+            "{crate_name} source must not be extracted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn docs_rs_client_caps_rustdoc_and_index_response_bodies() {
+    let server = MockHttp::start(|path| {
+        if path.ends_with("/json") {
+            // Announces one byte more than the 512 MiB rustdoc JSON cap.
+            b"HTTP/1.1 200 OK\r\nContent-Length: 536870913\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            // Streams one byte more than the 32 MiB index cap, with no `Content-Length`.
+            let mut out = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+            out.resize(out.len() + 32 * 1024 * 1024 + 1, b'x');
+            out
+        }
+    });
+    let client = DocsRsClient::with_endpoints(Endpoints {
+        index: server.url(),
+        docs: server.url(),
+        archive: server.url(),
+    })
+    .unwrap();
+    let name: CrateName = "capped".parse().unwrap();
+
+    let docs_err = client
+        .fetch_rustdoc_json(&name, &CrateVersion::new("1.0.0".parse().unwrap()))
         .await
-        .unwrap();
+        .unwrap_err();
     assert!(
-        md.contains("FETCHED_CRATE_ARCHIVE"),
-        "expected get_item to download and extract missing .crate source, got:\n{md}"
+        matches!(
+            docs_err,
+            SourceError::ResponseTooLarge {
+                url: _,
+                limit_bytes: 536_870_912
+            }
+        ),
+        "got: {docs_err:?}"
     );
-    server_thread.join().unwrap();
-
-    // When download fails (server now closed), mixed-section request gives actionable per-item error.
-    let cache2 = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
-    let name2: CrateName = "docs-rs-src-offline".parse().unwrap();
-    write_atomic(&cache2.crate_json_path(&name2, &version), &json_bytes).unwrap();
-    let offline_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "docs-rs-src-offline".to_owned(),
-            version: Some("0.1.0".to_owned()),
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Signature, IncludeSection::Source]),
-            context_lines: Some(0),
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
+    let index_err = client
+        .resolve_version(&name, &VersionSpec::Latest)
         .await
-        .unwrap();
+        .unwrap_err();
     assert!(
-        offline_md.contains("cache_crate"),
-        "expected actionable hint on offline source failure, got:\n{offline_md}"
+        matches!(
+            index_err,
+            SourceError::ResponseTooLarge {
+                url: _,
+                limit_bytes: 33_554_432
+            }
+        ),
+        "got: {index_err:?}"
     );
 }
