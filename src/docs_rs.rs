@@ -1,0 +1,247 @@
+//! crates.io version resolution and docs.rs prebuilt rustdoc JSON fetching.
+
+use crate::domain::{CrateName, CrateVersion, VersionSpec};
+use reqwest::StatusCode;
+use semver::Version;
+use serde::Deserialize;
+use std::time::Duration;
+use thiserror::Error;
+
+const INDEX_BASE_URL: &str = "https://index.crates.io";
+const DOCS_BASE_URL: &str = "https://docs.rs";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Errors produced while resolving crate versions or fetching rustdoc JSON.
+#[derive(Debug, Error)]
+pub enum SourceError {
+    /// Failed to build the HTTP client.
+    #[error("failed to initialize HTTP client: {0}")]
+    HttpClientInit(#[source] reqwest::Error),
+    /// Network or transport failure talking to crates.io or docs.rs.
+    #[error("HTTP request to `{url}` failed: {source}")]
+    HttpRequest {
+        /// Request URL.
+        url: String,
+        /// Underlying reqwest error.
+        #[source]
+        source: reqwest::Error,
+    },
+    /// Unexpected non-success HTTP status code.
+    #[error("HTTP request to `{url}` returned status {status}")]
+    HttpStatus {
+        /// Request URL.
+        url: String,
+        /// Returned HTTP status code.
+        status: StatusCode,
+    },
+    /// Crate was not found in the crates.io sparse index.
+    #[error("crate `{crate_name}` was not found on crates.io")]
+    CrateNotFound {
+        /// Missing crate name.
+        crate_name: CrateName,
+    },
+    /// No non-yanked crate version matched the requested version spec.
+    #[error("no non-yanked version of `{crate_name}` matches `{spec}`")]
+    VersionNotFound {
+        /// Requested crate name.
+        crate_name: CrateName,
+        /// Unmatched version selector.
+        spec: VersionSpec,
+    },
+    /// docs.rs does not serve prebuilt rustdoc JSON for this crate version.
+    #[error(
+        "docs.rs has no prebuilt rustdoc JSON for `{crate_name}` {version} \
+         (docs.rs serves rustdoc JSON for releases built since 2025-05-23, \
+         or the docs.rs build may have failed)"
+    )]
+    DocsRsUnavailable {
+        /// Requested crate name.
+        crate_name: CrateName,
+        /// Resolved crate version.
+        version: CrateVersion,
+    },
+}
+
+/// HTTP source backed by the crates.io sparse index and docs.rs rustdoc JSON endpoint.
+#[derive(Clone)]
+pub struct DocsRsClient {
+    client: reqwest::Client,
+}
+
+impl DocsRsClient {
+    /// Creates a client pointing at `index.crates.io` and `docs.rs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::HttpClientInit`] if the TLS/HTTP client cannot be built.
+    pub fn new() -> Result<Self, SourceError> {
+        let user_agent = format!(
+            "{}/{} (+{})",
+            env!("CARGO_PKG_NAME"),
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_REPOSITORY")
+        );
+        let client = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(SourceError::HttpClientInit)?;
+        Ok(Self { client })
+    }
+
+    /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if the sparse-index request fails or no version matches.
+    pub async fn resolve_version(
+        &self,
+        name: &CrateName,
+        spec: &VersionSpec,
+    ) -> Result<CrateVersion, SourceError> {
+        let url = format!("{INDEX_BASE_URL}/{}", name.sparse_index_path());
+        let bytes = self
+            .get_bytes(url, |status| {
+                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
+                    crate_name: name.clone(),
+                })
+            })
+            .await?;
+        let body = String::from_utf8_lossy(&bytes);
+        resolve_from_index_lines(&body, spec, name)
+    }
+
+    /// Downloads raw (possibly zstd-compressed) rustdoc JSON bytes for `(name, version)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if the docs.rs request fails or docs.rs serves no JSON.
+    pub async fn fetch_rustdoc_json(
+        &self,
+        name: &CrateName,
+        version: &CrateVersion,
+    ) -> Result<Vec<u8>, SourceError> {
+        let url = format!("{DOCS_BASE_URL}/crate/{name}/{version}/json");
+        self.get_bytes(url, |status| {
+            matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE).then(|| {
+                SourceError::DocsRsUnavailable {
+                    crate_name: name.clone(),
+                    version: version.clone(),
+                }
+            })
+        })
+        .await
+    }
+
+    async fn get_bytes(
+        &self,
+        url: String,
+        on_status: impl FnOnce(StatusCode) -> Option<SourceError>,
+    ) -> Result<Vec<u8>, SourceError> {
+        let resp =
+            self.client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|source| SourceError::HttpRequest {
+                    url: url.clone(),
+                    source,
+                })?;
+        let status = resp.status();
+        if let Some(err) = on_status(status) {
+            return Err(err);
+        }
+        if !status.is_success() {
+            return Err(SourceError::HttpStatus { url, status });
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|source| SourceError::HttpRequest { url, source })?;
+        Ok(bytes.to_vec())
+    }
+}
+
+#[derive(Deserialize)]
+struct SparseIndexEntry {
+    vers: String,
+    #[serde(default)]
+    yanked: bool,
+}
+
+/// Resolves `spec` against newline-delimited crates.io sparse index JSON records.
+pub(crate) fn resolve_from_index_lines(
+    body: &str,
+    spec: &VersionSpec,
+    crate_name: &CrateName,
+) -> Result<CrateVersion, SourceError> {
+    let versions: Vec<Version> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
+        .filter(|entry| !entry.yanked)
+        .filter_map(|entry| Version::parse(&entry.vers).ok())
+        .collect();
+
+    spec.select(&versions)
+        .ok_or_else(|| SourceError::VersionNotFound {
+            crate_name: crate_name.clone(),
+            spec: spec.clone(),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_INDEX: &str = r#"{"vers":"1.0.218","yanked":false}
+{"vers":"1.0.219","yanked":false}
+{"vers":"1.0.220","yanked":true}
+{"vers":"1.1.0-alpha.1","yanked":false}
+"#;
+
+    #[test]
+    fn resolves_latest_skipping_yanked_and_prerelease() {
+        let name: CrateName = "serde".parse().unwrap();
+        let resolved = resolve_from_index_lines(SAMPLE_INDEX, &VersionSpec::Latest, &name).unwrap();
+        assert_eq!(resolved.to_string(), "1.0.219");
+    }
+
+    #[test]
+    fn resolves_semver_requirement() {
+        let name: CrateName = "serde".parse().unwrap();
+        let spec: VersionSpec = "<1.0.219".parse().unwrap();
+        let resolved = resolve_from_index_lines(SAMPLE_INDEX, &spec, &name).unwrap();
+        assert_eq!(resolved.to_string(), "1.0.218");
+    }
+
+    #[test]
+    fn resolves_exact_and_rejects_missing_version() {
+        let name: CrateName = "serde".parse().unwrap();
+        let ok_spec: VersionSpec = "1.0.219".parse().unwrap();
+        assert_eq!(
+            resolve_from_index_lines(SAMPLE_INDEX, &ok_spec, &name)
+                .unwrap()
+                .to_string(),
+            "1.0.219"
+        );
+        let missing: VersionSpec = "9.9.9".parse().unwrap();
+        assert!(matches!(
+            resolve_from_index_lines(SAMPLE_INDEX, &missing, &name),
+            Err(SourceError::VersionNotFound {
+                crate_name: _,
+                spec: _,
+            })
+        ));
+    }
+
+    #[test]
+    fn falls_back_to_prerelease_when_no_stable_exists() {
+        let name: CrateName = "demo".parse().unwrap();
+        let index = r#"{"vers":"0.1.0-rc.1","yanked":false}"#;
+        let resolved = resolve_from_index_lines(index, &VersionSpec::Latest, &name).unwrap();
+        assert_eq!(resolved.to_string(), "0.1.0-rc.1");
+    }
+}

@@ -1,0 +1,984 @@
+//! Rust item resolution and compact Markdown rendering over [`Crate`].
+//!
+//! [`Crate`]: crate::rustdoc::Crate
+
+use crate::domain::{CrateName, CrateVersion, ItemPath};
+use crate::rustdoc::{
+    Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, FunctionHeader,
+    FunctionSignature, GenericArg, GenericArgs, GenericBound, GenericParam, GenericParamKind,
+    Generics, Item, ItemId, ItemKind, LOCAL_CRATE_ID, Lenient, MacroKind, Module, Path,
+    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, VariantKind, Visibility,
+    WherePredicate,
+};
+use rmcp::schemars;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use thiserror::Error;
+
+/// Sections that [`render_item`] can include in its Markdown output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "snake_case")]
+pub enum IncludeSection {
+    /// Fenced Rust declaration signature.
+    Signature,
+    /// Rendered rustdoc documentation comments.
+    Docs,
+    /// Inherent methods, trait associated items, and notable trait implementations.
+    Methods,
+}
+
+impl IncludeSection {
+    /// Returns the default sections included when the caller omits `include`.
+    pub fn default_set() -> [Self; 3] {
+        [Self::Signature, Self::Docs, Self::Methods]
+    }
+}
+
+/// Errors produced when looking up an item in a parsed [`Crate`].
+#[derive(Debug, Error)]
+pub enum QueryError {
+    /// No item in the crate matched the requested path.
+    #[error("item `{path}` not found in crate `{crate_name}` {version}")]
+    ItemNotFound {
+        /// Requested crate name.
+        crate_name: CrateName,
+        /// Resolved crate version.
+        version: CrateVersion,
+        /// Requested item path.
+        path: ItemPath,
+    },
+}
+
+/// Resolved item reference alongside its canonical display path.
+pub struct ResolvedItem<'a> {
+    /// The resolved rustdoc item.
+    pub item: &'a Item,
+    /// Canonical `::`-joined path of the item.
+    pub path: String,
+}
+
+/// Resolves `item_path` inside `krate`, supporting canonical paths, re-exports,
+/// crate-root-omitted paths, and associated items (`Type::method`, `Enum::Variant`).
+///
+/// # Errors
+///
+/// Returns [`QueryError::ItemNotFound`] if no item matches the path.
+pub fn resolve_item<'a>(
+    krate: &'a Crate,
+    crate_name: &CrateName,
+    version: &CrateVersion,
+    item_path: &ItemPath,
+) -> Result<ResolvedItem<'a>, QueryError> {
+    let root_ident = krate
+        .index
+        .get(&krate.root)
+        .and_then(|item| item.name.as_deref())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate_name.lib_ident());
+
+    let candidate = normalize_path(&root_ident, crate_name, item_path);
+    if let Some(found) = lookup_exact(krate, &candidate) {
+        return Ok(found);
+    }
+
+    if let Some((assoc_name, parent_segments)) = candidate.split_last()
+        && !parent_segments.is_empty()
+        && let Some(parent) = lookup_exact(krate, parent_segments)
+        && let Some(member) = find_associated_item(krate, parent.item, assoc_name)
+    {
+        return Ok(ResolvedItem {
+            item: member,
+            path: format!("{}::{assoc_name}", parent.path),
+        });
+    }
+
+    Err(QueryError::ItemNotFound {
+        crate_name: crate_name.clone(),
+        version: version.clone(),
+        path: item_path.clone(),
+    })
+}
+
+/// Renders a resolved item into compact Markdown according to `include`.
+pub fn render_item(
+    krate: &Crate,
+    crate_name: &CrateName,
+    version: &CrateVersion,
+    resolved: &ResolvedItem<'_>,
+    include: &[IncludeSection],
+) -> String {
+    let mut out = String::new();
+    let kind = resolved.item.kind_tag();
+    let _ = writeln!(
+        out,
+        "# {}\n\n*{kind} in {crate_name} {version}*",
+        resolved.path
+    );
+
+    if include.contains(&IncludeSection::Signature) {
+        let sig = render_signature(krate, resolved.item);
+        let _ = writeln!(out, "\n```rust\n{sig}\n```");
+    }
+
+    if include.contains(&IncludeSection::Docs)
+        && let Some(docs) = resolved
+            .item
+            .docs
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "\n## Docs\n\n{docs}");
+    }
+
+    if include.contains(&IncludeSection::Methods) {
+        render_methods_section(krate, resolved.item, &mut out);
+    }
+
+    out.trim_end().to_owned()
+}
+
+fn normalize_path(root_ident: &str, crate_name: &CrateName, item_path: &ItemPath) -> Vec<String> {
+    let raw = item_path.segments();
+    let lib_ident = crate_name.lib_ident();
+    let mut normalized = Vec::with_capacity(raw.len() + 1);
+    normalized.push(root_ident.to_owned());
+    match raw.split_first() {
+        Some((first, rest))
+            if first == root_ident || first == crate_name.as_str() || *first == lib_ident =>
+        {
+            normalized.extend_from_slice(rest);
+        }
+        Some(_) | None => normalized.extend_from_slice(raw),
+    }
+    normalized
+}
+
+fn lookup_exact<'a>(krate: &'a Crate, segments: &[String]) -> Option<ResolvedItem<'a>> {
+    let mut best: Option<ResolvedItem<'a>> = None;
+    for (id, summary) in &krate.paths {
+        if summary.path.as_slice() == segments
+            && let Some(item) = krate.index.get(id)
+        {
+            let found = ResolvedItem {
+                item,
+                path: summary.path.join("::"),
+            };
+            if summary.crate_id == LOCAL_CRATE_ID {
+                return Some(found);
+            }
+            best = Some(found);
+        }
+    }
+    best.or_else(|| walk_module_path(krate, segments))
+}
+
+fn walk_module_path<'a>(krate: &'a Crate, segments: &[String]) -> Option<ResolvedItem<'a>> {
+    let root_item = krate.index.get(&krate.root)?;
+    let root_name = root_item.name.as_deref()?;
+    let (first, rest) = segments.split_first()?;
+    if first != root_name {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(ResolvedItem {
+            item: root_item,
+            path: root_name.to_owned(),
+        });
+    }
+
+    let mut current = root_item;
+    let mut visited = HashSet::from([current.id]);
+
+    for (idx, seg) in rest.iter().enumerate() {
+        let ItemKind::Module(module) = &current.inner else {
+            return None;
+        };
+        let mut visited_globs = HashSet::from([current.id]);
+        let chosen = find_module_child(krate, module, seg, &mut visited_globs)?;
+        if idx + 1 == rest.len() {
+            return Some(ResolvedItem {
+                item: chosen,
+                path: segments.join("::"),
+            });
+        }
+        if !visited.insert(chosen.id) {
+            return None;
+        }
+        current = chosen;
+    }
+    None
+}
+
+fn find_module_child<'a>(
+    krate: &'a Crate,
+    module: &'a Module,
+    seg: &str,
+    visited_globs: &mut HashSet<ItemId>,
+) -> Option<&'a Item> {
+    let mut glob_targets = Vec::new();
+    let mut fallback_use: Option<&'a Item> = None;
+
+    for child_id in &module.items {
+        let Some(child) = krate.index.get(child_id) else {
+            continue;
+        };
+        if let ItemKind::Use(import) = &child.inner {
+            if import.is_glob {
+                if let Some(target_id) = import.id {
+                    glob_targets.push(target_id);
+                }
+            } else if import.name == seg {
+                if let Some(target_id) = import.id
+                    && let Some(target) = krate.index.get(&target_id)
+                {
+                    return Some(target);
+                }
+                fallback_use = Some(child);
+            }
+        } else if child.name.as_deref() == Some(seg) {
+            return Some(child);
+        }
+    }
+
+    for target_id in glob_targets {
+        if !visited_globs.insert(target_id) {
+            continue;
+        }
+        let Some(target) = krate.index.get(&target_id) else {
+            continue;
+        };
+        match &target.inner {
+            ItemKind::Module(glob_mod) => {
+                if let Some(found) = find_module_child(krate, glob_mod, seg, visited_globs) {
+                    return Some(found);
+                }
+            }
+            ItemKind::Enum(glob_enum) => {
+                if let Some(found) = find_named(krate, &glob_enum.variants, seg) {
+                    return Some(found);
+                }
+            }
+            ItemKind::Use(_)
+            | ItemKind::Struct(_)
+            | ItemKind::StructField(_)
+            | ItemKind::Variant(_)
+            | ItemKind::Union(_)
+            | ItemKind::Function(_)
+            | ItemKind::Trait(_)
+            | ItemKind::TraitAlias(_)
+            | ItemKind::Impl(_)
+            | ItemKind::TypeAlias(_)
+            | ItemKind::Constant(_)
+            | ItemKind::Static(_)
+            | ItemKind::Macro(_)
+            | ItemKind::ProcMacro(_)
+            | ItemKind::AssocConst(_)
+            | ItemKind::AssocType(_)
+            | ItemKind::ExternCrate(_)
+            | ItemKind::ExternType
+            | ItemKind::Primitive(_)
+            | ItemKind::Unknown { tag: _ } => {}
+        }
+    }
+
+    fallback_use
+}
+
+fn find_named<'a>(krate: &'a Crate, ids: &[ItemId], name: &str) -> Option<&'a Item> {
+    ids.iter()
+        .filter_map(|id| krate.index.get(id))
+        .find(|item| item.name.as_deref() == Some(name))
+}
+
+fn find_associated_item<'a>(krate: &'a Crate, parent: &'a Item, name: &str) -> Option<&'a Item> {
+    if let ItemKind::Trait(tr) = &parent.inner {
+        return find_named(krate, &tr.items, name);
+    }
+    if let ItemKind::Enum(en) = &parent.inner
+        && let Some(variant) = find_named(krate, &en.variants, name)
+    {
+        return Some(variant);
+    }
+    find_in_impls(krate, parent.inner.impls(), name)
+}
+
+fn find_in_impls<'a>(krate: &'a Crate, impl_ids: &[ItemId], name: &str) -> Option<&'a Item> {
+    for inherent_only in [true, false] {
+        for impl_id in impl_ids {
+            let Some(impl_item) = krate.index.get(impl_id) else {
+                continue;
+            };
+            let ItemKind::Impl(imp) = &impl_item.inner else {
+                continue;
+            };
+            if inherent_only && imp.trait_path.is_some() {
+                continue;
+            }
+            if let Some(found) = find_named(krate, &imp.items, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn render_methods_section(krate: &Crate, item: &Item, out: &mut String) {
+    if let ItemKind::Trait(tr) = &item.inner {
+        let lines: Vec<String> = tr
+            .items
+            .iter()
+            .filter_map(|id| krate.index.get(id))
+            .map(|member| inline_signature(krate, member))
+            .collect();
+        if !lines.is_empty() {
+            let _ = writeln!(out, "\n## Associated Items\n");
+            for line in lines {
+                let _ = writeln!(out, "- `{line}`");
+            }
+        }
+        return;
+    }
+    let impls = item.inner.impls();
+    if !impls.is_empty() {
+        render_impl_methods(krate, impls, out);
+    }
+}
+
+fn inline_signature(krate: &Crate, item: &Item) -> String {
+    render_signature(krate, item)
+        .replace("\nwhere\n    ", " where ")
+        .replace(",\n    ", ", ")
+}
+
+fn render_impl_methods(krate: &Crate, impl_ids: &[ItemId], out: &mut String) {
+    let mut inherent_items = Vec::new();
+    let mut trait_names = Vec::new();
+    let mut seen_traits = HashSet::new();
+
+    for impl_id in impl_ids {
+        let Some(impl_item) = krate.index.get(impl_id) else {
+            continue;
+        };
+        let ItemKind::Impl(imp) = &impl_item.inner else {
+            continue;
+        };
+        if let Some(trait_path) = &imp.trait_path {
+            if !imp.is_synthetic && imp.blanket_impl.is_none() {
+                let rendered = format_path(trait_path);
+                if seen_traits.insert(rendered.clone()) {
+                    trait_names.push(rendered);
+                }
+            }
+        } else {
+            for member_id in &imp.items {
+                if let Some(member) = krate.index.get(member_id) {
+                    inherent_items.push(inline_signature(krate, member));
+                }
+            }
+        }
+    }
+
+    if !inherent_items.is_empty() {
+        let _ = writeln!(out, "\n## Methods\n");
+        for sig in inherent_items {
+            let _ = writeln!(out, "- `{sig}`");
+        }
+    }
+
+    if !trait_names.is_empty() {
+        trait_names.sort();
+        let _ = writeln!(
+            out,
+            "\n## Trait Implementations\n\n{}",
+            trait_names.join(", ")
+        );
+    }
+}
+
+fn render_signature(krate: &Crate, item: &Item) -> String {
+    let vis = format_visibility(&item.visibility);
+    let name = item.name.as_deref().unwrap_or("_");
+
+    match &item.inner {
+        ItemKind::Module(_) => format!("{vis}mod {name}"),
+        ItemKind::Use(import) => {
+            if import.is_glob {
+                format!("{vis}use {}::*;", import.source)
+            } else if import.source.ends_with(&format!("::{}", import.name))
+                || import.source == import.name
+            {
+                format!("{vis}use {};", import.source)
+            } else {
+                format!("{vis}use {} as {};", import.source, import.name)
+            }
+        }
+        ItemKind::Struct(st) => {
+            let generics = format_generics(&st.generics);
+            let where_clause = format_where_clause(&st.generics);
+            match &st.kind {
+                Lenient::Known(StructKind::Unit) => {
+                    format!("{vis}struct {name}{generics}{where_clause};")
+                }
+                Lenient::Known(StructKind::Tuple(fields)) => {
+                    format!(
+                        "{vis}struct {name}{generics}({}){where_clause};",
+                        format_tuple_fields(krate, fields)
+                    )
+                }
+                Lenient::Known(StructKind::Plain {
+                    fields,
+                    has_stripped_fields,
+                }) => {
+                    let body = format_braced_items(
+                        krate,
+                        fields,
+                        has_stripped_fields.then_some("/* private fields */"),
+                    );
+                    format!("{vis}struct {name}{generics}{where_clause} {body}")
+                }
+                Lenient::Unknown => format!("{vis}struct {name}{generics}{where_clause}"),
+            }
+        }
+        ItemKind::StructField(ty) => format!("{vis}{name}: {}", format_type(ty)),
+        ItemKind::Enum(en) => {
+            let generics = format_generics(&en.generics);
+            let where_clause = format_where_clause(&en.generics);
+            let body = format_braced_items(
+                krate,
+                &en.variants,
+                en.has_stripped_variants.then_some("/* ... */"),
+            );
+            format!("{vis}enum {name}{generics}{where_clause} {body}")
+        }
+        ItemKind::Variant(_) => render_variant_line(krate, item),
+        ItemKind::Union(un) => {
+            let generics = format_generics(&un.generics);
+            let where_clause = format_where_clause(&un.generics);
+            let body = format_braced_items(
+                krate,
+                &un.fields,
+                un.has_stripped_fields.then_some("/* private fields */"),
+            );
+            format!("{vis}union {name}{generics}{where_clause} {body}")
+        }
+        ItemKind::Function(func) => format_function(&vis, name, func),
+        ItemKind::Trait(tr) => {
+            let unsafe_kw = if tr.is_unsafe { "unsafe " } else { "" };
+            let auto_kw = if tr.is_auto { "auto " } else { "" };
+            let generics = format_generics(&tr.generics);
+            let supertraits = wrap_non_empty(": ", &format_bound_list(&tr.bounds), "");
+            let where_clause = format_where_clause(&tr.generics);
+            format!("{vis}{unsafe_kw}{auto_kw}trait {name}{generics}{supertraits}{where_clause}")
+        }
+        ItemKind::TraitAlias(alias) => format!(
+            "{vis}trait {name}{} = {}{};",
+            format_generics(&alias.generics),
+            format_bound_list(&alias.params),
+            format_where_clause(&alias.generics),
+        ),
+        ItemKind::Impl(imp) => {
+            let unsafe_kw = if imp.is_unsafe { "unsafe " } else { "" };
+            let generics = format_generics(&imp.generics);
+            let where_clause = format_where_clause(&imp.generics);
+            let target = format_type(&imp.for_type);
+            match &imp.trait_path {
+                Some(tr) => {
+                    let neg = if imp.is_negative { "!" } else { "" };
+                    format!(
+                        "{unsafe_kw}impl{generics} {neg}{} for {target}{where_clause}",
+                        format_path(tr)
+                    )
+                }
+                None => format!("{unsafe_kw}impl{generics} {target}{where_clause}"),
+            }
+        }
+        ItemKind::TypeAlias(alias) => format!(
+            "{vis}type {name}{}{} = {};",
+            format_generics(&alias.generics),
+            format_where_clause(&alias.generics),
+            format_type(&alias.ty),
+        ),
+        ItemKind::Constant(c) => {
+            let rhs = wrap_non_empty(" = ", c.const_val.display(), "");
+            format!("{vis}const {name}: {}{rhs};", format_type(&c.ty))
+        }
+        ItemKind::Static(st) => {
+            let mut_kw = if st.is_mutable { "mut " } else { "" };
+            format!("{vis}static {mut_kw}{name}: {};", format_type(&st.ty))
+        }
+        ItemKind::Macro(def) => def.clone(),
+        ItemKind::ProcMacro(pm) => match pm.kind {
+            Lenient::Known(MacroKind::Derive) if pm.helpers.is_empty() => {
+                format!("#[derive({name})]")
+            }
+            Lenient::Known(MacroKind::Derive) => {
+                format!("#[derive({name})] // helpers: {}", pm.helpers.join(", "))
+            }
+            Lenient::Known(MacroKind::Attr) => format!("#[{name}]"),
+            Lenient::Known(MacroKind::Bang) | Lenient::Unknown => format!("{name}!(...)"),
+        },
+        ItemKind::AssocConst(ac) => {
+            let rhs = wrap_non_empty(" = ", ac.value.as_deref().unwrap_or(""), "");
+            format!("const {name}: {}{rhs};", format_type(&ac.ty))
+        }
+        ItemKind::AssocType(at) => {
+            let generics_str = format_generics(&at.generics);
+            let bound_str = wrap_non_empty(": ", &format_bound_list(&at.bounds), "");
+            let eq = opt_suffix(at.ty.as_ref(), " = ", format_type);
+            format!("type {name}{generics_str}{bound_str}{eq};")
+        }
+        ItemKind::ExternCrate(ec) => match &ec.rename {
+            Some(alias) => format!("{vis}extern crate {} as {alias};", ec.name),
+            None => format!("{vis}extern crate {};", ec.name),
+        },
+        ItemKind::ExternType => format!("{vis}extern type {name};"),
+        ItemKind::Primitive(prim) => format!("primitive type {}", prim.name),
+        ItemKind::Unknown { tag } => format!("{vis}{tag} {name}"),
+    }
+}
+
+fn render_variant_line(krate: &Crate, item: &Item) -> String {
+    let name = item.name.as_deref().unwrap_or("_");
+    let ItemKind::Variant(variant) = &item.inner else {
+        return name.to_owned();
+    };
+    let disc = opt_suffix(variant.discriminant.as_ref(), " = ", |d| {
+        d.display().to_owned()
+    });
+
+    match &variant.kind {
+        Lenient::Known(VariantKind::Plain) | Lenient::Unknown => format!("{name}{disc}"),
+        Lenient::Known(VariantKind::Tuple(fields)) => {
+            format!("{name}({}){disc}", format_tuple_fields(krate, fields))
+        }
+        Lenient::Known(VariantKind::Struct {
+            fields,
+            has_stripped_fields,
+        }) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .filter_map(|id| krate.index.get(id))
+                .map(|field| render_signature(krate, field))
+                .collect();
+            let suffix = if *has_stripped_fields { ", .." } else { "" };
+            format!("{name} {{ {}{suffix} }}{disc}", parts.join(", "))
+        }
+    }
+}
+
+fn format_tuple_fields(krate: &Crate, fields: &[Option<ItemId>]) -> String {
+    fields
+        .iter()
+        .map(|slot| match slot.and_then(|id| krate.index.get(&id)) {
+            Some(field) => {
+                let vis = format_visibility(&field.visibility);
+                if let ItemKind::StructField(ty) = &field.inner {
+                    format!("{vis}{}", format_type(ty))
+                } else {
+                    format!("{vis}_")
+                }
+            }
+            None => "/* private */".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_braced_items(krate: &Crate, ids: &[ItemId], stripped_note: Option<&str>) -> String {
+    if ids.is_empty() && stripped_note.is_none() {
+        return "{}".to_owned();
+    }
+    let mut out = String::from("{\n");
+    for id in ids {
+        if let Some(item) = krate.index.get(id) {
+            let _ = writeln!(out, "    {},", render_signature(krate, item));
+        }
+    }
+    if let Some(note) = stripped_note {
+        let _ = writeln!(out, "    {note}");
+    }
+    out.push('}');
+    out
+}
+
+fn opt_suffix<T>(opt: Option<&T>, prefix: &str, fmt: impl FnOnce(&T) -> String) -> String {
+    opt.map_or_else(String::new, |v| format!("{prefix}{}", fmt(v)))
+}
+
+fn wrap_non_empty(prefix: &str, body: &str, suffix: &str) -> String {
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{body}{suffix}")
+    }
+}
+
+fn format_fn_header(header: &FunctionHeader) -> String {
+    let mut out = String::new();
+    if header.is_const {
+        out.push_str("const ");
+    }
+    if header.is_async {
+        out.push_str("async ");
+    }
+    if header.is_unsafe {
+        out.push_str("unsafe ");
+    }
+    if let Some(abi) = format_abi(&header.abi) {
+        let _ = write!(out, "extern \"{abi}\" ");
+    }
+    out
+}
+
+fn format_fn_sig(sig: &FunctionSignature, fmt_param: impl Fn(&FnParam) -> String) -> String {
+    let mut params: Vec<String> = sig.inputs.iter().map(fmt_param).collect();
+    if sig.is_c_variadic {
+        params.push("...".to_owned());
+    }
+    format!(
+        "({}){}",
+        params.join(", "),
+        opt_suffix(sig.output.as_ref(), " -> ", format_type)
+    )
+}
+
+fn format_function(vis: &str, name: &str, func: &Function) -> String {
+    format!(
+        "{vis}{}fn {name}{}{}{}",
+        format_fn_header(&func.header),
+        format_generics(&func.generics),
+        format_fn_sig(&func.sig, format_fn_param),
+        format_where_clause(&func.generics),
+    )
+}
+
+fn format_abi(abi: &Lenient<Abi>) -> Option<String> {
+    let Lenient::Known(known) = abi else {
+        return None;
+    };
+    let (base, unwind) = match known {
+        Abi::Rust => return None,
+        Abi::Other(label) => return Some(label.clone()),
+        Abi::C(u) => ("C", u.unwind),
+        Abi::Cdecl(u) => ("cdecl", u.unwind),
+        Abi::Stdcall(u) => ("stdcall", u.unwind),
+        Abi::Fastcall(u) => ("fastcall", u.unwind),
+        Abi::Aapcs(u) => ("aapcs", u.unwind),
+        Abi::Win64(u) => ("win64", u.unwind),
+        Abi::SysV64(u) => ("sysv64", u.unwind),
+        Abi::System(u) => ("system", u.unwind),
+    };
+    Some(if unwind {
+        format!("{base}-unwind")
+    } else {
+        base.to_owned()
+    })
+}
+
+fn format_fn_param(param: &FnParam) -> String {
+    if param.name == "self" {
+        if let Lenient::Known(Type::Generic(g)) = &param.ty
+            && g == "Self"
+        {
+            return "self".to_owned();
+        }
+        if let Lenient::Known(Type::BorrowedRef {
+            lifetime,
+            is_mutable,
+            ty,
+        }) = &param.ty
+            && matches!(ty.as_ref(), Lenient::Known(Type::Generic(g)) if g == "Self")
+        {
+            let lt = lifetime
+                .as_deref()
+                .map(|l| format!("{l} "))
+                .unwrap_or_default();
+            let mut_kw = if *is_mutable { "mut " } else { "" };
+            return format!("&{lt}{mut_kw}self");
+        }
+    }
+    format!("{}: {}", param.name, format_type(&param.ty))
+}
+
+fn format_visibility(vis: &Lenient<Visibility>) -> String {
+    match vis {
+        Lenient::Known(Visibility::Public) => "pub ".to_owned(),
+        Lenient::Known(Visibility::Crate) => "pub(crate) ".to_owned(),
+        Lenient::Known(Visibility::Restricted { path }) => format!("pub(in {path}) "),
+        Lenient::Known(Visibility::Default) | Lenient::Unknown => String::new(),
+    }
+}
+
+fn format_generics(generics: &Generics) -> String {
+    let visible: Vec<String> = generics
+        .params
+        .iter()
+        .filter(|param| {
+            !matches!(
+                param.kind,
+                Lenient::Known(GenericParamKind::Type {
+                    is_synthetic: true,
+                    bounds: _,
+                    default: _,
+                })
+            )
+        })
+        .map(format_generic_param)
+        .collect();
+    wrap_non_empty("<", &visible.join(", "), ">")
+}
+
+fn format_generic_param(param: &GenericParam) -> String {
+    match &param.kind {
+        Lenient::Known(GenericParamKind::Lifetime { outlives }) => {
+            format!(
+                "{}{}",
+                param.name,
+                wrap_non_empty(": ", &outlives.join(" + "), "")
+            )
+        }
+        Lenient::Known(GenericParamKind::Type {
+            bounds,
+            default,
+            is_synthetic: _,
+        }) => format!(
+            "{}{}{}",
+            param.name,
+            wrap_non_empty(": ", &format_bound_list(bounds), ""),
+            opt_suffix(default.as_ref(), " = ", format_type),
+        ),
+        Lenient::Known(GenericParamKind::Const { ty, default }) => format!(
+            "const {}: {}{}",
+            param.name,
+            format_type(ty),
+            opt_suffix(default.as_ref(), " = ", Clone::clone),
+        ),
+        Lenient::Unknown => param.name.clone(),
+    }
+}
+
+fn format_where_clause(generics: &Generics) -> String {
+    let preds: Vec<String> = generics
+        .where_predicates
+        .iter()
+        .filter_map(format_where_predicate)
+        .collect();
+    wrap_non_empty("\nwhere\n    ", &preds.join(",\n    "), "")
+}
+
+fn format_where_predicate(pred: &Lenient<WherePredicate>) -> Option<String> {
+    let Lenient::Known(known) = pred else {
+        return None;
+    };
+    match known {
+        WherePredicate::Bound {
+            ty,
+            bounds,
+            generic_params,
+        } => Some(format!(
+            "{}{}: {}",
+            format_hrtb(generic_params),
+            format_type(ty),
+            format_bound_list(bounds)
+        )),
+        WherePredicate::Lifetime { lifetime, outlives } => {
+            Some(format!("{lifetime}: {}", outlives.join(" + ")))
+        }
+        WherePredicate::Eq { lhs, rhs } => {
+            Some(format!("{} = {}", format_type(lhs), format_term(rhs)))
+        }
+    }
+}
+
+fn format_hrtb(params: &[GenericParam]) -> String {
+    let names: Vec<String> = params.iter().map(format_generic_param).collect();
+    wrap_non_empty("for<", &names.join(", "), "> ")
+}
+
+fn format_bound_list(bounds: &[Lenient<GenericBound>]) -> String {
+    bounds
+        .iter()
+        .filter_map(format_bound)
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn format_bound(bound: &Lenient<GenericBound>) -> Option<String> {
+    let Lenient::Known(known) = bound else {
+        return None;
+    };
+    match known {
+        GenericBound::TraitBound {
+            trait_path,
+            generic_params,
+            modifier,
+        } => {
+            let mod_str = match modifier {
+                Lenient::Known(TraitBoundModifier::Maybe) => "?",
+                Lenient::Known(TraitBoundModifier::MaybeConst) => "~const ",
+                Lenient::Known(TraitBoundModifier::None) | Lenient::Unknown => "",
+            };
+            Some(format!(
+                "{}{mod_str}{}",
+                format_hrtb(generic_params),
+                format_path(trait_path)
+            ))
+        }
+        GenericBound::Outlives(lifetime) => Some(lifetime.clone()),
+        GenericBound::Use(args) => {
+            let names: Vec<&str> = args
+                .iter()
+                .filter_map(|arg| match arg {
+                    Lenient::Known(PreciseCapturingArg::Lifetime(s))
+                    | Lenient::Known(PreciseCapturingArg::Param(s)) => Some(s.as_str()),
+                    Lenient::Unknown => None,
+                })
+                .collect();
+            Some(format!("use<{}>", names.join(", ")))
+        }
+    }
+}
+
+fn format_term(term: &Lenient<Term>) -> String {
+    match term {
+        Lenient::Known(Term::Type(ty)) => format_type(ty),
+        Lenient::Known(Term::Constant(c)) => c.display().to_owned(),
+        Lenient::Unknown => "_".to_owned(),
+    }
+}
+
+fn format_path(path: &Path) -> String {
+    match &path.args {
+        Some(args) => format!("{}{}", path.path, format_generic_args(args)),
+        None => path.path.clone(),
+    }
+}
+
+fn format_generic_args(args: &Lenient<GenericArgs>) -> String {
+    match args {
+        Lenient::Known(GenericArgs::AngleBracketed { args, constraints }) => {
+            let mut parts: Vec<String> = args.iter().map(format_generic_arg).collect();
+            for constraint in constraints {
+                parts.push(format_constraint(constraint));
+            }
+            wrap_non_empty("<", &parts.join(", "), ">")
+        }
+        Lenient::Known(GenericArgs::Parenthesized { inputs, output }) => {
+            let ins: Vec<String> = inputs.iter().map(format_type).collect();
+            format!(
+                "({}){}",
+                ins.join(", "),
+                opt_suffix(output.as_ref(), " -> ", format_type)
+            )
+        }
+        Lenient::Known(GenericArgs::ReturnTypeNotation) => "(..)".to_owned(),
+        Lenient::Unknown => String::new(),
+    }
+}
+
+fn format_generic_arg(arg: &Lenient<GenericArg>) -> String {
+    match arg {
+        Lenient::Known(GenericArg::Lifetime(lt)) => lt.clone(),
+        Lenient::Known(GenericArg::Type(ty)) => format_type(ty),
+        Lenient::Known(GenericArg::Const(c)) => c.display().to_owned(),
+        Lenient::Known(GenericArg::Infer) | Lenient::Unknown => "_".to_owned(),
+    }
+}
+
+fn format_constraint(constraint: &AssocItemConstraint) -> String {
+    let args = constraint
+        .args
+        .as_deref()
+        .map(format_generic_args)
+        .unwrap_or_default();
+    match &constraint.binding {
+        Lenient::Known(AssocItemConstraintKind::Equality(term)) => {
+            format!("{}{args} = {}", constraint.name, format_term(term))
+        }
+        Lenient::Known(AssocItemConstraintKind::Constraint(bounds)) => {
+            format!("{}{args}: {}", constraint.name, format_bound_list(bounds))
+        }
+        Lenient::Unknown => format!("{}{args}", constraint.name),
+    }
+}
+
+fn format_type(ty: &Lenient<Type>) -> String {
+    let Lenient::Known(known) = ty else {
+        return "_".to_owned();
+    };
+    match known {
+        Type::ResolvedPath(path) => format_path(path),
+        Type::DynTrait(dt) => {
+            let mut parts: Vec<String> = dt
+                .traits
+                .iter()
+                .map(|pt| {
+                    format!(
+                        "{}{}",
+                        format_hrtb(&pt.generic_params),
+                        format_path(&pt.trait_path)
+                    )
+                })
+                .collect();
+            if let Some(lt) = &dt.lifetime {
+                parts.push(lt.clone());
+            }
+            format!("dyn {}", parts.join(" + "))
+        }
+        Type::Generic(name) | Type::Primitive(name) => name.clone(),
+        Type::FunctionPointer(fp) => format!(
+            "{}{}fn{}",
+            format_hrtb(&fp.generic_params),
+            format_fn_header(&fp.header),
+            format_fn_sig(&fp.sig, |p| format_type(&p.ty)),
+        ),
+        Type::Tuple(elems) => {
+            if elems.len() == 1 {
+                format!("({},)", format_type(&elems[0]))
+            } else {
+                let parts: Vec<String> = elems.iter().map(format_type).collect();
+                format!("({})", parts.join(", "))
+            }
+        }
+        Type::Slice(elem) => format!("[{}]", format_type(elem)),
+        Type::Array { elem, len } => format!("[{}; {len}]", format_type(elem)),
+        Type::Pat { base, pat } => format!("{} is {pat}", format_type(base)),
+        Type::ImplTrait(bounds) => format!("impl {}", format_bound_list(bounds)),
+        Type::Infer => "_".to_owned(),
+        Type::RawPointer { is_mutable, ty } => {
+            let kind = if *is_mutable { "mut" } else { "const" };
+            format!("*{kind} {}", format_type(ty))
+        }
+        Type::BorrowedRef {
+            lifetime,
+            is_mutable,
+            ty,
+        } => {
+            let lt = lifetime
+                .as_deref()
+                .map(|l| format!("{l} "))
+                .unwrap_or_default();
+            let mut_kw = if *is_mutable { "mut " } else { "" };
+            format!("&{lt}{mut_kw}{}", format_type(ty))
+        }
+        Type::QualifiedPath {
+            name,
+            args,
+            self_type,
+            trait_path,
+        } => {
+            let extra = args.as_deref().map(format_generic_args).unwrap_or_default();
+            match trait_path {
+                Some(tr) if !tr.path.is_empty() => format!(
+                    "<{} as {}>::{name}{extra}",
+                    format_type(self_type),
+                    format_path(tr)
+                ),
+                Some(_) | None => format!("{}::{name}{extra}", format_type(self_type)),
+            }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+
+non_test_loc="$(
+  python3 - "$repo_root/src" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+total = 0
+for path in sorted(root.rglob("*.rs")):
+    lines = path.read_text().splitlines()
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*#\[cfg\(test\)\]\s*$", line):
+            lines = lines[:idx]
+            break
+    total += len(lines)
+print(total)
+PY
+)"
+
+lock_crates="$(grep -c '^\[\[package\]\]$' "$repo_root/Cargo.lock")"
+
+echo "Non-test Rust LOC (src/): $non_test_loc"
+echo "Lockfile crates (Cargo.lock): $lock_crates"
