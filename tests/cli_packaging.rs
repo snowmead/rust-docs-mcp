@@ -427,14 +427,12 @@ fn install_sh_rewrites_allow_list_verifies_checksum_and_supports_dry_run() {
     let release_url = format!("file://{}", release_dir.display());
 
     // 1. `--dry-run` shows planned binary + allow-list changes and leaves disk untouched.
-    let dry = Command::new("bash")
-        .arg(install_sh_path())
+    let dry = install_sh_base_cmd(tmp.path(), &[])
         .args(["--dry-run", "--install-dir"])
         .arg(&install_dir)
         .args(["--claude-settings"])
         .arg(&settings_path)
         .args(["--release-url", &release_url])
-        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(
@@ -465,14 +463,12 @@ fn install_sh_rewrites_allow_list_verifies_checksum_and_supports_dry_run() {
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), initial_raw);
 
     // 2. Real install downloads, verifies checksum, installs binary, and rewrites allow list.
-    let run = Command::new("bash")
-        .arg(install_sh_path())
+    let run = install_sh_base_cmd(tmp.path(), &[])
         .args(["--install-dir"])
         .arg(&install_dir)
         .args(["--claude-settings"])
         .arg(&settings_path)
         .args(["--release-url", &release_url])
-        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(
@@ -533,14 +529,12 @@ fn install_sh_rewrites_allow_list_verifies_checksum_and_supports_dry_run() {
     );
 
     // 3. Re-running is idempotent and reports no allow-list changes.
-    let second = Command::new("bash")
-        .arg(install_sh_path())
+    let second = install_sh_base_cmd(tmp.path(), &[])
         .args(["--install-dir"])
         .arg(&install_dir)
         .args(["--claude-settings"])
         .arg(&settings_path)
         .args(["--release-url", &release_url])
-        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(second.status.success());
@@ -668,14 +662,12 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
     let no_prior = tmp.path().join("no-prior.json");
     let no_prior_raw = r#"{"permissions":{"allow":["Read","Bash(cargo test)"]}}"#;
     fs::write(&no_prior, no_prior_raw).unwrap();
-    let out = Command::new("bash")
-        .arg(install_sh_path())
+    let out = install_sh_base_cmd(tmp.path(), &[])
         .args(["--install-dir"])
         .arg(&install_dir)
         .args(["--claude-settings"])
         .arg(&no_prior)
         .args(["--release-url", &release_url])
-        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -690,14 +682,12 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
         r#"{"permissions":{"allow":["Read","mcp__rust-docs__get_item_docs"]}}"#,
     )
     .unwrap();
-    let out = Command::new("bash")
-        .arg(install_sh_path())
+    let out = install_sh_base_cmd(tmp.path(), &[])
         .args(["--install-dir"])
         .arg(&install_dir)
         .args(["--claude-settings"])
         .arg(&single)
         .args(["--release-url", &release_url])
-        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -720,14 +710,12 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
             .unwrap(),
     )
     .unwrap();
-    let out = Command::new("bash")
-        .arg(install_sh_path())
+    let out = install_sh_base_cmd(tmp.path(), &[])
         .args(["--install-dir"])
         .arg(&install_dir)
         .args(["--claude-settings"])
         .arg(&no_remove)
         .args(["--release-url", &release_url])
-        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -744,6 +732,18 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
     assert!(allow.contains(&"mcp__rust-docs__cache_status"));
     assert!(allow.contains(&"mcp__rust-docs__search_items"));
     assert!(allow.contains(&"mcp__rust-docs__cache_crate"));
+}
+
+#[cfg(unix)]
+fn install_sh_base_cmd(tmp: &Path, extra_excluded: &[&str]) -> Command {
+    let mut excluded: Vec<&str> = vec!["claude"];
+    excluded.extend_from_slice(extra_excluded);
+    let filtered = path_without_bins(tmp, &excluded);
+    let mut cmd = Command::new("bash");
+    cmd.arg(install_sh_path())
+        .env("PATH", filtered)
+        .stdin(Stdio::null());
+    cmd
 }
 
 #[cfg(unix)]
@@ -792,8 +792,9 @@ fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
     fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
     let release_url = format!("file://{}", release_dir.display());
 
-    let no_py_path = path_without_bins(tmp.path(), &["python3"]);
-    let modes: &[(&str, Option<&str>)] = &[("python3", None), ("jq", Some(&no_py_path))];
+    let no_py_path = path_without_bins(tmp.path(), &["python3", "claude"]);
+    let py_path = path_without_bins(tmp.path(), &["claude"]);
+    let modes: &[(&str, &str)] = &[("python3", &py_path), ("jq", &no_py_path)];
 
     for (label, custom_path) in modes {
         let case_dir = tmp.path().join(label);
@@ -811,18 +812,17 @@ fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
         fs::set_permissions(&real_settings, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&real_settings, &link_settings).unwrap();
 
-        let mut cmd = Command::new("bash");
-        cmd.arg(install_sh_path())
+        let out = Command::new("bash")
+            .arg(install_sh_path())
+            .env("PATH", custom_path)
             .args(["--install-dir"])
             .arg(&install_dir)
             .args(["--claude-settings"])
             .arg(&link_settings)
             .args(["--release-url", &release_url])
-            .stdin(Stdio::null());
-        if let Some(p) = custom_path {
-            cmd.env("PATH", p);
-        }
-        let out = cmd.output().unwrap();
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "[{label}] install.sh failed: {}",
@@ -868,19 +868,17 @@ fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
         fs::write(&ro_settings, orig_content).unwrap();
         fs::set_permissions(&ro_settings, fs::Permissions::from_mode(0o444)).unwrap();
 
-        let mut ro_cmd = Command::new("bash");
-        ro_cmd
+        let ro_out = Command::new("bash")
             .arg(install_sh_path())
+            .env("PATH", custom_path)
             .args(["--install-dir"])
             .arg(&install_dir)
             .args(["--claude-settings"])
             .arg(&ro_settings)
             .args(["--release-url", &release_url])
-            .stdin(Stdio::null());
-        if let Some(p) = custom_path {
-            ro_cmd.env("PATH", p);
-        }
-        let ro_out = ro_cmd.output().unwrap();
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
         fs::set_permissions(&ro_settings, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
             ro_out.status.success(),
@@ -918,11 +916,8 @@ fn install_sh_warns_on_invalid_json_or_jsonc_and_probes_python3() {
     let fake_py = stub_bin.join("python3");
     fs::write(&fake_py, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
-    let stub_path = format!(
-        "{}:{}",
-        stub_bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let py_path = path_without_bins(tmp.path(), &["claude"]);
+    let stub_path = format!("{}:{}", stub_bin.display(), py_path);
 
     let cases: &[(&str, &str)] = &[
         ("invalid-json", "{not valid json"),
@@ -931,22 +926,21 @@ fn install_sh_warns_on_invalid_json_or_jsonc_and_probes_python3() {
             "// comment\n{\"permissions\":{\"allow\":[\"mcp__rust-docs__structure\",]}}\n",
         ),
     ];
-    for (branch, custom_path) in [("python3", None), ("jq-via-stub-python3", Some(&stub_path))] {
+    for (branch, custom_path) in [("python3", &py_path), ("jq-via-stub-python3", &stub_path)] {
         for (name, content) in cases {
             let settings = tmp.path().join(format!("{branch}-{name}.json"));
             fs::write(&settings, content).unwrap();
-            let mut cmd = Command::new("bash");
-            cmd.arg(install_sh_path())
+            let out = Command::new("bash")
+                .arg(install_sh_path())
+                .env("PATH", custom_path)
                 .args(["--install-dir"])
                 .arg(&install_dir)
                 .args(["--claude-settings"])
                 .arg(&settings)
                 .args(["--release-url", &release_url])
-                .stdin(Stdio::null());
-            if let Some(p) = custom_path {
-                cmd.env("PATH", p);
-            }
-            let out = cmd.output().unwrap();
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
             assert!(
                 out.status.success(),
                 "[{branch}/{name}] expected warn+continue, got stderr: {}",
@@ -1038,7 +1032,7 @@ fn install_sh_jq_leaves_empty_settings_file_untouched() {
     fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
     let release_url = format!("file://{}", release_dir.display());
 
-    let no_py_path = path_without_bins(tmp.path(), &["python3"]);
+    let no_py_path = path_without_bins(tmp.path(), &["python3", "claude"]);
     for (name, content) in [("empty", ""), ("whitespace", "   \n\t\n")] {
         let settings = tmp.path().join(format!("{name}.json"));
         fs::write(&settings, content).unwrap();
@@ -1469,15 +1463,13 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
     #[cfg(unix)]
     {
         let sh_dir = tmp.path().join("sh-bin");
-        let out = Command::new("bash")
-            .arg(install_sh_path())
+        let out = install_sh_base_cmd(tmp.path(), &[])
             .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
             .args(["--install-dir"])
             .arg(&sh_dir)
             .args(["--release-url", &releases_url])
             .args(["--claude-settings"])
             .arg(tmp.path().join("missing.json"))
-            .stdin(Stdio::null())
             .output()
             .unwrap();
         assert!(
@@ -1704,7 +1696,7 @@ fn install_sh_cargo_fallback_passes_tag_and_errors_on_404_explicit_version() {
     let shim_path = format!(
         "{}:{}",
         stub_bin.display(),
-        std::env::var("PATH").unwrap_or_default()
+        path_without_bins(tmp.path(), &["claude"])
     );
 
     // Server: v2.0.0 exists (SHA256SUMS.txt 200) without this platform's asset (404);
@@ -1823,4 +1815,122 @@ fn hidden_install_subcommand_supports_legacy_updater() {
     );
     let ver2 = Command::new(&dest).arg("--version").output().unwrap();
     assert!(ver2.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_reads_claude_registration_prompt_from_dev_tty_when_piped() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let release_dir = tmp.path().join("release");
+    let install_dir = tmp.path().join("bin");
+    let stub_bin = tmp.path().join("stub-bin");
+    let claude_log = tmp.path().join("claude-args.log");
+    fs::create_dir_all(&release_dir).unwrap();
+    fs::create_dir_all(&stub_bin).unwrap();
+
+    let payload = b"#!/bin/sh\necho ok\n";
+    let sum = sha256_hex(payload);
+    fs::write(release_dir.join(asset), payload).unwrap();
+    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+
+    let fake_claude = stub_bin.join("claude");
+    fs::write(
+        &fake_claude,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo 'claude 1.0.0'; exit 0; fi\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n",
+            claude_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let shim_path = format!(
+        "{}:{}",
+        stub_bin.display(),
+        path_without_bins(tmp.path(), &["claude"])
+    );
+
+    // Run `bash -s -- ...` with install.sh piped over stdin (like `curl | bash`)
+    // inside a fresh PTY so `/dev/tty` is openable while stdin is NOT a tty.
+    let py_driver = r#"
+import fcntl, os, pty, select, subprocess, sys, termios
+
+script_path, install_dir, release_url, settings_path = sys.argv[1:5]
+with open(script_path, "rb") as fh:
+    script_bytes = fh.read()
+
+master, slave = pty.openpty()
+
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+proc = subprocess.Popen(
+    [
+        "bash", "-s", "--",
+        "--install-dir", install_dir,
+        "--release-url", release_url,
+        "--claude-settings", settings_path,
+    ],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    preexec_fn=attach_ctty,
+    close_fds=True,
+)
+proc.stdin.write(script_bytes)
+proc.stdin.close()
+
+sent = False
+buf = b""
+while True:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if master in r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            chunk = b""
+        if chunk:
+            buf += chunk
+            if not sent and b"[y/N]" in buf:
+                os.write(master, b"y")
+                sent = True
+    if proc.poll() is not None:
+        break
+
+out, err = proc.communicate(timeout=10)
+os.close(master)
+os.close(slave)
+if proc.returncode != 0:
+    sys.stderr.buffer.write(err)
+    sys.exit(proc.returncode)
+if not sent:
+    sys.stderr.write("prompt did not appear on /dev/tty\n")
+    sys.exit(2)
+"#;
+
+    let out = Command::new("python3")
+        .args(["-c", py_driver])
+        .arg(install_sh_path())
+        .arg(&install_dir)
+        .arg(format!("file://{}", release_dir.display()))
+        .arg(tmp.path().join("missing.json"))
+        .env("PATH", &shim_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "pty driver failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let logged = fs::read_to_string(&claude_log).unwrap();
+    assert!(
+        logged.contains("mcp add rust-docs -s user"),
+        "expected claude mcp add call, got: {logged}"
+    );
 }

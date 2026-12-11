@@ -764,10 +764,16 @@ main() {
         warn "${INSTALL_DIR} is not in your PATH; add: export PATH=\"${INSTALL_DIR}:\$PATH\""
     fi
 
-    if [[ "${DRY_RUN}" -eq 0 && -t 0 ]] && command_exists claude && claude --version >/dev/null 2>&1; then
+    if [[ "${DRY_RUN}" -eq 0 ]] && command_exists claude && claude --version >/dev/null 2>&1; then
         local reply="n"
-        read -r -p "Register rust-docs-mcp with Claude Code (claude mcp add)? [y/N] " -n 1 reply || reply="n"
-        printf '\n'
+        if [[ -t 0 ]]; then
+            read -r -p "Register rust-docs-mcp with Claude Code (claude mcp add)? [y/N] " -n 1 reply || reply="n"
+            printf '\n'
+        elif [[ -r /dev/tty && -w /dev/tty ]] && (exec </dev/tty >/dev/tty) 2>/dev/null; then
+            printf 'Register rust-docs-mcp with Claude Code (claude mcp add)? [y/N] ' >/dev/tty
+            read -r -n 1 reply </dev/tty || reply="n"
+            printf '\n' >/dev/tty
+        fi
         if [[ "${reply}" =~ ^[Yy]$ ]]; then
             if claude mcp add rust-docs -s user "${INSTALL_DIR}/rust-docs-mcp" -t stdio; then
                 info "Changed: registered rust-docs MCP server in Claude Code"
