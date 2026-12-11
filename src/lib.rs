@@ -7,3 +7,4 @@ pub mod domain;
 pub mod mcp;
 pub mod query;
 pub mod rustdoc;
+pub mod surface;

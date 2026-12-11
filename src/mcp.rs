@@ -2,20 +2,23 @@
 
 use crate::cache::{CacheError, DocsCache};
 use crate::docs_rs::{DocsRsClient, SourceError};
-use crate::domain::{CrateName, DomainError, ItemPath, VersionSpec};
+use crate::domain::{CrateName, CrateVersion, DomainError, ItemPath, VersionSpec};
 use crate::query::{self, IncludeSection, QueryError};
+use crate::surface;
+use rmcp::ErrorData;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
-use rmcp::service::ServerInitializeError;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
+    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
 use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
-
-const SERVER_INSTRUCTIONS: &str = "Look up Rust crate documentation from docs.rs prebuilt rustdoc JSON. \
-Call get_item with a crate name, optional version (exact semver, requirement, or latest), \
-and a Rust item path such as serde::de::Deserialize.";
 
 /// Errors returned while running the MCP stdio server.
 #[derive(Debug, Error)]
@@ -72,31 +75,39 @@ pub struct McpServer {
 impl McpServer {
     /// Creates an MCP server backed by `cache` and `source`.
     pub fn new(cache: DocsCache, source: DocsRsClient) -> Self {
+        let mut tool_router = Self::tool_router();
+        surface::apply_tool_metadata(&mut tool_router);
         Self {
             cache: Arc::new(cache),
             source,
-            tool_router: Self::tool_router(),
+            tool_router,
         }
     }
 
     /// Look up a Rust item by its path in a crates.io crate and return compact Markdown with signature, docs, and methods.
-    #[tool(
-        title = "Get Rust Item Documentation",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = true
-        )
-    )]
+    #[tool]
     pub async fn get_item(
         &self,
         Parameters(params): Parameters<GetItemParams>,
-    ) -> Result<String, String> {
-        self.lookup_item(params)
+    ) -> Result<CallToolResult, String> {
+        let rendered = self
+            .resolve_and_render_item(params)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        let link = surface::item_resource_link(
+            &rendered.crate_name,
+            &rendered.version,
+            &rendered.canonical_path,
+        );
+        Ok(surface::markdown_result(rendered.markdown, vec![link]))
     }
+}
+
+struct RenderedItem {
+    crate_name: CrateName,
+    version: CrateVersion,
+    canonical_path: String,
+    markdown: String,
 }
 
 impl McpServer {
@@ -107,21 +118,41 @@ impl McpServer {
     /// Returns [`ToolError`] if input validation, version resolution, fetching,
     /// caching, parsing, or item lookup fails.
     pub async fn lookup_item(&self, params: GetItemParams) -> Result<String, ToolError> {
+        self.resolve_and_render_item(params)
+            .await
+            .map(|rendered| rendered.markdown)
+    }
+
+    pub(crate) fn cache(&self) -> &DocsCache {
+        &self.cache
+    }
+
+    pub(crate) async fn resolve_version(
+        &self,
+        crate_name: &CrateName,
+        version: &VersionSpec,
+    ) -> Result<CrateVersion, ToolError> {
+        self.cache
+            .resolve_version(crate_name, version, || async {
+                self.source
+                    .resolve_version(crate_name, version)
+                    .await
+                    .map_err(ToolError::from)
+            })
+            .await
+    }
+
+    async fn resolve_and_render_item(
+        &self,
+        params: GetItemParams,
+    ) -> Result<RenderedItem, ToolError> {
         let crate_name: CrateName = params.crate_name.parse()?;
         let version: VersionSpec = match params.version.as_deref() {
             Some(raw) => raw.parse()?,
             None => VersionSpec::Latest,
         };
         let path: ItemPath = params.path.parse()?;
-        let resolved_version = self
-            .cache
-            .resolve_version(&crate_name, &version, || async {
-                self.source
-                    .resolve_version(&crate_name, &version)
-                    .await
-                    .map_err(ToolError::from)
-            })
-            .await?;
+        let resolved_version = self.resolve_version(&crate_name, &version).await?;
 
         let krate = self
             .cache
@@ -136,13 +167,19 @@ impl McpServer {
         let resolved_item = query::resolve_item(&krate, &crate_name, &resolved_version, &path)?;
         let default_sections = IncludeSection::default_set();
         let sections = params.include.as_deref().unwrap_or(&default_sections);
-        Ok(query::render_item(
+        let markdown = query::render_item(
             &krate,
             &crate_name,
             &resolved_version,
             &resolved_item,
             sections,
-        ))
+        );
+        Ok(RenderedItem {
+            crate_name,
+            version: resolved_version,
+            canonical_path: resolved_item.path,
+            markdown,
+        })
     }
 }
 
@@ -151,9 +188,63 @@ impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         let implementation = Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
             .with_title("Rust Docs MCP");
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(implementation)
-            .with_instructions(SERVER_INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_completions()
+                .build(),
+        )
+        .with_server_info(implementation)
+        .with_instructions(surface::SERVER_INSTRUCTIONS)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let protocol_version = context.protocol_version();
+        let tcc = ToolCallContext::new(self, request, context);
+        let response = self.tool_router.call(tcc).await?;
+        Ok(surface::adapt_call_tool_response(
+            response,
+            protocol_version.as_ref(),
+        ))
+    }
+
+    async fn list_resources(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        surface::list_resources(request.as_ref())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        surface::list_resource_templates(request.as_ref())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        surface::read_resource(self, request.uri)
+            .await
+            .map(Into::into)
+    }
+
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CompleteResult, ErrorData> {
+        surface::complete(&self.cache, request).await
     }
 }
 

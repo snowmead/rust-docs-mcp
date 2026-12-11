@@ -4,7 +4,6 @@ use crate::cache::{self, CacheError, DEFAULT_LRU_CAPACITY, DocsCache};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::mcp::{self, GetItemParams, McpError, McpServer};
 use clap::{Parser, Subcommand, ValueEnum};
-use rmcp::handler::server::wrapper::Parameters;
 use std::path::PathBuf;
 use thiserror::Error;
 use tracing_subscriber::EnvFilter;
@@ -110,9 +109,9 @@ async fn dispatch_call(
         ToolName::GetItem => {
             let params: GetItemParams = serde_json::from_str(params_json)?;
             server
-                .get_item(Parameters(params))
+                .lookup_item(params)
                 .await
-                .map_err(CliError::Tool)
+                .map_err(|err| CliError::Tool(err.to_string()))
         }
     }
 }
