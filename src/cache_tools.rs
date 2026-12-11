@@ -34,7 +34,7 @@ pub enum SourceParam {
         /// Crate name on crates.io.
         #[serde(rename = "crate")]
         crate_name: String,
-        /// Exact semver, semver requirement, or `"latest"` (default: `"latest"`).
+        /// Exact semver, semver requirement, or `"latest"` (default: `"latest"`). A cached version that matches `"latest"` or a requirement is kept unless `force` is true.
         version: Option<String>,
     },
     /// Git repository cloned shallowly via `git --depth 1`.

@@ -47,7 +47,7 @@ pub enum SourceError {
         limit_bytes: u64,
     },
     /// Crate was not found in the crates.io sparse index.
-    #[error("crate `{crate_name}` was not found on crates.io{}", hyphen_hint(.crate_name))]
+    #[error("crate `{crate_name}` was not found on crates.io{}", not_found_hint(.crate_name))]
     CrateNotFound {
         /// Missing crate name.
         crate_name: CrateName,
@@ -64,7 +64,8 @@ pub enum SourceError {
     #[error(
         "docs.rs has no prebuilt rustdoc JSON for `{crate_name}` {version} \
          (docs.rs serves rustdoc JSON for releases built since 2025-05-23, \
-         or the docs.rs build may have failed)"
+         or the docs.rs build may have failed); call `cache_crate` to build the docs \
+         of this release locally, or ask for another version"
     )]
     DocsRsUnavailable {
         /// Requested crate name.
@@ -300,17 +301,23 @@ pub(crate) fn resolve_from_index_lines(
         })
 }
 
-/// Suggests the `-` spelling for a missing crate name that contains `_`.
-///
-/// A Rust path spells a package's `-` as `_`, but the sparse index knows only the package name.
-fn hyphen_hint(name: &CrateName) -> String {
-    if name.as_str().contains('_') {
-        format!(
-            "; package names often use `-` where Rust paths use `_`: try `{}`",
-            name.as_str().replace('_', "-")
-        )
+/// Says where to look next for a crate name that the sparse index does not know.
+fn not_found_hint(name: &CrateName) -> String {
+    let name = name.as_str();
+    if matches!(name, "std" | "core" | "alloc" | "proc_macro" | "test") {
+        return "; the standard library is not on crates.io, and this server does not serve it"
+            .to_owned();
+    }
+    // A Rust path spells a package's `-` as `_`, but the index knows only the package name.
+    let respelled = if name.contains('_') {
+        name.replace('_', "-")
     } else {
+        name.replace('-', "_")
+    };
+    if respelled == name {
         String::new()
+    } else {
+        format!("; crate names on crates.io use `-` or `_`: try `{respelled}`")
     }
 }
 
@@ -325,14 +332,27 @@ mod tests {
 "#;
 
     #[test]
-    fn missing_crate_with_underscores_suggests_the_hyphen_spelling() {
-        let err = SourceError::CrateNotFound {
-            crate_name: "tower_http".parse().unwrap(),
+    fn missing_crate_suggests_the_other_spelling_and_explains_std() {
+        let message = |name: &str| {
+            SourceError::CrateNotFound {
+                crate_name: name.parse().unwrap(),
+            }
+            .to_string()
         };
         assert_eq!(
-            err.to_string(),
+            message("tower_http"),
             "crate `tower_http` was not found on crates.io; \
-             package names often use `-` where Rust paths use `_`: try `tower-http`"
+             crate names on crates.io use `-` or `_`: try `tower-http`"
+        );
+        assert_eq!(
+            message("serde-json"),
+            "crate `serde-json` was not found on crates.io; \
+             crate names on crates.io use `-` or `_`: try `serde_json`"
+        );
+        assert_eq!(
+            message("std"),
+            "crate `std` was not found on crates.io; \
+             the standard library is not on crates.io, and this server does not serve it"
         );
     }
 

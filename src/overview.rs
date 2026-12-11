@@ -40,13 +40,13 @@ pub struct CrateOverviewParams {
     /// Crate name (for example `"clap"` or `"serde"`).
     #[serde(rename = "crate")]
     pub crate_name: String,
-    /// Exact version (`"4.6.10"`), semver requirement (`"^4"`), or `"latest"` (default: `"latest"`).
+    /// Exact version (`"4.6.10"`), semver requirement (`"^4"`), or `"latest"` (default: `"latest"`). `"latest"` and requirements read the newest matching version in the cache and ask crates.io only when none is cached; call `cache_crate` with `force: true` to move to the newest release.
     pub version: Option<String>,
     /// Sections to include (`"structure"`, `"features"`, `"deps"`, `"tree"`). Defaults to `["structure", "features", "deps"]`.
     pub sections: Option<Vec<OverviewSection>>,
     /// Maximum nesting depth for `structure` (`0` = root only). Unlimited when omitted.
     pub max_depth: Option<usize>,
-    /// Optional module or item path to focus `structure` on (for example `"builder"` or `"clap::builder"`).
+    /// Optional module or item path to focus `structure` on (for example `"sync"` or `"tokio::sync"`).
     pub focus: Option<String>,
     /// Optional explicit source (`registry`, `git`, or `path`) to inspect cached Git or Path entries.
     #[serde(default)]

@@ -248,18 +248,21 @@ fn resolves_glob_reexports_and_package_lib_name_mismatch() {
 
 #[test]
 fn missing_item_names_the_external_glob_reexports_of_its_module() {
-    // `facade` glob-re-exports the external `facade_core` (item 9 is not in the index).
+    // `facade` re-exports the external `facade_core` with a glob and its `stream` module by name
+    // (items 9 and 10 are not in the index).
     let json = br#"{
         "root": 0,
         "index": {
             "0": { "id": 0, "name": "facade", "visibility": "public",
-                   "inner": { "module": { "items": [1, 2, 3] } } },
+                   "inner": { "module": { "items": [1, 2, 3, 4] } } },
             "1": { "id": 1, "name": null, "visibility": "public",
                    "inner": { "use": { "source": "facade_core", "name": "facade_core", "id": 9, "is_glob": true } } },
             "2": { "id": 2, "name": "local", "visibility": "public",
                    "inner": { "module": { "items": [] } } },
             "3": { "id": 3, "name": "Local", "visibility": "public",
-                   "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } }
+                   "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "4": { "id": 4, "name": null, "visibility": "public",
+                   "inner": { "use": { "source": "facade_core::stream", "name": "stream", "id": 10, "is_glob": false } } }
         },
         "paths": {}
     }"#;
@@ -276,17 +279,24 @@ fn missing_item_names_the_external_glob_reexports_of_its_module() {
 
     assert_eq!(
         not_found("facade::Thing"),
-        "item `facade::Thing` not found in crate `facade` 1.0.0; the module re-exports \
-         `facade_core::*`: look the item up in the crate it comes from"
+        "item `facade::Thing` not found in crate `facade` 1.0.0; this path re-exports \
+         `facade_core::*` from another crate: look the item up there"
+    );
+    assert_eq!(
+        not_found("facade::stream::Thing"),
+        "item `facade::stream::Thing` not found in crate `facade` 1.0.0; this path re-exports \
+         `facade_core::stream::*` from another crate: look the item up there"
     );
     // The hint comes from the module where the path stops, and `local` re-exports nothing.
     assert_eq!(
         not_found("facade::local::Thing"),
-        "item `facade::local::Thing` not found in crate `facade` 1.0.0"
+        "item `facade::local::Thing` not found in crate `facade` 1.0.0; \
+         use `search_items` to find its path"
     );
-    // A missing member of a local type cannot come from a glob re-export.
+    // A missing member of a local type cannot come from a re-export.
     assert_eq!(
         not_found("facade::Local::nope"),
-        "item `facade::Local::nope` not found in crate `facade` 1.0.0"
+        "item `facade::Local::nope` not found in crate `facade` 1.0.0; \
+         use `search_items` to find its path"
     );
 }
