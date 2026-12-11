@@ -1188,6 +1188,17 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
     );
     let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
     assert_eq!(meta["origin"]["full_commit"], sha2.as_str());
+
+    // A build that fails still records its commit, so a retry keeps what was built.
+    fs::write(repo_dir.path().join("src/lib.rs"), "pub fn broken( {}\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 3"]);
+    let sha3 = run(&["rev-parse", "HEAD"]);
+    let failed = cache_branch(&url);
+    assert_eq!(failed["result"]["isError"], true, "got: {failed}");
+    let meta_path = url_dir.join(&sha3[..12]).join("source.json");
+    let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["origin"]["full_commit"], sha3.as_str());
 }
 
 #[test]

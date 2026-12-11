@@ -809,6 +809,11 @@ async fn load_inner(
                 commit: commit.clone(),
                 full_commit: Some(fetched.full),
             };
+            // Record the commit before building, so a retry after a failed, timed-out, or
+            // cancelled build keeps the members it already built.
+            if recorded.is_none() {
+                write_meta(cache, &slot, &name, &ver, &origin, Some(&src_dir))?;
+            }
             let loaded = build_workspace(
                 cache,
                 &slot,
