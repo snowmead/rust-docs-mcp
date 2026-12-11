@@ -36,7 +36,17 @@ pub const LOAD_DEADLINE: Duration = Duration::from_secs(1800);
 const TOOLCHAIN_ENV_VAR: &str = "RUST_DOCS_MCP_TOOLCHAIN";
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 const RUSTDOC_TIMEOUT: Duration = Duration::from_secs(900);
+const MAX_FINGERPRINT_FILES: usize = 50_000;
+const MAX_FINGERPRINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FINGERPRINT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const LIB_KINDS: &[&str] = &["lib", "proc-macro", "rlib", "dylib", "cdylib", "staticlib"];
+
+#[derive(Debug, Clone, Copy)]
+enum CacheFreshness<'a> {
+    Immutable,
+    Fingerprint(&'a str),
+    AlwaysRebuild,
+}
 
 /// Validated crate source matched in [`load`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -629,7 +639,9 @@ async fn load_inner(
             };
             let slot = CacheSlot::registry(name.clone(), ver.clone());
             let _slot_lock = cache.lock_slot(&slot).await?;
-            if let Some(entry) = warm_entry(cache, &slot, None, options, None).await? {
+            if let Some(entry) =
+                warm_entry(cache, &slot, None, options, CacheFreshness::Immutable).await?
+            {
                 let meta = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"));
                 let origin = meta
                     .as_ref()
@@ -734,7 +746,7 @@ async fn load_inner(
                 Some(persistent),
                 &ws,
                 options,
-                None,
+                CacheFreshness::Immutable,
                 progress,
             )
             .await
@@ -786,7 +798,7 @@ async fn load_inner(
                 Some(src_dir),
                 &ws,
                 options,
-                None,
+                CacheFreshness::Immutable,
                 progress,
             )
             .await?;
@@ -837,6 +849,10 @@ async fn load_inner(
             let fp = tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
                 .await
                 .map_err(CacheError::from)??;
+            let freshness = match fp.as_deref() {
+                Some(hash) => CacheFreshness::Fingerprint(hash),
+                None => CacheFreshness::AlwaysRebuild,
+            };
             let origin = SourceOrigin::LocalPath { path: canon_dir };
             build_workspace(
                 cache,
@@ -847,7 +863,7 @@ async fn load_inner(
                 Some(ws.workspace_root.clone()),
                 &ws,
                 options,
-                Some(&fp),
+                freshness,
                 progress,
             )
             .await
@@ -1381,7 +1397,7 @@ async fn build_workspace(
     source_path: Option<PathBuf>,
     ws: &WorkspaceMeta,
     options: &LoadOptions,
-    source_fingerprint: Option<&str>,
+    freshness: CacheFreshness<'_>,
     progress: Option<&ProgressSender>,
 ) -> Result<LoadedCrate, SourceLoadError> {
     let is_ws = (!ws.targeted_member && (ws.root_package.is_none() || ws.packages.len() > 1))
@@ -1392,7 +1408,7 @@ async fn build_workspace(
 
     for pkg in &selected {
         let member = is_ws.then_some(pkg.name.as_str());
-        if let Some(hit) = warm_entry(cache, slot, member, options, source_fingerprint).await? {
+        if let Some(hit) = warm_entry(cache, slot, member, options, freshness).await? {
             entries.push(hit);
             continue;
         }
@@ -1410,15 +1426,14 @@ async fn build_workspace(
             ),
         );
         let (raw, eff) = build_rustdoc_json(tc, &ws.workspace_root, pkg, &options.features).await?;
-        let stored_fp = if source_fingerprint.is_some() {
-            let ws_root = ws.workspace_root.clone();
-            Some(
+        let stored_fp = match freshness {
+            CacheFreshness::Immutable => None,
+            CacheFreshness::Fingerprint(_) | CacheFreshness::AlwaysRebuild => {
+                let ws_root = ws.workspace_root.clone();
                 tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
                     .await
-                    .map_err(CacheError::from)??,
-            )
-        } else {
-            None
+                    .map_err(CacheError::from)??
+            }
         };
         emit_progress(
             progress,
@@ -1661,9 +1676,9 @@ async fn warm_entry(
     slot: &CacheSlot,
     member: Option<&str>,
     options: &LoadOptions,
-    expected_fingerprint: Option<&str>,
+    freshness: CacheFreshness<'_>,
 ) -> Result<Option<LoadedEntry>, SourceLoadError> {
-    if options.force {
+    if options.force || matches!(freshness, CacheFreshness::AlwaysRebuild) {
         return Ok(None);
     }
     let vk = options.features.variant_key()?;
@@ -1672,7 +1687,7 @@ async fn warm_entry(
         return Ok(None);
     };
     let meta = read_json::<VariantMetadata>(&parent.join("variant.json"));
-    if let Some(expected) = expected_fingerprint
+    if let CacheFreshness::Fingerprint(expected) = freshness
         && meta.as_ref().and_then(|m| m.source_fingerprint.as_deref()) != Some(expected)
     {
         return Ok(None);
@@ -2053,18 +2068,58 @@ fn git_ref_matches(meta: &Option<CrateMetadata>, label: &str) -> bool {
     )
 }
 
-fn fingerprint_source_tree(root: &Path) -> Result<String, SourceLoadError> {
+fn fingerprint_source_tree(root: &Path) -> Result<Option<String>, SourceLoadError> {
+    fingerprint_source_tree_with_limits(
+        root,
+        MAX_FINGERPRINT_FILES,
+        MAX_FINGERPRINT_FILE_BYTES,
+        MAX_FINGERPRINT_TOTAL_BYTES,
+    )
+}
+
+fn fingerprint_source_tree_with_limits(
+    root: &Path,
+    max_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Option<String>, SourceLoadError> {
     let mut files = Vec::new();
-    collect_source_files(root, root, &mut files)?;
+    if !collect_source_files(root, root, max_files, &mut files)? {
+        return Ok(None);
+    }
     files.sort();
     let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_hashed = 0u64;
     for rel in files {
         hasher.update(rel.as_os_str().as_encoded_bytes());
         hasher.update([0]);
         let full = root.join(&rel);
-        let bytes = fs::read(&full).map_err(io_err(&full))?;
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+        let meta = fs::metadata(&full).map_err(io_err(&full))?;
+        let len = meta.len();
+        hasher.update(len.to_le_bytes());
+        if len <= max_file_bytes && total_hashed.saturating_add(len) <= max_total_bytes {
+            let mut file = File::open(&full)
+                .map_err(io_err(&full))?
+                .take(max_file_bytes);
+            loop {
+                let n = file.read(&mut buf).map_err(io_err(&full))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                total_hashed = total_hashed.saturating_add(n as u64);
+            }
+        } else {
+            // File exceeds content-streaming cap: mix in its modification timestamp instead.
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            hasher.update(b"M");
+            hasher.update(mtime.to_le_bytes());
+        }
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(32);
@@ -2072,34 +2127,41 @@ fn fingerprint_source_tree(root: &Path) -> Result<String, SourceLoadError> {
         use std::fmt::Write as _;
         let _ = write!(hex, "{b:02x}");
     }
-    Ok(hex)
+    Ok(Some(hex))
 }
 
+/// Collects regular files under `dir`, skipping only the root `target` and `.git` directories.
+/// Returns `Ok(false)` if the file count exceeds `max_files`.
 fn collect_source_files(
     root: &Path,
     dir: &Path,
+    max_files: usize,
     out: &mut Vec<PathBuf>,
-) -> Result<(), SourceLoadError> {
+) -> Result<bool, SourceLoadError> {
     for entry in fs::read_dir(dir).map_err(io_err(dir))? {
         let entry = entry.map_err(io_err(dir))?;
-        let name = entry.file_name();
-        if name == "target" || name == ".git" {
+        let path = entry.path();
+        if path == root.join("target") || path == root.join(".git") {
             continue;
         }
-        let path = entry.path();
         let ft = entry.file_type().map_err(io_err(&path))?;
         if ft.is_symlink() {
             continue;
         }
         if ft.is_dir() {
-            collect_source_files(root, &path, out)?;
+            if !collect_source_files(root, &path, max_files, out)? {
+                return Ok(false);
+            }
         } else if ft.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
+            if out.len() >= max_files {
+                return Ok(false);
+            }
             out.push(rel.to_path_buf());
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -2420,5 +2482,41 @@ beta-aarch64-apple-darwin
             source: io::Error::new(io::ErrorKind::NotFound, "missing binary"),
         };
         assert!(err.source().is_some());
+    }
+
+    #[test]
+    fn path_fingerprint_streams_enforces_caps_and_only_skips_root_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/target")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub mod target;\n").unwrap();
+        fs::write(root.join("src/target/mod.rs"), "pub fn v1() {}\n").unwrap();
+        fs::write(root.join("target/artifact.o"), "build-output-1").unwrap();
+
+        let fp1 = fingerprint_source_tree(root).unwrap().unwrap();
+
+        // Editing root `target/` must NOT change the fingerprint.
+        fs::write(root.join("target/artifact.o"), "build-output-2").unwrap();
+        assert_eq!(fingerprint_source_tree(root).unwrap().unwrap(), fp1);
+
+        // Editing nested `src/target/mod.rs` MUST change the fingerprint.
+        fs::write(root.join("src/target/mod.rs"), "pub fn v2() {}\n").unwrap();
+        let fp2 = fingerprint_source_tree(root).unwrap().unwrap();
+        assert_ne!(fp1, fp2);
+
+        // File count cap returns `Ok(None)` cleanly.
+        assert_eq!(
+            fingerprint_source_tree_with_limits(root, 1, 1024, 4096).unwrap(),
+            None
+        );
+
+        // File size cap avoids loading oversized file bodies while still producing a fingerprint.
+        fs::write(root.join("src/big.bin"), vec![b'z'; 2048]).unwrap();
+        assert!(
+            fingerprint_source_tree_with_limits(root, 100, 1024, 4096)
+                .unwrap()
+                .is_some()
+        );
     }
 }
