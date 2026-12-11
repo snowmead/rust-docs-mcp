@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Default number of extra context lines shown before and after an item span.
@@ -19,7 +20,7 @@ pub const MAX_CONTEXT_LINES: usize = 50;
 pub const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Errors produced when locating or reading item source code.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum SourceReadError {
     /// Rustdoc JSON did not record a source span for this item.
     #[error("no source span recorded for this item")]
@@ -51,7 +52,7 @@ pub enum SourceReadError {
         path: PathBuf,
         /// Underlying OS error.
         #[source]
-        source: std::io::Error,
+        source: Arc<std::io::Error>,
     },
 }
 
@@ -133,7 +134,7 @@ pub fn read_source_file(
             Err(source) => {
                 return Err(SourceReadError::Io {
                     path: joined,
-                    source,
+                    source: Arc::new(source),
                 });
             }
         };
@@ -142,7 +143,7 @@ pub fn read_source_file(
         }
         let meta = fs::metadata(&canon_file).map_err(|source| SourceReadError::Io {
             path: canon_file.clone(),
-            source,
+            source: Arc::new(source),
         })?;
         if !meta.is_file() {
             continue;
@@ -155,7 +156,7 @@ pub fn read_source_file(
         }
         return fs::read_to_string(&canon_file).map_err(|source| SourceReadError::Io {
             path: canon_file,
-            source,
+            source: Arc::new(source),
         });
     }
     Err(SourceReadError::Unavailable {
@@ -168,7 +169,7 @@ pub struct SourceReader {
     roots: Vec<PathBuf>,
     crate_name: CrateName,
     version: CrateVersion,
-    files: HashMap<String, Result<String, CachedReadErr>>,
+    files: HashMap<String, Result<String, SourceReadError>>,
     disk_reads: usize,
 }
 
@@ -201,71 +202,23 @@ impl SourceReader {
     ) -> Result<String, SourceReadError> {
         let span = span.ok_or(SourceReadError::MissingSpan)?;
         let context_lines = context_lines.min(MAX_CONTEXT_LINES);
-        if !self.files.contains_key(&span.filename) {
+        let entry = self.files.entry(span.filename.clone()).or_insert_with(|| {
             let loaded = read_source_file(
                 &self.roots,
                 Path::new(&span.filename),
                 &self.crate_name,
                 &self.version,
             );
-            let cached = match loaded {
-                Ok(text) => {
-                    self.disk_reads += 1;
-                    Ok(text)
-                }
-                Err(err) => Err(CachedReadErr::from_error(err)),
-            };
-            self.files.insert(span.filename.clone(), cached);
-        }
-        let content = match self.files.get(&span.filename) {
-            Some(Ok(text)) => text.as_str(),
-            Some(Err(err)) => return Err(err.to_error()),
-            None => unreachable!("file entry was just inserted"),
+            if loaded.is_ok() {
+                self.disk_reads += 1;
+            }
+            loaded
+        });
+        let content = match entry {
+            Ok(text) => text.as_str(),
+            Err(err) => return Err(err.clone()),
         };
         format_span_snippet(&span.filename, content, span, context_lines)
-    }
-}
-
-enum CachedReadErr {
-    UnsafeSpanPath { filename: String },
-    FileTooLarge { filename: String, limit_bytes: u64 },
-    Unavailable { reason: String },
-}
-
-impl CachedReadErr {
-    fn from_error(err: SourceReadError) -> Self {
-        match err {
-            SourceReadError::UnsafeSpanPath { filename } => Self::UnsafeSpanPath { filename },
-            SourceReadError::FileTooLarge {
-                filename,
-                limit_bytes,
-            } => Self::FileTooLarge {
-                filename,
-                limit_bytes,
-            },
-            SourceReadError::Unavailable { reason } => Self::Unavailable { reason },
-            other => Self::Unavailable {
-                reason: other.to_string(),
-            },
-        }
-    }
-
-    fn to_error(&self) -> SourceReadError {
-        match self {
-            Self::UnsafeSpanPath { filename } => SourceReadError::UnsafeSpanPath {
-                filename: filename.clone(),
-            },
-            Self::FileTooLarge {
-                filename,
-                limit_bytes,
-            } => SourceReadError::FileTooLarge {
-                filename: filename.clone(),
-                limit_bytes: *limit_bytes,
-            },
-            Self::Unavailable { reason } => SourceReadError::Unavailable {
-                reason: reason.clone(),
-            },
-        }
     }
 }
 
