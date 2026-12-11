@@ -298,11 +298,26 @@ struct StructureCtx<'a> {
     out: String,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LocalMetadataState {
+    #[default]
+    NotTried,
+    Unavailable,
+}
+
+enum DiskMetadata {
+    Ready(CrateMetadata),
+    Missing { local_state: LocalMetadataState },
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CrateMetadata {
     features: String,
     deps: String,
     tree: Option<String>,
+    #[serde(default)]
+    local_metadata: LocalMetadataState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -587,9 +602,10 @@ async fn load_metadata_with_index_base(
     let crate_dir = cache.slot_dir(slot);
     let meta_path = crate_dir.join("metadata.json");
 
-    if let Some(meta) = load_disk_metadata(&crate_dir, name, version, is_registry).await? {
-        return Ok(meta);
-    }
+    let local_state = match load_disk_metadata(&crate_dir, name, version, is_registry).await? {
+        DiskMetadata::Ready(meta) => return Ok(meta),
+        DiskMetadata::Missing { local_state } => local_state,
+    };
     if !is_registry {
         return Err(format!(
             "local source metadata unavailable for `{name}` {version}"
@@ -619,7 +635,8 @@ async fn load_metadata_with_index_base(
         }
         s => return Err(format!("HTTP request to `{url}` returned status {s}")),
     };
-    let meta = parse_sparse_index_metadata(&body, name, version)?;
+    let mut meta = parse_sparse_index_metadata(&body, name, version)?;
+    meta.local_metadata = local_state;
     let bytes = serde_json::to_vec(&meta).map_err(err)?;
     tokio::task::spawn_blocking(move || cache::write_atomic(&meta_path, &bytes))
         .await
@@ -633,7 +650,7 @@ async fn load_disk_metadata(
     name: &CrateName,
     version: &CrateVersion,
     is_registry: bool,
-) -> Result<Option<CrateMetadata>, String> {
+) -> Result<DiskMetadata, String> {
     let dir = crate_dir.to_path_buf();
     let (cached, manifest) =
         tokio::task::spawn_blocking(move || -> (Option<CrateMetadata>, Option<PathBuf>) {
@@ -662,12 +679,16 @@ async fn load_disk_metadata(
 
     let has_local = manifest.is_some();
     if let Some(cached) = cached
-        && (!has_local || cached.tree.is_some())
+        && (!has_local
+            || cached.tree.is_some()
+            || cached.local_metadata == LocalMetadataState::Unavailable)
     {
-        return Ok(Some(cached));
+        return Ok(DiskMetadata::Ready(cached));
     }
     let Some(manifest) = manifest else {
-        return Ok(None);
+        return Ok(DiskMetadata::Missing {
+            local_state: LocalMetadataState::NotTried,
+        });
     };
 
     // Never write a `Cargo.lock` into the source tree: use `--locked` when a lockfile already
@@ -693,7 +714,11 @@ async fn load_disk_metadata(
                 let path = tmp.path().join("Cargo.toml");
                 (Some(tmp), path)
             }
-            Err(_) if is_registry => return Ok(None),
+            Err(_) if is_registry => {
+                return Ok(DiskMetadata::Missing {
+                    local_state: LocalMetadataState::Unavailable,
+                });
+            }
             Err(e) => return Err(e),
         }
     };
@@ -709,12 +734,18 @@ async fn load_disk_metadata(
     sources::sanitize_cargo_env(&mut cmd);
     let out = match sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata").await {
         Ok(out) => out,
-        Err(_) if is_registry => return Ok(None),
+        Err(_) if is_registry => {
+            return Ok(DiskMetadata::Missing {
+                local_state: LocalMetadataState::Unavailable,
+            });
+        }
         Err(e) => return Err(err(e)),
     };
     if !out.status.success() {
         if is_registry {
-            return Ok(None);
+            return Ok(DiskMetadata::Missing {
+                local_state: LocalMetadataState::Unavailable,
+            });
         }
         return Err(format!(
             "`cargo metadata` failed (exit {:?}): {}",
@@ -724,7 +755,11 @@ async fn load_disk_metadata(
     }
     let meta = match extract_cargo_metadata(&out.stdout, name, version) {
         Ok(meta) => meta,
-        Err(_) if is_registry => return Ok(None),
+        Err(_) if is_registry => {
+            return Ok(DiskMetadata::Missing {
+                local_state: LocalMetadataState::Unavailable,
+            });
+        }
         Err(e) => return Err(e),
     };
     let bytes = serde_json::to_vec(&meta).map_err(err)?;
@@ -733,7 +768,7 @@ async fn load_disk_metadata(
         .await
         .map_err(err)?
         .map_err(err)?;
-    Ok(Some(meta))
+    Ok(DiskMetadata::Ready(meta))
 }
 
 fn copy_source_for_metadata(root: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -777,6 +812,7 @@ fn parse_sparse_index_metadata(
         features: format_features(&features),
         deps: format_deps(&rec.deps, &HashMap::new()),
         tree: None,
+        local_metadata: LocalMetadataState::NotTried,
     })
 }
 
@@ -827,6 +863,7 @@ fn extract_cargo_metadata(
         features: format_features(&selected.features),
         deps: format_deps(&selected.dependencies, &resolved),
         tree,
+        local_metadata: LocalMetadataState::NotTried,
     })
 }
 
@@ -1117,5 +1154,54 @@ app 0.1.0
             "must never write Cargo.lock into cached source tree"
         );
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn registry_slot_caches_sparse_index_fallback_after_failed_local_metadata() {
+        use crate::cache::DEFAULT_LRU_CAPACITY;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"name":"demo","vers":"1.0.0","deps":[{"name":"serde","req":"^1.0","features":[],"optional":false,"default_features":true,"target":null,"kind":"normal"}],"features":{"default":["std"],"std":[]}}"#;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let cache_dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let name: CrateName = "demo".parse().unwrap();
+        let ver = CrateVersion::new("1.0.0".parse().unwrap());
+        let slot = CacheSlot::registry(name.clone(), ver.clone());
+        let slot_dir = cache.slot_dir(&slot);
+        fs::create_dir_all(slot_dir.join("source/src")).unwrap();
+        fs::write(
+            slot_dir.join("source/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[dev-dependencies]\nunresolvable-offline-dep-xyz = \"99.9.9\"\n",
+        )
+        .unwrap();
+        fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
+
+        let base = format!("http://{addr}");
+        let first = load_metadata_with_index_base(&cache, &slot, &name, &ver, true, &base)
+            .await
+            .expect("first call falls back to sparse index");
+        assert!(first.features.contains("- `default`: std"));
+        server.join().unwrap();
+
+        // Second call must hit cached metadata.json without re-running cargo metadata or fetching.
+        let second = load_metadata_with_index_base(&cache, &slot, &name, &ver, true, &base)
+            .await
+            .expect("second call must reuse cached fallback metadata without network");
+        assert_eq!(second.features, first.features);
+        assert_eq!(second.deps, first.deps);
     }
 }
