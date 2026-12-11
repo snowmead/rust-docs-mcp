@@ -768,11 +768,7 @@ async fn load_inner(
             let slot = CacheSlot::git(url.as_str(), commit.clone());
             let _slot_lock = cache.lock_slot(&slot).await?;
             let src_dir = cache.slot_dir(&slot).join("source");
-            if options.force || !src_dir.join("Cargo.toml").is_file() {
-                commit_staged_dir(staged, &src_dir, options.force)?;
-            } else {
-                let _ = fs::remove_dir_all(&staged);
-            }
+            commit_staged_dir(staged, &src_dir, options.force)?;
             let ws = inspect_manifest(&src_dir).await?;
             let name = resolve_crate_name(name_override.as_ref(), &ws, url.as_str())?;
             let base = ws
@@ -969,7 +965,7 @@ fn extract_crate_tar_gz_with_limits(
         }
         return Err(err);
     }
-    commit_staged_dir(staging.keep(), dest, true)
+    commit_staged_dir(staging, dest, true)
 }
 
 fn strip_normal_path(raw: &Path, top: &mut Option<PathBuf>) -> Result<PathBuf, SourceLoadError> {
@@ -1029,7 +1025,7 @@ async fn clone_git_staging(
     reference: &GitRef,
     staging_parent: &Path,
     token: Option<&str>,
-) -> Result<(PathBuf, String), SourceLoadError> {
+) -> Result<(tempfile::TempDir, String), SourceLoadError> {
     fs::create_dir_all(staging_parent).map_err(SourceLoadError::io(staging_parent))?;
     let staging =
         tempfile::tempdir_in(staging_parent).map_err(SourceLoadError::io(staging_parent))?;
@@ -1074,7 +1070,7 @@ async fn clone_git_staging(
             "git rev-parse returned empty hash".into(),
         ));
     }
-    Ok((staging.keep(), commit))
+    Ok((staging, commit))
 }
 
 const GITHUB_CRED_HELPER: &str = "!f() { test \"$1\" = get && printf 'username=x-access-token\\npassword=%s\\n' \"$RUST_DOCS_MCP_GIT_TOKEN\"; }; f";
@@ -1677,17 +1673,22 @@ pub(crate) async fn run_cmd(
     Ok(output)
 }
 
-fn commit_staged_dir(staged: PathBuf, dest: &Path, replace: bool) -> Result<(), SourceLoadError> {
-    let guard = DropGuard::new(staged.clone(), |p| {
-        let _ = fs::remove_dir_all(p);
-    });
+fn commit_staged_dir(
+    staged: tempfile::TempDir,
+    dest: &Path,
+    replace: bool,
+) -> Result<(), SourceLoadError> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(SourceLoadError::io(parent))?;
+    if dest.exists() && !replace {
+        // Destination already exists and `force` is off: dropping `staged` cleans it up.
+        return Ok(());
+    }
+    let staged_path = staged.keep();
+    let guard = DropGuard::new(staged_path.clone(), |p| {
+        let _ = fs::remove_dir_all(p);
+    });
     if dest.exists() {
-        if !replace {
-            // Destination already exists and `force` is off: discard staged copy on drop.
-            return Ok(());
-        }
         // Move the previous directory aside under the caller's slot lock before swapping in `staged`.
         let aside_dir = tempfile::Builder::new()
             .prefix(".old-")
@@ -1695,14 +1696,14 @@ fn commit_staged_dir(staged: PathBuf, dest: &Path, replace: bool) -> Result<(), 
             .map_err(SourceLoadError::io(parent))?;
         let aside = aside_dir.path().join("prev");
         fs::rename(dest, &aside).map_err(SourceLoadError::io(dest))?;
-        if let Err(err) = fs::rename(&staged, dest) {
+        if let Err(err) = fs::rename(&staged_path, dest) {
             let _ = fs::rename(&aside, dest);
             return Err(SourceLoadError::io(dest)(err));
         }
         DropGuard::dismiss(guard);
         return Ok(());
     }
-    fs::rename(&staged, dest).map_err(SourceLoadError::io(dest))?;
+    fs::rename(&staged_path, dest).map_err(SourceLoadError::io(dest))?;
     DropGuard::dismiss(guard);
     Ok(())
 }

@@ -1195,6 +1195,115 @@ async fn cancel_kills_entire_process_group_leaving_no_orphan() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cancel_git_clone_leaves_no_staging_dir() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let cache_dir = TempDir::new().unwrap();
+    let helper_dir = TempDir::new().unwrap();
+    let started_marker = helper_dir.path().join("started");
+    let slow_ssh = helper_dir.path().join("slow-ssh.sh");
+    fs::write(
+        &slow_ssh,
+        format!(
+            "#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n",
+            started_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&slow_ssh, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .env("GIT_SSH_COMMAND", &slow_ssh)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {
+                    "extensions": { "io.modelcontextprotocol/tasks": {} }
+                },
+                "clientInfo": { "name": "cancel-git", "version": "1.0" }
+            }
+        }),
+    );
+    let _ = read_json_line(&mut stdout);
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": {
+                    "source": { "type": "git", "url": "ssh://test@localhost/nonexistent/repo" }
+                }
+            }
+        }),
+    );
+    let created = read_json_line(&mut stdout);
+    let task_id = created["result"]["taskId"].as_str().unwrap().to_owned();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started_marker.is_file() {
+        assert!(Instant::now() < deadline, "git clone did not start in time");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": { "taskId": task_id } }),
+    );
+    let _ = read_json_line(&mut stdout);
+
+    let mut req_id = 10;
+    loop {
+        req_id += 1;
+        send_json(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "id": req_id, "method": "tasks/get", "params": { "taskId": task_id } }),
+        );
+        let resp = read_json_line(&mut stdout);
+        if resp["result"]["status"] != "working" {
+            assert_eq!(resp["result"]["status"], "cancelled");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    let staging_entries: Vec<_> = fs::read_dir(cache_dir.path().join("staging"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    assert!(
+        staging_entries.is_empty(),
+        "staging directory must be empty after cancel, found: {staging_entries:?}"
+    );
+}
+
 #[test]
 fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
     let src_dir = TempDir::new().unwrap();
