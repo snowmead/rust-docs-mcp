@@ -482,7 +482,7 @@ pub fn format_loaded(loaded: &LoadedCrate) -> String {
     out
 }
 
-fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
     let mut msg = err.to_string();
     let mut cur = err.source();
     while let Some(src) = cur {

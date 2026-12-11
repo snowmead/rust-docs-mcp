@@ -154,7 +154,7 @@ impl McpServer {
     ) -> Result<String, String> {
         cache_tools::remove_crate(&self.cache, params)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| cache_tools::format_error_chain(&err))
     }
 
     /// Inspect cached crates, versions, feature variants, workspace members, and disk sizes.
@@ -165,7 +165,7 @@ impl McpServer {
     ) -> Result<surface::StructuredResult<surface::CacheStatus>, String> {
         let data = cache_tools::cache_status(&self.cache, params)
             .await
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| cache_tools::format_error_chain(&err))?;
         Ok(surface::StructuredResult {
             text: data.to_compact_text(),
             data,
