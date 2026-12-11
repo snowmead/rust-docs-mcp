@@ -27,6 +27,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 /// Decompressed `.crate` extraction cap (512 MiB).
 pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum number of entries permitted in a `.crate` archive.
+pub const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 /// Overall wall-clock deadline covering all strategies and members in [`load`].
 pub const LOAD_DEADLINE: Duration = Duration::from_secs(1800);
 
@@ -532,6 +534,9 @@ pub enum SourceLoadError {
     /// `.crate` archive exceeded compressed or decompressed byte cap.
     #[error("crate archive exceeded safety limit of {0} bytes")]
     ArchiveTooLarge(u64),
+    /// `.crate` archive exceeded entry-count cap.
+    #[error("crate archive exceeded safety limit of {0} entries")]
+    TooManyArchiveEntries(usize),
     /// `.crate` archive contained a symlink, traversal component, or disallowed entry type.
     #[error("rejected unsafe archive entry `{path}`: {reason}")]
     UnsafeArchive {
@@ -884,47 +889,85 @@ pub fn extract_crate_tar_gz(
     dest: &Path,
     max_bytes: u64,
 ) -> Result<(), SourceLoadError> {
+    extract_crate_tar_gz_with_limits(tar_gz, dest, max_bytes, MAX_ARCHIVE_ENTRIES)
+}
+
+fn extract_crate_tar_gz_with_limits(
+    tar_gz: &[u8],
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), SourceLoadError> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(SourceLoadError::io(parent))?;
     let staging = tempfile::tempdir_in(parent).map_err(SourceLoadError::io(parent))?;
-    let mut archive = Archive::new(GzDecoder::new(tar_gz));
-    let (mut top_dir, mut written) = (None::<PathBuf>, 0u64);
+    // Cap raw decompressed bytes read from gzip so header/padding bombs cannot OOM or spin.
+    let stream_cap = max_bytes
+        .saturating_add((max_entries as u64).saturating_mul(1024))
+        .saturating_add(4096);
+    let mut archive = Archive::new(GzDecoder::new(tar_gz).take(stream_cap));
+    let (mut top_dir, mut written, mut count) = (None::<PathBuf>, 0u64, 0usize);
 
-    for entry_res in archive.entries().map_err(SourceLoadError::io(dest))? {
-        let entry = entry_res.map_err(SourceLoadError::io(dest))?;
-        let kind = entry.header().entry_type();
-        let raw = entry
-            .path()
-            .map_err(SourceLoadError::io(dest))?
-            .into_owned();
-        if !matches!(kind, EntryType::Regular | EntryType::Directory) {
-            return Err(SourceLoadError::unsafe_entry(
-                raw,
-                format!("disallowed `{kind:?}`"),
-            ));
-        }
-        let rel = strip_normal_path(&raw, &mut top_dir)?;
-        let out_path = staging.path().join(&rel);
-        if kind == EntryType::Directory {
-            if !rel.as_os_str().is_empty() {
-                fs::create_dir_all(&out_path).map_err(SourceLoadError::io(&out_path))?;
+    let mut io_failure: Option<SourceLoadError> = None;
+    {
+        let entries = archive.entries().map_err(SourceLoadError::io(dest))?;
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    io_failure = Some(SourceLoadError::io(dest)(err));
+                    break;
+                }
+            };
+            count += 1;
+            if count > max_entries {
+                return Err(SourceLoadError::TooManyArchiveEntries(max_entries));
             }
-            continue;
+            let kind = entry.header().entry_type();
+            let raw = entry
+                .path()
+                .map_err(SourceLoadError::io(dest))?
+                .into_owned();
+            if !matches!(kind, EntryType::Regular | EntryType::Directory) {
+                return Err(SourceLoadError::unsafe_entry(
+                    raw,
+                    format!("disallowed `{kind:?}`"),
+                ));
+            }
+            let rel = strip_normal_path(&raw, &mut top_dir)?;
+            let out_path = staging.path().join(&rel);
+            if kind == EntryType::Directory {
+                if !rel.as_os_str().is_empty() {
+                    fs::create_dir_all(&out_path).map_err(SourceLoadError::io(&out_path))?;
+                }
+                continue;
+            }
+            if rel.as_os_str().is_empty() {
+                return Err(SourceLoadError::unsafe_entry(raw, "file at archive root"));
+            }
+            if let Some(p) = out_path.parent() {
+                fs::create_dir_all(p).map_err(SourceLoadError::io(p))?;
+            }
+            let rem = max_bytes.saturating_sub(written);
+            let mut out = File::create(&out_path).map_err(SourceLoadError::io(&out_path))?;
+            let copied = match io::copy(&mut entry.take(rem.saturating_add(1)), &mut out) {
+                Ok(n) => n,
+                Err(err) => {
+                    io_failure = Some(SourceLoadError::io(&out_path)(err));
+                    break;
+                }
+            };
+            if copied > rem {
+                return Err(SourceLoadError::ArchiveTooLarge(max_bytes));
+            }
+            written = written.saturating_add(copied);
         }
-        if rel.as_os_str().is_empty() {
-            return Err(SourceLoadError::unsafe_entry(raw, "file at archive root"));
-        }
-        if let Some(p) = out_path.parent() {
-            fs::create_dir_all(p).map_err(SourceLoadError::io(p))?;
-        }
-        let rem = max_bytes.saturating_sub(written);
-        let mut out = File::create(&out_path).map_err(SourceLoadError::io(&out_path))?;
-        let copied = io::copy(&mut entry.take(rem.saturating_add(1)), &mut out)
-            .map_err(SourceLoadError::io(&out_path))?;
-        if copied > rem {
+    }
+    if let Some(err) = io_failure {
+        if archive.into_inner().limit() == 0 {
             return Err(SourceLoadError::ArchiveTooLarge(max_bytes));
         }
-        written = written.saturating_add(copied);
+        return Err(err);
     }
     commit_staged_dir(staging.keep(), dest, true)
 }
@@ -2137,5 +2180,53 @@ beta-aarch64-apple-darwin
         let other_out = run_fill("example.com");
         assert!(!other_out.status.success());
         assert!(!String::from_utf8_lossy(&other_out.stdout).contains(secret));
+    }
+
+    #[test]
+    fn tar_extraction_enforces_entry_count_and_gzip_stream_caps() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use tar::{Builder, Header};
+
+        let make_tar_gz = |count: usize| {
+            let enc = GzEncoder::new(Vec::new(), Compression::fast());
+            let mut builder = Builder::new(enc);
+            for i in 0..count {
+                let mut h = Header::new_gnu();
+                h.set_entry_type(EntryType::Regular);
+                h.set_size(0);
+                h.set_mode(0o644);
+                h.set_cksum();
+                builder
+                    .append_data(&mut h, format!("demo-0.1.0/f{i}.txt"), &[][..])
+                    .unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap()
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let dest = dir.path().join("out");
+        let archive = make_tar_gz(6);
+        let err = extract_crate_tar_gz_with_limits(&archive, &dest, 1024 * 1024, 5).unwrap_err();
+        assert!(matches!(err, SourceLoadError::TooManyArchiveEntries(5)));
+        assert!(!dest.exists());
+
+        // Oversized PAX header bomb exceeding the decompressed GzDecoder `.take(stream_cap)` limit.
+        let enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = Builder::new(enc);
+        let mut pax_hdr = Header::new_ustar();
+        pax_hdr.set_entry_type(EntryType::XHeader);
+        pax_hdr.set_size(64 * 1024);
+        pax_hdr.set_cksum();
+        builder
+            .append_data(&mut pax_hdr, "PaxHeaders/bomb", &vec![b'0'; 64 * 1024][..])
+            .unwrap();
+        let bomb = builder.into_inner().unwrap().finish().unwrap();
+        let err = extract_crate_tar_gz_with_limits(&bomb, &dest, 1024, 4).unwrap_err();
+        assert!(
+            matches!(err, SourceLoadError::ArchiveTooLarge(1024)),
+            "got: {err:?}"
+        );
+        assert!(!dest.exists());
     }
 }
