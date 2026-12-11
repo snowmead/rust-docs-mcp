@@ -961,6 +961,157 @@ fn git_workspace_selects_member_by_relative_path() {
     assert!(child.wait().unwrap().success());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
+    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+
+    let repo_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let helper_dir = TempDir::new().unwrap();
+    let fake_ssh = write_fake_ssh_script(helper_dir.path());
+    fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+    fs::write(
+        repo_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"git-ref-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("src/lib.rs"),
+        "pub fn first_commit_fn() {}\n",
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(repo_dir.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    run(&["init", "-b", "main"]);
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 1"]);
+    let sha1 = run(&["rev-parse", "HEAD"]);
+    assert_eq!(sha1.len(), 40);
+
+    let url = format!("ssh://test@localhost{}", repo_dir.path().display());
+    let cache_branch = |url: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+            .arg("--cache-dir")
+            .arg(cache_dir.path())
+            .env("GIT_SSH_COMMAND", &fake_ssh)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        send_json(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "git-ref-test", "version": "1.0" }
+                }
+            }),
+        );
+        let _ = read_json_line(&mut stdout);
+        send_json(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        );
+        send_json(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "cache_crate",
+                    "arguments": { "source": { "type": "git", "url": url, "branch": "main" } }
+                }
+            }),
+        );
+        let resp = read_json_line(&mut stdout);
+        assert_ne!(resp["result"]["isError"], true, "got: {resp}");
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    };
+
+    // Cache branch `main` at commit 1.
+    cache_branch(&url);
+
+    // Advance branch `main` to commit 2 and cache again.
+    fs::write(
+        repo_dir.path().join("src/lib.rs"),
+        "pub fn second_commit_fn() {}\n",
+    )
+    .unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 2"]);
+    let sha2 = run(&["rev-parse", "HEAD"]);
+    assert_ne!(sha1, sha2);
+    cache_branch(&url);
+
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new().unwrap(),
+    );
+
+    // Reading by branch `main` MUST resolve the newest commit (commit 2).
+    let branch_md = server
+        .lookup_item(GetItemParams {
+            crate_name: "git-ref-demo".into(),
+            version: None,
+            path: "git_ref_demo::second_commit_fn".into(),
+            include: None,
+            source: Some(SourceParam::Git {
+                url: url.clone(),
+                branch: Some("main".into()),
+                tag: None,
+                rev: None,
+                crate_name: None,
+            }),
+            member: None,
+        })
+        .await
+        .unwrap();
+    assert!(branch_md.contains("second_commit_fn"), "got:\n{branch_md}");
+
+    // Reading by full 40-char SHA of commit 1 MUST match `r.starts_with(c)`.
+    let rev_md = server
+        .lookup_item(GetItemParams {
+            crate_name: "git-ref-demo".into(),
+            version: None,
+            path: "git_ref_demo::first_commit_fn".into(),
+            include: None,
+            source: Some(SourceParam::Git {
+                url,
+                branch: None,
+                tag: None,
+                rev: Some(sha1),
+                crate_name: None,
+            }),
+            member: None,
+        })
+        .await
+        .unwrap();
+    assert!(rev_md.contains("first_commit_fn"), "got:\n{rev_md}");
+}
+
 #[test]
 fn build_script_does_not_receive_git_token_env_vars() {
     let src_dir = TempDir::new().unwrap();

@@ -9,7 +9,7 @@ use flate2::read::GzDecoder;
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::{Archive, EntryType};
 use thiserror::Error;
 use tokio::io::AsyncReadExt as _;
@@ -775,9 +775,9 @@ async fn load_inner(
             let origin = SourceOrigin::Git {
                 url: url.as_str().into(),
                 reference: reference.label(),
-                commit,
+                commit: commit.clone(),
             };
-            build_workspace(
+            let loaded = build_workspace(
                 cache,
                 &slot,
                 &name,
@@ -789,7 +789,16 @@ async fn load_inner(
                 None,
                 progress,
             )
-            .await
+            .await?;
+            drop(_slot_lock);
+            if let CacheSlot::Git {
+                url_hash,
+                commit: _,
+            } = &slot
+            {
+                record_git_ref(cache, url_hash, &reference.label(), &commit).await?;
+            }
+            Ok(loaded)
         }
         Source::Path {
             path,
@@ -1885,42 +1894,78 @@ pub(crate) fn resolve_cached_source(
         } => {
             let url_hash = short_sha256_hex(url.as_str().as_bytes(), 16);
             let git_dir = cache.root().join("git").join(&url_hash);
-            let mut candidates: Vec<(String, Option<CrateMetadata>)> = fs::read_dir(&git_dir)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
-                .filter_map(|e| {
-                    let commit = e.file_name().into_string().ok()?;
-                    let meta = read_json::<CrateMetadata>(&e.path().join("source.json"));
-                    Some((commit, meta))
-                })
-                .collect();
+            let refs_index =
+                read_json::<GitRefsIndex>(&git_dir.join("refs.json")).unwrap_or_default();
+            let mut candidates: Vec<(String, Option<CrateMetadata>, Option<SystemTime>)> =
+                fs::read_dir(&git_dir)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
+                    .filter_map(|e| {
+                        let commit = e.file_name().into_string().ok()?;
+                        let meta_path = e.path().join("source.json");
+                        let mtime = fs::metadata(&meta_path)
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                        let meta = read_json::<CrateMetadata>(&meta_path);
+                        Some((commit, meta, mtime))
+                    })
+                    .collect();
             candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            let has_commit = |commit: &str| candidates.iter().any(|(c, _, _)| c == commit);
             let label = reference.label();
+            let newest_matching_meta = |want: &str| {
+                candidates
+                    .iter()
+                    .filter(|(_, m, _)| git_ref_matches(m, want))
+                    .max_by_key(|(_, _, mtime)| *mtime)
+                    .map(|(c, _, _)| c.clone())
+            };
             let picked = match reference {
                 GitRef::Rev(r) => candidates
                     .iter()
-                    .find(|(c, _)| c == r || c.starts_with(r.as_str()))
-                    .or_else(|| candidates.iter().find(|(_, m)| git_ref_matches(m, &label))),
-                GitRef::Branch(_) | GitRef::Tag(_) => {
-                    candidates.iter().find(|(_, m)| git_ref_matches(m, &label))
-                }
-                GitRef::Default => candidates
-                    .iter()
-                    .find(|(_, m)| git_ref_matches(m, &label))
-                    .or_else(|| (candidates.len() == 1).then(|| &candidates[0])),
+                    .find(|(c, _, _)| {
+                        c == r || c.starts_with(r.as_str()) || r.starts_with(c.as_str())
+                    })
+                    .map(|(c, _, _)| c.clone())
+                    .or_else(|| {
+                        refs_index
+                            .refs
+                            .get(&label)
+                            .filter(|e| has_commit(&e.commit))
+                            .map(|e| e.commit.clone())
+                    })
+                    .or_else(|| newest_matching_meta(&label)),
+                GitRef::Branch(_) | GitRef::Tag(_) => refs_index
+                    .refs
+                    .get(&label)
+                    .filter(|e| has_commit(&e.commit))
+                    .map(|e| e.commit.clone())
+                    .or_else(|| newest_matching_meta(&label)),
+                GitRef::Default => refs_index
+                    .refs
+                    .get(&label)
+                    .filter(|e| has_commit(&e.commit))
+                    .map(|e| e.commit.clone())
+                    .or_else(|| {
+                        refs_index
+                            .refs
+                            .values()
+                            .filter(|e| has_commit(&e.commit))
+                            .max_by_key(|e| e.updated_at_nanos)
+                            .map(|e| e.commit.clone())
+                    })
+                    .or_else(|| newest_matching_meta(&label))
+                    .or_else(|| (candidates.len() == 1).then(|| candidates[0].0.clone())),
             };
-            let Some((commit, _)) = picked else {
+            let Some(commit) = picked else {
                 return Err(SourceLoadError::Invalid(format!(
                     "git source `{}` ({label}) is not cached; call `cache_crate` first",
                     url.as_str()
                 )));
             };
-            CacheSlot::Git {
-                url_hash,
-                commit: commit.clone(),
-            }
+            CacheSlot::Git { url_hash, commit }
         }
         Source::Registry {
             name: _,
@@ -1957,6 +2002,44 @@ pub(crate) fn resolve_cached_source(
             CrateVersion::new,
         );
     Ok((slot, resolved_member, ver))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GitRefsIndex {
+    refs: BTreeMap<String, GitRefEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GitRefEntry {
+    commit: String,
+    updated_at_nanos: u128,
+}
+
+async fn record_git_ref(
+    cache: &DocsCache,
+    url_hash: &str,
+    ref_label: &str,
+    commit: &str,
+) -> Result<(), SourceLoadError> {
+    let lock_slot = CacheSlot::Git {
+        url_hash: url_hash.to_owned(),
+        commit: "_refs".to_owned(),
+    };
+    let _lock = cache.lock_slot(&lock_slot).await?;
+    let path = cache.root().join("git").join(url_hash).join("refs.json");
+    let mut index = read_json::<GitRefsIndex>(&path).unwrap_or_default();
+    let updated_at_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    index.refs.insert(
+        ref_label.to_owned(),
+        GitRefEntry {
+            commit: commit.to_owned(),
+            updated_at_nanos,
+        },
+    );
+    write_atomic(&path, &serde_json::to_vec_pretty(&index)?)?;
+    Ok(())
 }
 
 fn git_ref_matches(meta: &Option<CrateMetadata>, label: &str) -> bool {
