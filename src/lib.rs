@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod cli;
 pub mod docs_rs;
+pub mod doctor;
 pub mod domain;
 pub mod mcp;
 pub mod overview;

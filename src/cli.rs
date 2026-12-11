@@ -1,31 +1,100 @@
-//! Command-line interface for running the MCP server or invoking tools once.
+//! Command-line interface for running the MCP server, calling tools,
+//! running diagnostics, and updating the prebuilt binary.
 
 use crate::cache::{self, CacheError, DEFAULT_LRU_CAPACITY, DocsCache};
 use crate::docs_rs::{DocsRsClient, SourceError};
-use crate::mcp::{self, GetItemParams, McpError, McpServer};
-use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use crate::doctor::{self, SystemProbe};
+use crate::mcp::{self, McpError, McpServer};
+use clap::{Parser, Subcommand};
+use reqwest::StatusCode;
+use rmcp::model::{
+    CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest, ContentBlock,
+    RequestId, ServerJsonRpcMessage, ServerResult,
+};
+use rmcp::service::serve_directly;
+use rmcp::transport::OneshotTransport;
+use serde_json::Value;
+use sha2::{Digest as _, Sha256};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+use tempfile::NamedTempFile;
 use thiserror::Error;
 use tracing_subscriber::EnvFilter;
+
+const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+const RELEASES_LATEST: &str = "https://github.com/snowmead/rust-docs-mcp/releases/latest/download";
+const RELEASES_TAG: &str = "https://github.com/snowmead/rust-docs-mcp/releases/download";
+const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Errors returned from top-level CLI execution.
 #[derive(Debug, Error)]
 pub enum CliError {
-    /// Failed to locate or open the cache directory.
+    /// Cache setup error.
     #[error(transparent)]
     Cache(#[from] CacheError),
-    /// Failed to initialize the docs.rs HTTP client.
+    /// Docs.rs HTTP client error.
     #[error(transparent)]
     Source(#[from] SourceError),
-    /// Failed to parse JSON tool parameters.
-    #[error("invalid JSON in --params: {0}")]
-    InvalidParamsJson(#[from] serde_json::Error),
+    /// JSON parsing or serialization error.
+    #[error("invalid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    /// `--params` did not decode to a JSON object.
+    #[error("--params must be a JSON object")]
+    ParamsNotObject,
     /// Tool execution failed.
     #[error("{0}")]
     Tool(String),
-    /// MCP server failed.
+    /// MCP server error.
     #[error(transparent)]
     Mcp(#[from] McpError),
+    /// HTTP client error during doctor or update.
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    /// Non-success HTTP status during release download.
+    #[error("download `{url}` returned HTTP {status}")]
+    HttpStatus {
+        /// Request URL.
+        url: String,
+        /// HTTP status code.
+        status: StatusCode,
+    },
+    /// No prebuilt release binary exists for this platform.
+    #[error("no prebuilt release binary is published for {os}/{arch}")]
+    UnsupportedPlatform {
+        /// Target OS.
+        os: &'static str,
+        /// Target CPU architecture.
+        arch: &'static str,
+    },
+    /// Checksum manifest omitted the expected asset entry.
+    #[error("checksum for `{asset}` not found in {CHECKSUMS_FILE}")]
+    MissingChecksum {
+        /// Release asset filename.
+        asset: String,
+    },
+    /// Downloaded binary SHA-256 did not match `SHA256SUMS.txt`.
+    #[error("checksum mismatch for `{asset}`: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        /// Release asset filename.
+        asset: String,
+        /// Expected SHA-256 hex digest.
+        expected: String,
+        /// Computed SHA-256 hex digest.
+        actual: String,
+    },
+    /// Filesystem I/O failure while replacing the binary.
+    #[error("I/O error at `{path}`: {source}")]
+    Io {
+        /// Path involved in the failure.
+        path: PathBuf,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// CLI arguments for `rust-docs-mcp`.
@@ -39,7 +108,6 @@ pub struct Cli {
     /// Override the on-disk cache directory.
     #[arg(long, env = "RUST_DOCS_MCP_CACHE_DIR", global = true)]
     pub cache_dir: Option<PathBuf>,
-
     /// Subcommand to execute (defaults to `serve`).
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -50,70 +118,306 @@ pub struct Cli {
 pub enum Command {
     /// Run the MCP server over stdio (default when no subcommand is passed).
     Serve,
-    /// Invoke a single tool and print its Markdown output to stdout.
+    /// Invoke any registered MCP tool by name and print its output to stdout.
     Call {
-        /// Tool name to invoke.
-        #[arg(value_enum)]
-        tool: ToolName,
+        /// Registered tool name (for example `get_item`, `crate_overview`, `search_items`).
+        tool: String,
         /// JSON object of tool arguments.
         #[arg(long, default_value = "{}")]
         params: String,
     },
+    /// Check network reachability, cache space, git, optional nightly, and `GITHUB_TOKEN`.
+    Doctor {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download the latest GitHub release binary for this platform, verify its checksum, and replace the binary.
+    Update {
+        /// Specific release tag to install (defaults to latest).
+        #[arg(long)]
+        version: Option<String>,
+        /// Target binary path to replace (defaults to the running executable).
+        #[arg(long)]
+        target: Option<PathBuf>,
+        /// Override the release download base URL.
+        #[arg(long, env = "RUST_DOCS_MCP_RELEASE_URL", hide = true)]
+        release_url: Option<String>,
+    },
 }
 
-/// Tools available via `rust-docs-mcp call <tool>`.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum ToolName {
-    /// Look up a Rust item by path (`get_item` or `get-item`).
-    #[value(name = "get_item", alias = "get-item")]
-    GetItem,
-}
-
-/// Executes the parsed CLI command.
+/// Executes the parsed CLI command and returns the process exit code.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] if setup, parameter parsing, tool execution, or the
-/// MCP server fails.
-pub async fn run(cli: Cli) -> Result<(), CliError> {
+/// Returns [`CliError`] if setup, tool dispatch, release update, or the MCP server fails.
+pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
     init_tracing();
-
     let cache_dir = match cli.cache_dir {
         Some(dir) => dir,
         None => cache::default_cache_dir()?,
     };
-    let server = McpServer::new(
-        DocsCache::new(cache_dir, DEFAULT_LRU_CAPACITY),
-        DocsRsClient::new()?,
-    );
-
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
-            mcp::serve_stdio(server).await?;
-            Ok(())
+            mcp::serve_stdio(build_server(cache_dir)?).await?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Call { tool, params } => {
-            let output = dispatch_call(&server, tool, &params).await?;
-            println!("{output}");
-            Ok(())
+            println!(
+                "{}",
+                call_tool(build_server(cache_dir)?, &tool, &params).await?
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Doctor { json } => {
+            let report = doctor::run_checks(&cache_dir, &SystemProbe::new()?).await;
+            println!(
+                "{}",
+                if json {
+                    report.render_json()?
+                } else {
+                    report.render_text()
+                }
+            );
+            Ok(if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Update {
+            version,
+            target,
+            release_url,
+        } => {
+            let path = match target {
+                Some(p) => p,
+                None => std::env::current_exe().map_err(io_err(Path::new("current_exe")))?,
+            };
+            let (asset, sha) =
+                run_update(version.as_deref(), release_url.as_deref(), &path).await?;
+            println!("Updated {} ({asset}, sha256 {sha})", path.display());
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
 
-async fn dispatch_call(
-    server: &McpServer,
-    tool: ToolName,
+/// Dispatches any registered tool by name through `server`'s MCP tool router.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if `params_json` is invalid, the tool is unknown, or the tool fails.
+pub async fn call_tool(
+    server: McpServer,
+    tool: &str,
     params_json: &str,
 ) -> Result<String, CliError> {
-    match tool {
-        ToolName::GetItem => {
-            let params: GetItemParams = serde_json::from_str(params_json)?;
-            server
-                .lookup_item(params)
-                .await
-                .map_err(|err| CliError::Tool(err.to_string()))
+    let Value::Object(arguments) = serde_json::from_str::<Value>(params_json)? else {
+        return Err(CliError::ParamsNotObject);
+    };
+    let req = CallToolRequestParams::new(tool.replace('-', "_")).with_arguments(arguments);
+    let msg = ClientJsonRpcMessage::request(
+        ClientRequest::CallToolRequest(CallToolRequest::new(req)),
+        RequestId::Number(1),
+    );
+    let (transport, mut rx) = OneshotTransport::new(msg);
+    let running = serve_directly(server, transport, None);
+    let mut outcome = None;
+    while let Some(reply) = rx.recv().await {
+        match reply {
+            ServerJsonRpcMessage::Response(res) => {
+                outcome = Some(extract_tool_output(res.result));
+                break;
+            }
+            ServerJsonRpcMessage::Error(err) => {
+                outcome = Some(Err(CliError::Tool(err.error.message.into_owned())));
+                break;
+            }
+            _ => {}
         }
     }
+    let _ = running.waiting().await;
+    outcome.unwrap_or_else(|| Err(CliError::Tool("tool call returned no response".to_owned())))
+}
+
+/// Returns the release asset filename for `(os, arch)`.
+///
+/// # Errors
+///
+/// Returns [`CliError::UnsupportedPlatform`] if no prebuilt binary is published.
+pub fn release_asset_for(os: &'static str, arch: &'static str) -> Result<&'static str, CliError> {
+    match (os, arch) {
+        ("macos", "aarch64") => Ok("rust-docs-mcp-aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("rust-docs-mcp-x86_64-apple-darwin"),
+        ("linux", "x86_64") => Ok("rust-docs-mcp-x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("rust-docs-mcp-aarch64-unknown-linux-gnu"),
+        ("windows", "x86_64") => Ok("rust-docs-mcp-x86_64-pc-windows-msvc.exe"),
+        _ => Err(CliError::UnsupportedPlatform { os, arch }),
+    }
+}
+
+/// Verifies `bytes` against `asset`'s SHA-256 entry in `checksums_text`.
+///
+/// # Errors
+///
+/// Returns [`CliError::MissingChecksum`] or [`CliError::ChecksumMismatch`].
+pub fn verify_sha256(checksums_text: &str, asset: &str, bytes: &[u8]) -> Result<String, CliError> {
+    let expected = checksums_text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (digest, file) = (parts.next()?, parts.next()?);
+            let name = file.trim_start_matches('*').trim_start_matches("./");
+            (name == asset && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| digest.to_ascii_lowercase())
+        })
+        .ok_or_else(|| CliError::MissingChecksum {
+            asset: asset.to_owned(),
+        })?;
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(CliError::ChecksumMismatch {
+            asset: asset.to_owned(),
+            expected,
+            actual,
+        });
+    }
+    Ok(actual)
+}
+
+/// Verifies `binary_bytes` against `checksums_text` and atomically replaces `target`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if checksum verification or binary replacement fails.
+pub fn install_verified_binary(
+    checksums_text: &str,
+    asset: &str,
+    binary_bytes: &[u8],
+    target: &Path,
+) -> Result<String, CliError> {
+    let digest = verify_sha256(checksums_text, asset, binary_bytes)?;
+    replace_binary_atomic(target, binary_bytes)?;
+    Ok(digest)
+}
+
+async fn run_update(
+    version: Option<&str>,
+    release_url: Option<&str>,
+    target: &Path,
+) -> Result<(&'static str, String), CliError> {
+    let asset = release_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
+    let base = match (release_url, version) {
+        (Some(url), _) => url.trim_end_matches('/').to_owned(),
+        (None, Some(tag)) => format!("{RELEASES_TAG}/{}", tag.trim_start_matches('/')),
+        (None, None) => RELEASES_LATEST.to_owned(),
+    };
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(UPDATE_TIMEOUT)
+        .build()?;
+    let (sums, resolved) = fetch_bytes(&client, &format!("{base}/{CHECKSUMS_FILE}")).await?;
+    let asset_base = resolved
+        .strip_suffix(&format!("/{CHECKSUMS_FILE}"))
+        .unwrap_or(&base);
+    let (binary, _) = fetch_bytes(&client, &format!("{asset_base}/{asset}")).await?;
+    let sha = install_verified_binary(&String::from_utf8_lossy(&sums), asset, &binary, target)?;
+    Ok((asset, sha))
+}
+
+async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, String), CliError> {
+    let resp = client.get(url).send().await?;
+    let (status, final_url) = (resp.status(), resp.url().to_string());
+    if !status.is_success() {
+        return Err(CliError::HttpStatus {
+            url: final_url,
+            status,
+        });
+    }
+    Ok((resp.bytes().await?.to_vec(), final_url))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn replace_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent).map_err(io_err(parent))?;
+    let tmp_path = tmp.path().to_path_buf();
+    tmp.write_all(bytes).map_err(io_err(&tmp_path))?;
+    tmp.as_file().sync_all().map_err(io_err(&tmp_path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(io_err(&tmp_path))?;
+    }
+    #[cfg(windows)]
+    let backup = target
+        .exists()
+        .then(|| {
+            let backup = target.with_extension("exe.old");
+            let _ = std::fs::remove_file(&backup);
+            std::fs::rename(target, &backup)
+                .map_err(io_err(target))
+                .map(|()| backup)
+        })
+        .transpose()?;
+    if let Err(err) = tmp.persist(target) {
+        #[cfg(windows)]
+        if let Some(backup) = backup {
+            let _ = std::fs::rename(&backup, target);
+        }
+        return Err(io_err(target)(err.error));
+    }
+    #[cfg(windows)]
+    if let Some(backup) = backup {
+        let _ = std::fs::remove_file(backup);
+    }
+    Ok(())
+}
+
+fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CliError + '_ {
+    move |source| CliError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn build_server(cache_dir: PathBuf) -> Result<McpServer, CliError> {
+    Ok(McpServer::new(
+        DocsCache::new(cache_dir, DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new()?,
+    ))
+}
+
+fn extract_tool_output(result: ServerResult) -> Result<String, CliError> {
+    let ServerResult::CallToolResult(call_result) = result else {
+        return Err(CliError::Tool(
+            "unexpected MCP response for tool call".to_owned(),
+        ));
+    };
+    let mut text = call_result
+        .content
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.is_empty()
+        && let Some(structured) = call_result.structured_content
+    {
+        text = serde_json::to_string_pretty(&structured)?;
+    }
+    if call_result.is_error == Some(true) {
+        return Err(CliError::Tool(text));
+    }
+    Ok(text)
 }
 
 fn init_tracing() {
