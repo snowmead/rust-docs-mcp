@@ -261,6 +261,14 @@ enum DiskMetadata {
     Missing { local_state: LocalMetadataState },
 }
 
+/// Manifest that `cargo metadata` reads without writing a `Cargo.lock` into the source tree.
+enum MetadataManifest {
+    /// The source tree has a `Cargo.lock`, so `--locked` keeps it unchanged.
+    Locked { path: PathBuf },
+    /// A temporary copy of a source tree that has no `Cargo.lock`.
+    TempCopy { dir: tempfile::TempDir },
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CrateMetadata {
     features: String,
@@ -626,31 +634,33 @@ async fn load_disk_metadata(
         });
     };
 
-    // Never write a `Cargo.lock` into the source tree: use `--locked` when a lockfile already
-    // exists, or run `cargo metadata` against a temporary copy of the source tree otherwise.
     let manifest_dir = manifest
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let has_lockfile = manifest_dir.join("Cargo.lock").is_file();
-    let prepared = if has_lockfile {
-        Ok((None, manifest))
+    let prepared = if manifest_dir.join("Cargo.lock").is_file() {
+        Ok(MetadataManifest::Locked { path: manifest })
     } else {
-        let src_dir = manifest_dir.clone();
-        tokio::task::spawn_blocking(
-            move || -> Result<(Option<tempfile::TempDir>, PathBuf), String> {
-                let tmp = tempfile::tempdir().map_err(err)?;
-                sources::copy_tree(&src_dir, &src_dir, tmp.path(), &["target", ".git"])
-                    .map_err(err)?;
-                let path = tmp.path().join("Cargo.toml");
-                Ok((Some(tmp), path))
-            },
-        )
+        // A failed copy falls back like a failed `cargo metadata`; a failed task does not.
+        tokio::task::spawn_blocking(move || -> Result<MetadataManifest, String> {
+            let dir = tempfile::tempdir().map_err(err)?;
+            sources::copy_tree(
+                &manifest_dir,
+                &manifest_dir,
+                dir.path(),
+                &["target", ".git"],
+            )
+            .map_err(err)?;
+            Ok(MetadataManifest::TempCopy { dir })
+        })
         .await
         .map_err(err)?
     };
-
-    let meta = match local_metadata(prepared, has_lockfile, name, version).await {
+    let local = match prepared {
+        Ok(manifest) => local_metadata(manifest, name, version).await,
+        Err(e) => Err(e),
+    };
+    let meta = match local {
         Ok(meta) => meta,
         Err(_) if is_registry => {
             return Ok(DiskMetadata::Missing {
@@ -664,17 +674,20 @@ async fn load_disk_metadata(
 }
 
 async fn local_metadata(
-    prepared: Result<(Option<tempfile::TempDir>, PathBuf), String>,
-    has_lockfile: bool,
+    manifest: MetadataManifest,
     name: &CrateName,
     version: &CrateVersion,
 ) -> Result<CrateMetadata, String> {
-    let (_tmp_copy, run_manifest) = prepared?;
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1", "--offline"]);
-    if has_lockfile {
-        cmd.arg("--locked");
-    }
+    // `manifest` lives to the end, so a temporary copy outlives `cargo metadata`.
+    let run_manifest = match &manifest {
+        MetadataManifest::Locked { path } => {
+            cmd.arg("--locked");
+            path.clone()
+        }
+        MetadataManifest::TempCopy { dir } => dir.path().join("Cargo.toml"),
+    };
     cmd.arg("--manifest-path")
         .arg(&run_manifest)
         .env("CARGO_TERM_COLOR", "never");
