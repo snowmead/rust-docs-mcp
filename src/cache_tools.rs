@@ -4,8 +4,8 @@ use crate::cache::{CacheError, CacheSlot, DocsCache, io_err};
 use crate::docs_rs::DocsRsClient;
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::sources::{
-    self, CrateMetadata, FeatureOptions, GitRef, GitUrl, LoadOptions, LoadPhase, LoadedCrate,
-    Source, SourceLoadError, read_json,
+    self, CrateMetadata, FeatureOptions, GitRef, GitUrl, LoadOptions, LoadedCrate, Source,
+    SourceLoadError, read_json,
 };
 use crate::surface::{self, CacheStatus};
 use rmcp::model::{
@@ -247,11 +247,11 @@ async fn run_with_progress<C: Future<Output = ()>>(
     task_ctx: Option<TaskContext>,
     cancelled: C,
 ) -> Option<Result<LoadedCrate, SourceLoadError>> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(LoadPhase, String)>();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (peer, token) = (context.peer.clone(), context.meta.get_progress_token());
     let forwarder = tokio::spawn(async move {
         let mut step = 0u64;
-        while let Some((_phase, msg)) = rx.recv().await {
+        while let Some(msg) = rx.recv().await {
             step += 1;
             if let Some(ctx) = &task_ctx {
                 ctx.set_status_message(msg.clone());

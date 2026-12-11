@@ -385,19 +385,8 @@ impl fmt::Display for FeatureOptions {
     }
 }
 
-/// Loading stage reported via MCP progress notifications.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadPhase {
-    /// Step 1/3: downloading JSON/archive, cloning Git repo, or inspecting local files.
-    Downloading = 1,
-    /// Step 2/3: running local nightly `cargo rustdoc`.
-    BuildingDocs = 2,
-    /// Step 3/3: parsing and persisting rustdoc JSON into the cache.
-    Indexing = 3,
-}
-
-/// Channel carrying `(phase, message)` progress notifications.
-pub type ProgressSender = UnboundedSender<(LoadPhase, String)>;
+/// Channel carrying progress status messages.
+pub type ProgressSender = UnboundedSender<String>;
 
 /// Options controlling [`load`].
 #[derive(Debug, Clone, Default)]
@@ -581,9 +570,9 @@ impl SourceLoadError {
     }
 }
 
-fn emit_progress(progress: Option<&ProgressSender>, phase: LoadPhase, msg: String) {
+fn emit_progress(progress: Option<&ProgressSender>, msg: String) {
     if let Some(tx) = progress {
-        let _ = tx.send((phase, msg));
+        let _ = tx.send(msg);
     }
 }
 
@@ -658,16 +647,11 @@ async fn load_inner(
             if options.features == FeatureOptions::Auto {
                 emit_progress(
                     progress,
-                    LoadPhase::Downloading,
                     format!("Downloading docs.rs JSON for {name} {ver}"),
                 );
                 match docs_rs.fetch_rustdoc_json(name, &ver).await {
                     Ok(raw) => {
-                        emit_progress(
-                            progress,
-                            LoadPhase::Indexing,
-                            format!("Indexing docs.rs JSON for {name} {ver}"),
-                        );
+                        emit_progress(progress, format!("Indexing docs.rs JSON for {name} {ver}"));
                         let entry = store_entry(
                             cache,
                             &slot,
@@ -704,11 +688,7 @@ async fn load_inner(
                     Err(err) => return Err(SourceLoadError::DocsRs(err)),
                 }
             }
-            emit_progress(
-                progress,
-                LoadPhase::Downloading,
-                format!("Locating source for {name} {ver}"),
-            );
+            emit_progress(progress, format!("Locating source for {name} {ver}"));
             let (origin, persistent, build_dir, _tmp) = if let Some(reg) =
                 find_cargo_registry_source(name, &ver)
             {
@@ -758,7 +738,6 @@ async fn load_inner(
         } => {
             emit_progress(
                 progress,
-                LoadPhase::Downloading,
                 format!("Cloning {} ({})", url.as_str(), reference.label()),
             );
             let token = url.is_github_https().then(|| {
@@ -832,7 +811,6 @@ async fn load_inner(
             let _slot_lock = cache.lock_slot(&slot).await?;
             emit_progress(
                 progress,
-                LoadPhase::Downloading,
                 format!("Inspecting local crate at {}", canon.display()),
             );
             let ws = inspect_manifest(&canon).await?;
@@ -1213,7 +1191,7 @@ impl Toolchain {
             }
             Self::Path => Command::new(prog),
         };
-        strip_git_tokens(&mut c);
+        sanitize_cargo_env(&mut c);
         c
     }
 }
@@ -1225,10 +1203,6 @@ pub(crate) fn sanitize_cargo_env(cmd: &mut Command) {
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
-}
-
-fn strip_git_tokens(cmd: &mut Command) {
-    sanitize_cargo_env(cmd);
 }
 
 async fn discover_nightly() -> Result<Toolchain, SourceLoadError> {
@@ -1245,7 +1219,7 @@ async fn discover_nightly() -> Result<Toolchain, SourceLoadError> {
     }
     let mut cmd = Command::new("rustup");
     cmd.args(["toolchain", "list"]);
-    strip_git_tokens(&mut cmd);
+    sanitize_cargo_env(&mut cmd);
     if let Ok(out) = run_cmd(cmd, Duration::from_secs(15), "rustup").await
         && out.status.success()
     {
@@ -1358,7 +1332,7 @@ async fn inspect_manifest(source_path: &Path) -> Result<WorkspaceMeta, SourceLoa
     ])
     .arg(&manifest)
     .env("CARGO_TERM_COLOR", "never");
-    strip_git_tokens(&mut cmd);
+    sanitize_cargo_env(&mut cmd);
     let out = run_cmd(cmd, Duration::from_secs(60), "cargo metadata").await?;
     if !out.status.success() {
         return Err(SourceLoadError::Command(format!(
@@ -1419,7 +1393,6 @@ async fn build_workspace(
         };
         emit_progress(
             progress,
-            LoadPhase::BuildingDocs,
             format!(
                 "Building rustdoc JSON for {} ({})",
                 pkg.name, options.features
@@ -1435,11 +1408,7 @@ async fn build_workspace(
                     .map_err(CacheError::from)??
             }
         };
-        emit_progress(
-            progress,
-            LoadPhase::Indexing,
-            format!("Indexing rustdoc JSON for {}", pkg.name),
-        );
+        emit_progress(progress, format!("Indexing rustdoc JSON for {}", pkg.name));
         entries.push(
             store_entry(
                 cache,
@@ -1619,7 +1588,7 @@ fn build_rustdoc_command(
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TARGET_DIR", target_dir)
         .current_dir(cwd);
-    strip_git_tokens(&mut cmd);
+    sanitize_cargo_env(&mut cmd);
     cmd
 }
 
