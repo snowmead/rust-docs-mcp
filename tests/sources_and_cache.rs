@@ -2527,3 +2527,70 @@ async fn live_registry_falls_back_to_local_build_for_pre_2025_release() {
     assert!(!matches!(loaded.origin, SourceOrigin::DocsRs));
     assert!(loaded.entries[0].json_path.is_file());
 }
+
+#[tokio::test]
+async fn path_build_does_not_mark_concurrent_source_edit_as_fresh_but_absorbs_cargo_lock() {
+    let docs_rs = DocsRsClient::new().unwrap();
+
+    // 1. Non-Cargo.lock edit during build must not be recorded as fresh.
+    let edited_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(edited_dir.path(), "edit-during-build");
+    fs::write(edited_dir.path().join("src/extra.txt"), "v1\n").unwrap();
+    fs::write(
+        edited_dir.path().join("build.rs"),
+        r#"fn main() {
+    let p = std::path::Path::new("src/extra.txt");
+    if std::fs::read_to_string(p).unwrap_or_default().trim() == "v1" {
+        std::fs::write(p, "v2\n").unwrap();
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let src = Source::Path {
+        path: edited_dir.path().to_path_buf(),
+        name: None,
+    };
+    let opts = LoadOptions::default();
+
+    let first = sources::load(&cache, &docs_rs, &src, &opts, None)
+        .await
+        .unwrap();
+    assert!(!first.from_cache);
+
+    let second = sources::load(&cache, &docs_rs, &src, &opts, None)
+        .await
+        .unwrap();
+    assert!(
+        !second.from_cache,
+        "edit made during the first build must invalidate cache on the next load"
+    );
+
+    let third = sources::load(&cache, &docs_rs, &src, &opts, None)
+        .await
+        .unwrap();
+    assert!(third.from_cache, "subsequent clean load should hit cache");
+
+    // 2. Cargo writing Cargo.lock on first build without other edits stays fresh.
+    let lock_dir = TempDir::new().unwrap();
+    write_feature_fixture(lock_dir.path(), "lock-only");
+    assert!(!lock_dir.path().join("Cargo.lock").exists());
+    let lock_src = Source::Path {
+        path: lock_dir.path().to_path_buf(),
+        name: None,
+    };
+    let a = sources::load(&cache, &docs_rs, &lock_src, &opts, None)
+        .await
+        .unwrap();
+    assert!(!a.from_cache);
+    let b = sources::load(&cache, &docs_rs, &lock_src, &opts, None)
+        .await
+        .unwrap();
+    assert!(
+        b.from_cache,
+        "Cargo.lock written by cargo during build should be absorbed as fresh"
+    );
+}

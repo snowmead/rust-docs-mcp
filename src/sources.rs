@@ -41,10 +41,16 @@ const MAX_FINGERPRINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FINGERPRINT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const LIB_KINDS: &[&str] = &["lib", "proc-macro", "rlib", "dylib", "cdylib", "staticlib"];
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceFingerprint {
+    full: String,
+    without_lock: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum CacheFreshness<'a> {
     Immutable,
-    Fingerprint(&'a str),
+    Fingerprint(&'a SourceFingerprint),
     AlwaysRebuild,
 }
 
@@ -827,8 +833,8 @@ async fn load_inner(
             let fp = tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
                 .await
                 .map_err(CacheError::from)??;
-            let freshness = match fp.as_deref() {
-                Some(hash) => CacheFreshness::Fingerprint(hash),
+            let freshness = match fp.as_ref() {
+                Some(fp) => CacheFreshness::Fingerprint(fp),
                 None => CacheFreshness::AlwaysRebuild,
             };
             let origin = SourceOrigin::LocalPath { path: canon_dir };
@@ -1400,12 +1406,13 @@ async fn build_workspace(
         );
         let (raw, eff) = build_rustdoc_json(tc, &ws.workspace_root, pkg, &options.features).await?;
         let stored_fp = match freshness {
-            CacheFreshness::Immutable => None,
-            CacheFreshness::Fingerprint(_) | CacheFreshness::AlwaysRebuild => {
+            CacheFreshness::Immutable | CacheFreshness::AlwaysRebuild => None,
+            CacheFreshness::Fingerprint(pre) => {
                 let ws_root = ws.workspace_root.clone();
-                tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
+                let post = tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
                     .await
-                    .map_err(CacheError::from)??
+                    .map_err(CacheError::from)??;
+                Some(stored_fingerprint(pre, post.as_ref()))
             }
         };
         emit_progress(progress, format!("Indexing rustdoc JSON for {}", pkg.name));
@@ -1657,7 +1664,8 @@ async fn warm_entry(
     };
     let meta = read_json::<VariantMetadata>(&parent.join("variant.json"));
     if let CacheFreshness::Fingerprint(expected) = freshness
-        && meta.as_ref().and_then(|m| m.source_fingerprint.as_deref()) != Some(expected)
+        && meta.as_ref().and_then(|m| m.source_fingerprint.as_deref())
+            != Some(expected.full.as_str())
     {
         return Ok(None);
     }
@@ -2037,7 +2045,19 @@ fn git_ref_matches(meta: &Option<CrateMetadata>, label: &str) -> bool {
     )
 }
 
-fn fingerprint_source_tree(root: &Path) -> Result<Option<String>, SourceLoadError> {
+fn stored_fingerprint(pre: &SourceFingerprint, post: Option<&SourceFingerprint>) -> String {
+    // Absorb a `Cargo.lock` written by cargo during the build only when no other
+    // source file changed while rustdoc was running.
+    if let Some(post) = post
+        && post.without_lock == pre.without_lock
+    {
+        post.full.clone()
+    } else {
+        pre.full.clone()
+    }
+}
+
+fn fingerprint_source_tree(root: &Path) -> Result<Option<SourceFingerprint>, SourceLoadError> {
     fingerprint_source_tree_with_limits(
         root,
         MAX_FINGERPRINT_FILES,
@@ -2051,23 +2071,34 @@ fn fingerprint_source_tree_with_limits(
     max_files: usize,
     max_file_bytes: u64,
     max_total_bytes: u64,
-) -> Result<Option<String>, SourceLoadError> {
+) -> Result<Option<SourceFingerprint>, SourceLoadError> {
     let mut files = Vec::new();
     if !collect_source_files(root, root, max_files, &mut files)? {
         return Ok(None);
     }
     files.sort();
-    let mut hasher = Sha256::new();
+    let mut full_hasher = Sha256::new();
+    let mut non_lock_hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total_hashed = 0u64;
     for rel in files {
-        hasher.update(rel.as_os_str().as_encoded_bytes());
-        hasher.update([0]);
+        let is_lock = rel == Path::new("Cargo.lock");
+        let rel_bytes = rel.as_os_str().as_encoded_bytes();
         let full = root.join(&rel);
         let meta = fs::metadata(&full).map_err(io_err(&full))?;
         let len = meta.len();
-        hasher.update(len.to_le_bytes());
-        if len <= max_file_bytes && total_hashed.saturating_add(len) <= max_total_bytes {
+        let len_bytes = len.to_le_bytes();
+        full_hasher.update(rel_bytes);
+        full_hasher.update([0]);
+        full_hasher.update(len_bytes);
+        if !is_lock {
+            non_lock_hasher.update(rel_bytes);
+            non_lock_hasher.update([0]);
+            non_lock_hasher.update(len_bytes);
+        }
+        let stream = len <= max_file_bytes
+            && (is_lock || total_hashed.saturating_add(len) <= max_total_bytes);
+        if stream {
             let mut file = File::open(&full)
                 .map_err(io_err(&full))?
                 .take(max_file_bytes);
@@ -2076,8 +2107,11 @@ fn fingerprint_source_tree_with_limits(
                 if n == 0 {
                     break;
                 }
-                hasher.update(&buf[..n]);
-                total_hashed = total_hashed.saturating_add(n as u64);
+                full_hasher.update(&buf[..n]);
+                if !is_lock {
+                    non_lock_hasher.update(&buf[..n]);
+                    total_hashed = total_hashed.saturating_add(n as u64);
+                }
             }
         } else {
             // File exceeds content-streaming cap: mix in its modification timestamp instead.
@@ -2085,18 +2119,28 @@ fn fingerprint_source_tree_with_limits(
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0u128, |d| d.as_nanos());
-            hasher.update(b"M");
-            hasher.update(mtime.to_le_bytes());
+                .map_or(0u128, |d| d.as_nanos())
+                .to_le_bytes();
+            full_hasher.update(b"M");
+            full_hasher.update(mtime);
+            if !is_lock {
+                non_lock_hasher.update(b"M");
+                non_lock_hasher.update(mtime);
+            }
         }
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(32);
-    for b in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    Ok(Some(hex))
+    let hex16 = |digest: &[u8]| {
+        let mut hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    };
+    Ok(Some(SourceFingerprint {
+        full: hex16(&full_hasher.finalize()),
+        without_lock: hex16(&non_lock_hasher.finalize()),
+    }))
 }
 
 /// Collects regular files under `dir`, skipping only the root `target` and `.git` directories.
