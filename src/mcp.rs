@@ -508,13 +508,11 @@ async fn resolve_read_version(
     features: &FeatureOptions,
 ) -> Result<CrateVersion, ToolError> {
     if let Some(key) = variant {
-        // Read tools never build a feature variant, so a crates.io version could not load,
-        // and caching one would hide the version that `cache_crate` builds.
+        // Read tools never build a feature variant, so a crates.io version could not load.
         return cache
-            .resolve_version_for(name, spec, CachedDocs::Variant(key.to_owned()), || async {
-                Err(variant_not_cached(name, features))
-            })
-            .await;
+            .find_cached_version(name, spec, CachedDocs::Variant(key.to_owned()))
+            .await?
+            .ok_or_else(|| variant_not_cached(name, features));
     }
     // Disk answers are read fresh, so docs that `cache_crate` adds count at once. A cached
     // version whose variants need a choice still beats crates.io, so the ambiguity error

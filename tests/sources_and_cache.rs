@@ -2801,6 +2801,7 @@ async fn read_tools_read_feature_variant_builds() {
     let default_feat_path = variant_path("reg-feat", "0.1.0", Some("default_feat"));
     let pick_automatic_path = variant_path("reg-pick", "0.2.0", None);
     let sole_actix_path = variant_path("reg-sole", "0.2.0", Some("actix"));
+    let newer_actix_path = variant_path("reg-feat", "0.2.1", Some("actix"));
     let pick_keys =
         ["axum", "actix"].map(|f| feature_opts(f).features.variant_key().unwrap().unwrap());
 
@@ -2967,4 +2968,17 @@ async fn read_tools_read_feature_variant_builds() {
     write_atomic(&default_feat_path, &axum_json).unwrap();
     let built = read_default_feat().await.unwrap();
     assert!(built.contains("reg-feat 0.1.0"), "got:\n{built}");
+
+    // 7. A feature read sees a newer cached build of its feature set at once (step 4 read 0.2.0).
+    write_atomic(&newer_actix_path, &actix_json).unwrap();
+    let newer = get_item(
+        "reg-feat",
+        None,
+        "actix_handler",
+        None,
+        Some(vec!["actix".into()]),
+    )
+    .await
+    .unwrap();
+    assert!(newer.contains("reg-feat 0.2.1"), "got:\n{newer}");
 }
