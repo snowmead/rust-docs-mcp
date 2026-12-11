@@ -1,5 +1,6 @@
 //! Environment health checks for `rust-docs-mcp doctor`.
 
+use crate::surface;
 use reqwest::Client;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -247,14 +248,17 @@ fn check_cache_dir(cache_dir: &Path, probe: &impl DoctorProbe) -> CheckResult {
     let (status, msg) = match probe.cache_dir_status(cache_dir) {
         CacheDirStatus::Writable {
             free_bytes: Some(b),
-        } if b >= MIN_FREE_BYTES => (CheckStatus::Pass, format!("{p} ({} free)", format_bytes(b))),
+        } if b >= MIN_FREE_BYTES => (
+            CheckStatus::Pass,
+            format!("{p} ({} free)", surface::human_bytes(b)),
+        ),
         CacheDirStatus::Writable {
             free_bytes: Some(b),
         } => (
             CheckStatus::Warn,
             format!(
                 "{p} has low free space ({} free; recommend >= 1.0 GiB)",
-                format_bytes(b)
+                surface::human_bytes(b)
             ),
         ),
         CacheDirStatus::Writable { free_bytes: None } => (
@@ -368,12 +372,4 @@ fn available_space_bytes(dir: &Path) -> Option<u64> {
 #[cfg(not(unix))]
 fn available_space_bytes(_dir: &Path) -> Option<u64> {
     None
-}
-
-fn format_bytes(bytes: u64) -> String {
-    if bytes >= MIN_FREE_BYTES {
-        format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
-    } else {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    }
 }

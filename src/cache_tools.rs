@@ -34,7 +34,7 @@ pub enum SourceParam {
         /// Crate name on crates.io.
         #[serde(rename = "crate")]
         crate_name: String,
-        /// Exact semver, semver requirement, or `"latest"` (default: `"latest"`).
+        /// Exact semver, semver requirement, or `"latest"` (default: `"latest"`). A cached version that matches `"latest"` or a requirement is kept unless `force` is true.
         version: Option<String>,
     },
     /// Git repository cloned shallowly via `git --depth 1`.
@@ -200,7 +200,7 @@ pub async fn handle_cache_crate(
             move |task_ctx| {
                 Box::pin(async move {
                     let cancel_ctx = task_ctx.clone();
-                    match run_with_progress(
+                    run_with_progress(
                         &cache,
                         &docs_rs,
                         &source,
@@ -210,17 +210,14 @@ pub async fn handle_cache_crate(
                         cancel_ctx.cancelled(),
                     )
                     .await
-                    {
-                        Some(Ok(loaded)) => Ok(text_result(false, format_loaded(&loaded))),
-                        Some(Err(err)) => Ok(text_result(true, format_error_chain(&err))),
-                        None => Err(TaskExit::Cancelled),
-                    }
+                    .map(load_outcome_result)
+                    .ok_or(TaskExit::Cancelled)
                 })
             },
         );
         return CallToolResponse::Task(CreateTaskResult::new(task));
     }
-    let result = match run_with_progress(
+    let result = run_with_progress(
         &cache,
         &docs_rs,
         &source,
@@ -230,12 +227,18 @@ pub async fn handle_cache_crate(
         context.ct.cancelled(),
     )
     .await
-    {
-        Some(Ok(loaded)) => text_result(false, format_loaded(&loaded)),
-        Some(Err(err)) => text_result(true, format_error_chain(&err)),
-        None => text_result(true, "cache_crate cancelled"),
-    };
+    .map_or_else(
+        || text_result(true, "cache_crate cancelled"),
+        load_outcome_result,
+    );
     CallToolResponse::Complete(result)
+}
+
+fn load_outcome_result(outcome: Result<LoadedCrate, SourceLoadError>) -> CallToolResult {
+    match outcome {
+        Ok(loaded) => text_result(false, format_loaded(&loaded)),
+        Err(err) => text_result(true, format_error_chain(&err)),
+    }
 }
 
 async fn run_with_progress<C: Future<Output = ()>>(
@@ -295,14 +298,10 @@ pub async fn remove_crate(
         })
         .transpose()?;
     let root = cache.root().to_path_buf();
-    let name_str = name.as_str().to_owned();
-    let ver_str = version.as_ref().map(ToString::to_string);
 
     // Discover matching slots, then lock each slot with the same single-flight lock used by builds.
     let (slots_to_remove, crate_root_is_symlink) = {
-        let root_c = root.clone();
-        let name_c = name.clone();
-        let ver_c = version.clone();
+        let (root_c, name_c, ver_c) = (root.clone(), name.clone(), version.clone());
         tokio::task::spawn_blocking(move || {
             let mut slots = Vec::new();
             let crate_root = root_c.join("crates").join(name_c.as_str());
@@ -327,10 +326,10 @@ pub async fn remove_crate(
                     }
                 }
             }
-            let ver_s = ver_c.as_ref().map(ToString::to_string);
+            let ver_filter = ver_c.as_ref().map(ToString::to_string);
             for (url_hash, url_dir) in surface::sorted_subdirs(&root_c.join("git")) {
                 for (commit, slot_dir) in surface::sorted_subdirs(&url_dir) {
-                    if slot_matches(&slot_dir, name_c.as_str(), ver_s.as_deref()) {
+                    if slot_matches(&slot_dir, name_c.as_str(), ver_filter.as_deref()) {
                         slots.push((
                             CacheSlot::Git {
                                 url_hash: url_hash.clone(),
@@ -342,7 +341,7 @@ pub async fn remove_crate(
                 }
             }
             for (path_hash, slot_dir) in surface::sorted_subdirs(&root_c.join("path")) {
-                if slot_matches(&slot_dir, name_c.as_str(), ver_s.as_deref()) {
+                if slot_matches(&slot_dir, name_c.as_str(), ver_filter.as_deref()) {
                     slots.push((CacheSlot::Path { path_hash }, slot_dir));
                 }
             }
@@ -355,8 +354,8 @@ pub async fn remove_crate(
     let mut freed_total = 0u64;
     let mut removed_any = false;
 
-    if crate_root_is_symlink && ver_str.is_none() {
-        let link_path = root.join("crates").join(&name_str);
+    if crate_root_is_symlink && version.is_none() {
+        let link_path = root.join("crates").join(name.as_str());
         tokio::task::spawn_blocking(move || {
             fs::remove_file(&link_path).map_err(io_err(&link_path))
         })
@@ -396,8 +395,8 @@ pub async fn remove_crate(
     }
 
     // Remove empty crate directory if all versions were removed.
-    if ver_str.is_none() && !crate_root_is_symlink {
-        let crate_root = root.join("crates").join(&name_str);
+    if version.is_none() && !crate_root_is_symlink {
+        let crate_root = root.join("crates").join(name.as_str());
         let _ = tokio::task::spawn_blocking(move || {
             if fs::symlink_metadata(&crate_root).is_ok_and(|m| m.is_dir())
                 && fs::read_dir(&crate_root).is_ok_and(|mut it| it.next().is_none())

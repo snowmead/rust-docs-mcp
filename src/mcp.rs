@@ -1,20 +1,17 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
-use crate::cache::{CacheError, DEFAULT_LRU_CAPACITY, DocsCache};
+use crate::cache::{CacheError, CacheSlot, CachedDocs, Docs, DocsCache, ReadableDocs};
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::query::{self, IncludeSection, ItemSelector, QueryError};
-use crate::rustdoc::Crate;
-use crate::search::{
-    self, DEFAULT_SEARCH_LIMIT, SearchCache, SearchError, SearchItemsParams, SearchQuery,
-};
+use crate::search::{self, DEFAULT_SEARCH_LIMIT, SearchError, SearchItemsParams, SearchQuery};
 use crate::source::{
     self, DEFAULT_CONTEXT_LINES, MAX_CONTEXT_LINES, SourceReadError, SourceReader,
 };
-use crate::sources::{self, Source, SourceLoadError};
+use crate::sources::{self, FeatureOptions, Source, SourceLoadError, VariantMetadata, read_json};
 use crate::surface;
 use rmcp::ErrorData;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -84,7 +81,7 @@ pub struct GetItemParams {
     /// Crate name (for example `"serde"`).
     #[serde(rename = "crate")]
     pub crate_name: String,
-    /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`).
+    /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`). `"latest"` and requirements read the newest matching version in the cache and ask crates.io only when none is cached; call `cache_crate` with `force: true` to move to the newest release.
     pub version: Option<String>,
     /// Rust item path (for example `"serde::de::Deserialize"`) or item ID (`"75"` / `"#75"`). Mutually exclusive with `items`.
     pub path: Option<String>,
@@ -100,13 +97,21 @@ pub struct GetItemParams {
     /// Optional workspace member name when reading a multi-crate Git or Path workspace.
     #[serde(default)]
     pub member: Option<String>,
+    /// Explicit Cargo features matching a `cache_crate` feature build.
+    #[serde(default)]
+    pub features: Option<Vec<String>>,
+    /// Disable default features (`--no-default-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub no_default_features: Option<bool>,
+    /// Enable all features (`--all-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub all_features: Option<bool>,
 }
 
 /// MCP `ServerHandler` exposing the `rust-docs-mcp` tools.
 #[derive(Clone)]
 pub struct McpServer {
     cache: Arc<DocsCache>,
-    search: Arc<SearchCache>,
     source: DocsRsClient,
     tasks: TaskManager,
     tool_router: ToolRouter<Self>,
@@ -120,7 +125,6 @@ impl McpServer {
         surface::apply_tool_metadata(&mut tool_router);
         Self {
             cache: Arc::new(cache),
-            search: Arc::new(SearchCache::new(DEFAULT_LRU_CAPACITY)),
             source,
             tasks: TaskManager::new(),
             tool_router,
@@ -152,12 +156,8 @@ impl McpServer {
         Parameters(params): Parameters<crate::overview::CrateOverviewParams>,
     ) -> Result<surface::StructuredResult<crate::overview::CrateOverviewOutput>, String> {
         let (text, data) =
-            crate::overview::crate_overview_structured(&self.cache, &self.source, params).await?;
-        Ok(surface::StructuredResult {
-            text,
-            data,
-            links: Vec::new(),
-        })
+            crate::overview::crate_overview(&self.cache, &self.source, params).await?;
+        Ok(surface::StructuredResult::new(text, data))
     }
 
     /// Search or browse items in a crate using an in-memory fuzzy/exact index; caches crates.io misses on first use.
@@ -170,11 +170,7 @@ impl McpServer {
             .run_search_structured(params)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(surface::StructuredResult {
-            text,
-            data,
-            links: Vec::new(),
-        })
+        Ok(surface::StructuredResult::new(text, data))
     }
 
     /// Cache rustdoc JSON for a crates.io crate, Git repository, or local path (with optional workspace members and Cargo features). Explicit features, Git, and path sources build locally with nightly `cargo rustdoc`, which runs the crate's build code.
@@ -214,18 +210,41 @@ impl McpServer {
         let data = cache_tools::cache_status(&self.cache, params)
             .await
             .map_err(|err| cache_tools::format_error_chain(&err))?;
-        Ok(surface::StructuredResult {
-            text: data.to_compact_text(),
-            data,
-            links: Vec::new(),
-        })
+        Ok(surface::StructuredResult::new(data.to_compact_text(), data))
     }
 }
 
+/// Raw caller feature flags shared by `get_item`, `search_items`, and `crate_overview`.
+#[derive(Debug, Default)]
+pub(crate) struct FeatureFlags {
+    pub(crate) features: Option<Vec<String>>,
+    pub(crate) no_default_features: Option<bool>,
+    pub(crate) all_features: Option<bool>,
+}
+
+/// Validated crate target resolved to a concrete version and cache slot.
+pub(crate) struct CrateTarget {
+    pub(crate) name: CrateName,
+    pub(crate) version: CrateVersion,
+    pub(crate) slot: CacheSlot,
+    pub(crate) member: Option<String>,
+    pub(crate) features: FeatureOptions,
+    pub(crate) variant: Option<String>,
+}
+
 struct LoadedCrate {
-    name: CrateName,
-    version: CrateVersion,
-    krate: Arc<Crate>,
+    target: CrateTarget,
+    krate: Arc<Docs>,
+}
+
+/// The targets and sections that one `get_item` call renders.
+struct RenderRequest {
+    raw_targets: Vec<String>,
+    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
+    sections: Vec<IncludeSection>,
+    ctx_lines: usize,
+    /// Why a missing registry source archive could not be fetched, added to source misses.
+    source_fetch_err: Option<String>,
 }
 
 struct RenderedItems {
@@ -236,49 +255,47 @@ struct RenderedItems {
 }
 
 impl McpServer {
-    /// Executes `search_items` returning a typed [`ToolError`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ToolError`] if input validation, version resolution, fetching,
-    /// caching, parsing, or search fails.
-    pub async fn run_search(&self, params: SearchItemsParams) -> Result<String, ToolError> {
-        self.run_search_structured(params)
-            .await
-            .map(|(text, _)| text)
-    }
-
     async fn run_search_structured(
         &self,
         params: SearchItemsParams,
     ) -> Result<(String, search::SearchOutput), ToolError> {
         let loaded = self
-            .load_crate(&params.crate_name, params.version.as_deref(), None, None)
+            .load_crate(
+                &params.crate_name,
+                params.version.as_deref(),
+                params.source,
+                params.member.as_deref(),
+                FeatureFlags {
+                    features: params.features,
+                    no_default_features: params.no_default_features,
+                    all_features: params.all_features,
+                },
+            )
             .await?;
-        let index = self
-            .search
-            .get_or_build_async(Arc::clone(&loaded.krate), loaded.name.clone())
-            .await?;
-        let results = index.search(&SearchQuery {
-            query: params.query.as_deref(),
-            mode: params.mode.unwrap_or_default(),
-            kind: params.kind,
-            path_filter: params.path.as_deref(),
-            limit: params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
-        })?;
-        let text = search::format_results(
-            &loaded.name,
-            &loaded.version,
-            params.query.as_deref(),
-            &results,
-        );
-        let data = search::SearchOutput::from_results(
-            &loaded.name,
-            &loaded.version,
-            params.query.as_deref(),
-            &results,
-        );
-        Ok((text, data))
+        tokio::task::spawn_blocking(move || {
+            let index = loaded.krate.search_index(&loaded.target.name);
+            let results = index.search(&SearchQuery {
+                query: params.query.as_deref(),
+                mode: params.mode.unwrap_or_default(),
+                kind: params.kind,
+                path_filter: params.path.as_deref(),
+                limit: params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+            })?;
+            let text = search::format_results(
+                &loaded.target.name,
+                &loaded.target.version,
+                params.query.as_deref(),
+                &results,
+            );
+            let data = search::SearchOutput::from_results(
+                &loaded.target.name,
+                &loaded.target.version,
+                params.query.as_deref(),
+                &results,
+            );
+            Ok((text, data))
+        })
+        .await?
     }
 
     /// Executes `get_item` returning a typed [`ToolError`].
@@ -346,9 +363,6 @@ impl McpServer {
         if !is_batch && parsed_targets[0].is_err() {
             return Err(parsed_targets.remove(0).unwrap_err().into());
         }
-        let needs_id_paths = parsed_targets
-            .iter()
-            .any(|res| matches!(res, Ok(ItemSelector::Id(_))));
 
         let loaded = self
             .load_crate(
@@ -356,18 +370,13 @@ impl McpServer {
                 params.version.as_deref(),
                 params.source,
                 params.member.as_deref(),
+                FeatureFlags {
+                    features: params.features,
+                    no_default_features: params.no_default_features,
+                    all_features: params.all_features,
+                },
             )
             .await?;
-
-        let search_index = if needs_id_paths {
-            Some(
-                self.search
-                    .get_or_build_async(Arc::clone(&loaded.krate), loaded.name.clone())
-                    .await?,
-            )
-        } else {
-            None
-        };
 
         let sections = params
             .include
@@ -376,20 +385,28 @@ impl McpServer {
             .context_lines
             .unwrap_or(DEFAULT_CONTEXT_LINES)
             .min(MAX_CONTEXT_LINES);
-        let cache_root = self.cache.root().to_path_buf();
-
-        tokio::task::spawn_blocking(move || {
-            render_targets_blocking(
-                loaded,
-                search_index.as_deref(),
-                &cache_root,
-                raw_targets,
-                parsed_targets,
-                &sections,
-                ctx_lines,
-            )
-        })
-        .await?
+        let source_fetch_err = if sections.contains(&IncludeSection::Source)
+            && let CacheSlot::Registry { name, version } = &loaded.target.slot
+            && let Err(err) =
+                sources::fetch_registry_source_if_missing(&self.cache, &self.source, name, version)
+                    .await
+        {
+            Some(format!(
+                "failed to fetch source archive ({err}); run `cache_crate` when online or build locally with Cargo"
+            ))
+        } else {
+            None
+        };
+        let cache = Arc::clone(&self.cache);
+        let request = RenderRequest {
+            raw_targets,
+            parsed_targets,
+            sections,
+            ctx_lines,
+            source_fetch_err,
+        };
+        tokio::task::spawn_blocking(move || render_targets_blocking(loaded, &cache, request))
+            .await?
     }
 
     async fn load_crate(
@@ -398,89 +415,228 @@ impl McpServer {
         raw_version: Option<&str>,
         source: Option<SourceParam>,
         member: Option<&str>,
+        flags: FeatureFlags,
     ) -> Result<LoadedCrate, ToolError> {
-        let name: CrateName = raw_crate.parse()?;
-        if let Some(m) = member {
-            crate::cache::validate_member_name(m)?;
-        }
-        let explicit = source.map(cache_tools::parse_source_param).transpose()?;
-        let (version, krate) = match explicit {
-            Some(
-                ref src @ (Source::Git {
-                    url: _,
-                    reference: _,
-                    name: _,
-                }
-                | Source::Path { path: _, name: _ }),
-            ) => {
-                let (slot, resolved_member, ver) =
-                    sources::resolve_cached_source(&self.cache, src, &name, member)?;
-                let krate = self
-                    .cache
-                    .get_cached_slot(&slot, resolved_member.as_deref(), None)
-                    .await
-                    .ok_or_else(|| {
-                        SourceLoadError::Invalid(format!(
-                            "cached docs not found for `{name}` in requested source; call `cache_crate` first"
-                        ))
-                    })?;
-                (ver, krate)
-            }
-            Some(Source::Registry {
-                name: reg_name,
-                version: reg_spec,
-            }) => {
-                let ver = self.resolve_version(&reg_name, &reg_spec).await?;
-                let krate = self
-                    .cache
-                    .get_or_load(&reg_name, &ver, || async {
-                        self.source
-                            .fetch_rustdoc_json(&reg_name, &ver)
-                            .await
-                            .map_err(ToolError::from)
-                    })
-                    .await?;
-                (ver, krate)
-            }
-            None => {
-                let spec: VersionSpec = raw_version.map_or(Ok(VersionSpec::Latest), str::parse)?;
-                let ver = self.resolve_version(&name, &spec).await?;
-                let krate = self
-                    .cache
-                    .get_or_load(&name, &ver, || async {
-                        self.source
-                            .fetch_rustdoc_json(&name, &ver)
-                            .await
-                            .map_err(ToolError::from)
-                    })
-                    .await?;
-                (ver, krate)
-            }
-        };
-        Ok(LoadedCrate {
-            name,
-            version,
-            krate,
-        })
+        let target = resolve_target(
+            &self.cache,
+            &self.source,
+            raw_crate,
+            raw_version,
+            source,
+            member,
+            flags,
+        )
+        .await?;
+        let krate = load_target(&self.cache, &self.source, &target).await?;
+        Ok(LoadedCrate { target, krate })
     }
+}
+
+pub(crate) async fn resolve_target(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    raw_crate: &str,
+    raw_version: Option<&str>,
+    source: Option<SourceParam>,
+    member: Option<&str>,
+    flags: FeatureFlags,
+) -> Result<CrateTarget, ToolError> {
+    let name: CrateName = raw_crate.parse()?;
+    if let Some(m) = member {
+        crate::cache::validate_member_name(m)?;
+    }
+    let features = FeatureOptions::new(
+        flags.features,
+        flags.no_default_features,
+        flags.all_features,
+    )?;
+    let variant = features.variant_key()?;
+    let explicit = source.map(cache_tools::parse_source_param).transpose()?;
+    let (reg_name, spec) = match explicit {
+        Some(
+            ref src @ (Source::Git {
+                url: _,
+                reference: _,
+                name: _,
+            }
+            | Source::Path { path: _, name: _ }),
+        ) => {
+            let (slot, resolved_member, version) =
+                sources::resolve_cached_source(cache, src, &name, member, variant.as_deref())?;
+            return Ok(CrateTarget {
+                name,
+                version,
+                slot,
+                member: resolved_member,
+                features,
+                variant,
+            });
+        }
+        Some(Source::Registry { name, version }) => (name, version),
+        None => {
+            let spec: VersionSpec = raw_version.map_or(Ok(VersionSpec::Latest), str::parse)?;
+            (name, spec)
+        }
+    };
+    let version = resolve_read_version(
+        cache,
+        docs_rs,
+        &reg_name,
+        &spec,
+        variant.as_deref(),
+        &features,
+    )
+    .await?;
+    let slot = CacheSlot::registry(reg_name.clone(), version.clone());
+    Ok(CrateTarget {
+        name: reg_name,
+        version,
+        slot,
+        member: None,
+        features,
+        variant,
+    })
+}
+
+/// Resolves the registry version that a read tool loads, preferring cached docs.
+async fn resolve_read_version(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    name: &CrateName,
+    spec: &VersionSpec,
+    variant: Option<&str>,
+    features: &FeatureOptions,
+) -> Result<CrateVersion, ToolError> {
+    if let Some(key) = variant {
+        // Read tools never build a feature variant, so a crates.io version could not load.
+        return cache
+            .find_cached_version(name, spec, CachedDocs::Variant(key.to_owned()))
+            .await?
+            .ok_or_else(|| variant_not_cached(name, features));
+    }
+    // Disk answers are read fresh, so docs that `cache_crate` adds count at once. A cached
+    // version whose variants need a choice still beats crates.io, so the ambiguity error
+    // appears offline. Only crates.io answers enter the resolution TTL.
+    for docs in [CachedDocs::Readable, CachedDocs::Any] {
+        if let Some(version) = cache.find_cached_version(name, spec, docs).await? {
+            return Ok(version);
+        }
+    }
+    cache
+        .resolve_version_for(name, spec, CachedDocs::Readable, || async {
+            docs_rs
+                .resolve_version(name, spec)
+                .await
+                .map_err(ToolError::from)
+        })
+        .await
+}
+
+pub(crate) async fn load_target(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    target: &CrateTarget,
+) -> Result<Arc<Docs>, ToolError> {
+    let effective_variant = resolve_effective_variant(cache, target).await?;
+    if let Some(vk) = effective_variant {
+        return cache
+            .get_cached_slot(&target.slot, target.member.as_deref(), Some(&vk))
+            .await
+            .ok_or_else(|| variant_not_cached(&target.name, &target.features));
+    }
+    match &target.slot {
+        CacheSlot::Registry { name, version } => {
+            cache
+                .get_or_load(name, version, || async {
+                    docs_rs
+                        .fetch_rustdoc_json(name, version)
+                        .await
+                        .map_err(ToolError::from)
+                })
+                .await
+        }
+        CacheSlot::Git {
+            url_hash: _,
+            commit: _,
+        }
+        | CacheSlot::Path { path_hash: _ } => cache
+            .get_cached_slot(&target.slot, target.member.as_deref(), None)
+            .await
+            .ok_or_else(|| {
+                SourceLoadError::Invalid(format!(
+                    "cached docs not found for `{}` in requested source; call `cache_crate` first",
+                    target.name
+                ))
+                .into()
+            }),
+    }
+}
+
+fn variant_not_cached(name: &CrateName, features: &FeatureOptions) -> ToolError {
+    SourceLoadError::Invalid(format!(
+        "cached docs not found for `{name}` ({features}); call `cache_crate` with the same features first"
+    ))
+    .into()
+}
+
+async fn resolve_effective_variant(
+    cache: &DocsCache,
+    target: &CrateTarget,
+) -> Result<Option<String>, ToolError> {
+    if target.variant.is_some() {
+        return Ok(target.variant.clone());
+    }
+    let mut base_dir = cache.slot_dir(&target.slot);
+    if let Some(m) = target.member.as_deref() {
+        base_dir = base_dir.join("members").join(m);
+    }
+    let crate_name = target.name.clone();
+    tokio::task::spawn_blocking(move || match ReadableDocs::in_dir(&base_dir) {
+        ReadableDocs::Automatic | ReadableDocs::Missing => Ok(None),
+        ReadableDocs::Variant(key) => Ok(Some(key)),
+        ReadableDocs::Ambiguous(keys) => {
+            let labels: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    let meta_path = base_dir.join("variants").join(&k).join("variant.json");
+                    read_json::<VariantMetadata>(&meta_path)
+                        .map_or(k, |vm| vm.requested.to_string())
+                })
+                .collect();
+            Err(SourceLoadError::Invalid(format!(
+                "multiple feature variants are cached for `{crate_name}` ({}); pass `features`, `no_default_features`, or `all_features` to select one",
+                labels.join(", ")
+            ))
+            .into())
+        }
+    })
+    .await?
 }
 
 fn render_targets_blocking(
     loaded: LoadedCrate,
-    search_index: Option<&search::SearchIndex>,
-    cache_root: &std::path::Path,
-    raw_targets: Vec<String>,
-    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
-    sections: &[IncludeSection],
-    ctx_lines: usize,
+    cache: &DocsCache,
+    request: RenderRequest,
 ) -> Result<RenderedItems, ToolError> {
+    let RenderRequest {
+        raw_targets,
+        parsed_targets,
+        sections,
+        ctx_lines,
+        source_fetch_err,
+    } = request;
+    let sections = sections.as_slice();
+    let source_fetch_err = source_fetch_err.as_deref();
     let want_source = sections.contains(&IncludeSection::Source);
     let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
     let mut reader = want_source.then(|| {
-        let roots = source::candidate_source_roots(cache_root, &loaded.name, &loaded.version);
-        SourceReader::new(roots, loaded.name.clone(), loaded.version.clone())
+        let roots = source::slot_source_roots(cache, &loaded.target.slot);
+        SourceReader::new(
+            roots,
+            loaded.target.name.clone(),
+            loaded.target.version.clone(),
+        )
     });
-    let id_paths = search_index.map(search::SearchIndex::id_paths);
 
     let is_batch = raw_targets.len() > 1;
     let mut blocks = Vec::with_capacity(raw_targets.len());
@@ -493,10 +649,12 @@ fn render_targets_blocking(
             Err(err) => (raw, Err(err.into())),
             Ok(selector) => {
                 let label = selector.to_string();
+                let id_paths = matches!(selector, ItemSelector::Id(_))
+                    .then(|| loaded.krate.search_index(&loaded.target.name).id_paths());
                 let rendered = query::resolve_selector_all(
                     &loaded.krate,
-                    &loaded.name,
-                    &loaded.version,
+                    &loaded.target.name,
+                    &loaded.target.version,
                     &selector,
                     id_paths,
                 )
@@ -506,13 +664,23 @@ fn render_targets_blocking(
                     for resolved in resolved_items {
                         let mut md = query::render_item(
                             &loaded.krate,
-                            &loaded.name,
-                            &loaded.version,
+                            &loaded.target.name,
+                            &loaded.target.version,
                             &resolved,
                             sections,
                         );
                         if let Some(source_reader) = reader.as_mut() {
-                            match source_reader.read_span(resolved.item.span.as_ref(), ctx_lines) {
+                            let res = source_reader
+                                .read_span(resolved.item.span.as_ref(), ctx_lines)
+                                .map_err(|err| match (err, source_fetch_err) {
+                                    (SourceReadError::Unavailable { reason }, Some(hint)) => {
+                                        SourceReadError::Unavailable {
+                                            reason: format!("{reason}; {hint}"),
+                                        }
+                                    }
+                                    (err, _) => err,
+                                });
+                            match res {
                                 Ok(src) => md.push_str(&format!("\n\n{src}")),
                                 Err(err) if source_only => return Err(err.into()),
                                 Err(err) => md.push_str(&format!(
@@ -550,8 +718,8 @@ fn render_targets_blocking(
         return Err(err);
     }
     Ok(RenderedItems {
-        crate_name: loaded.name,
-        version: loaded.version,
+        crate_name: loaded.target.name,
+        version: loaded.target.version,
         canonical_paths,
         markdown: blocks.join("\n\n---\n\n"),
     })

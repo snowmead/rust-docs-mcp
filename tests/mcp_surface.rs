@@ -2,11 +2,14 @@
 //! 2026-07-28), annotations, structured output, resources, cache hints,
 //! resource links, and completions.
 
+mod common;
+
+use common::fixtures::seed_semver;
+use common::stdio::StdioClient;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock, ProtocolVersion, Tool};
-use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
-use rust_docs_mcp::domain::{CrateName, CrateVersion};
+use rust_docs_mcp::cache::write_atomic;
 use rust_docs_mcp::rustdoc;
 use rust_docs_mcp::surface::{
     self, CACHE_RESOURCE_URI, CacheStatus, CachedCrate, IMMUTABLE_TTL_MS, ITEM_RESOURCE_TEMPLATE,
@@ -15,70 +18,9 @@ use rust_docs_mcp::surface::{
 };
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::TempDir;
 
-const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
-
-struct StdioClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl StdioClient {
-    fn spawn(cache_dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
-            .arg("--cache-dir")
-            .arg(cache_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn rust-docs-mcp");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
-        }
-    }
-
-    fn send(&mut self, msg: &Value) {
-        let stdin = self.stdin.as_mut().unwrap();
-        writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
-        stdin.flush().unwrap();
-    }
-
-    fn read(&mut self) -> Value {
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line).unwrap();
-        assert!(n > 0, "unexpected EOF from MCP server");
-        serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}"))
-    }
-
-    fn request(&mut self, msg: &Value) -> Value {
-        self.send(msg);
-        self.read()
-    }
-
-    fn shutdown(mut self) {
-        self.stdin.take();
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "server exited with {status}");
-    }
-}
-
-fn seed_semver(cache_root: &Path, version_str: &str) {
-    let cache = DocsCache::new(cache_root.to_path_buf(), DEFAULT_LRU_CAPACITY);
-    let name: CrateName = "semver".parse().unwrap();
-    let version = CrateVersion::new(version_str.parse().unwrap());
-    let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
-    write_atomic(&cache.crate_json_path(&name, &version), &json_bytes).unwrap();
-}
+const ITOA_V61: &[u8] = include_bytes!("fixtures/itoa-1.0.19-v61.json.zst");
 
 fn meta_2026() -> Value {
     json!({
@@ -542,6 +484,92 @@ fn completions_for_crate_version_and_item_path_work_offline() {
     }));
     assert_eq!(bad_ref["error"]["code"], -32602);
 
+    client.shutdown();
+}
+
+#[test]
+fn completion_offers_what_reads_load_including_variant_only_versions() {
+    let dir = TempDir::new().unwrap();
+    seed_semver(dir.path(), "1.0.27");
+    let source_only = dir.path().join("crates/semver/1.0.28/source/src/lib.rs");
+    write_atomic(&source_only, b"pub struct Version;\n").unwrap();
+    // `itoa` is cached only as one feature variant, which an item read with omitted
+    // feature options loads.
+    let itoa_variant = dir
+        .path()
+        .join("crates/itoa/1.0.19/variants/feature-only/docs.json");
+    write_atomic(&itoa_variant, &rustdoc::decode_bytes(ITOA_V61).unwrap()).unwrap();
+
+    let mut client = StdioClient::spawn(dir.path());
+    let _init = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "comp-client", "version": "1.0.0" }
+        }
+    }));
+    client.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let resp = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+            "argument": { "name": "path", "value": "Ver" },
+            "context": { "arguments": { "crate": "semver", "version": "latest" } }
+        }
+    }));
+    let vals: Vec<&str> = resp["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        vals.contains(&"semver::Version"),
+        "expected item completions from 1.0.27 with docs.json, got {vals:?}"
+    );
+
+    let resp = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+            "argument": { "name": "path", "value": "Buf" },
+            "context": { "arguments": { "crate": "itoa", "version": "latest" } }
+        }
+    }));
+    assert_eq!(
+        resp["result"]["completion"]["values"],
+        json!(["itoa::Buffer"]),
+        "got: {resp}"
+    );
+
+    // Crate and version completion list the variant-only version too.
+    for (id, argument, value, expected) in [
+        (4, "crate", "ito", json!(["itoa"])),
+        (5, "version", "1.", json!(["1.0.19"])),
+    ] {
+        let resp = client.request(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+                "argument": { "name": argument, "value": value },
+                "context": { "arguments": { "crate": "itoa" } }
+            }
+        }));
+        assert_eq!(
+            resp["result"]["completion"]["values"], expected,
+            "got: {resp}"
+        );
+    }
     client.shutdown();
 }
 

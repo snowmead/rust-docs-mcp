@@ -3,6 +3,11 @@
 //! `cache_crate` (progress, cancellation, conditional MCP Tasks), `remove_crate`,
 //! and `cache_status`, plus `#[ignore]` live network checks.
 
+mod common;
+
+use common::fixtures::get_item_params;
+use common::mock_http;
+use common::stdio::{read_json_line, send_json};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache};
@@ -127,18 +132,6 @@ fn write_slow_build_fixture(root: &Path) {
     )
     .unwrap();
     fs::write(root.join("src/lib.rs"), "pub fn never_reached() {}\n").unwrap();
-}
-
-fn send_json(stdin: &mut impl std::io::Write, msg: &Value) {
-    writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
-    stdin.flush().unwrap();
-}
-
-fn read_json_line(reader: &mut impl std::io::BufRead) -> Value {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).unwrap();
-    assert!(n > 0, "unexpected EOF from MCP server");
-    serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}"))
 }
 
 #[test]
@@ -983,7 +976,8 @@ fn git_workspace_selects_member_by_relative_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
-    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::cache::write_atomic;
+    use rust_docs_mcp::mcp::McpServer;
 
     let repo_dir = TempDir::new().unwrap();
     let cache_dir = TempDir::new().unwrap();
@@ -1065,13 +1059,14 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
             }),
         );
         let resp = read_json_line(&mut stdout);
-        assert_ne!(resp["result"]["isError"], true, "got: {resp}");
         drop(stdin);
         assert!(child.wait().unwrap().success());
+        resp
     };
+    let cached_ok = |resp: Value| assert_ne!(resp["result"]["isError"], true, "got: {resp}");
 
     // Cache branch `main` at commit 1.
-    cache_branch(&url);
+    cached_ok(cache_branch(&url));
 
     // Advance branch `main` to commit 2 and cache again.
     fs::write(
@@ -1083,7 +1078,7 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
     run(&["commit", "-m", "commit 2"]);
     let sha2 = run(&["rev-parse", "HEAD"]);
     assert_ne!(sha1, sha2);
-    cache_branch(&url);
+    cached_ok(cache_branch(&url));
 
     let server = McpServer::new(
         DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
@@ -1091,48 +1086,82 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
     );
 
     // Reading by branch `main` MUST resolve the newest commit (commit 2).
-    let branch_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "git-ref-demo".into(),
-            version: None,
-            path: Some("git_ref_demo::second_commit_fn".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: Some(SourceParam::Git {
-                url: url.clone(),
-                branch: Some("main".into()),
-                tag: None,
-                rev: None,
-                crate_name: None,
-            }),
-            member: None,
-        })
-        .await
-        .unwrap();
+    let mut branch_p = get_item_params("git-ref-demo", "git_ref_demo::second_commit_fn");
+    branch_p.source = Some(SourceParam::Git {
+        url: url.clone(),
+        branch: Some("main".into()),
+        tag: None,
+        rev: None,
+        crate_name: None,
+    });
+    let branch_md = server.lookup_item(branch_p).await.unwrap();
     assert!(branch_md.contains("second_commit_fn"), "got:\n{branch_md}");
 
-    // Reading by full 40-char SHA of commit 1 MUST match `r.starts_with(c)`.
-    let rev_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "git-ref-demo".into(),
-            version: None,
-            path: Some("git_ref_demo::first_commit_fn".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: Some(SourceParam::Git {
-                url,
-                branch: None,
-                tag: None,
-                rev: Some(sha1),
-                crate_name: None,
-            }),
-            member: None,
-        })
-        .await
-        .unwrap();
+    // Reading by the full 40-char SHA of commit 1 MUST match the full commit it recorded.
+    let mut rev_p = get_item_params("git-ref-demo", "git_ref_demo::first_commit_fn");
+    rev_p.source = Some(SourceParam::Git {
+        url: url.clone(),
+        branch: None,
+        tag: None,
+        rev: Some(sha1),
+        crate_name: None,
+    });
+    let rev_md = server.lookup_item(rev_p).await.unwrap();
     assert!(rev_md.contains("first_commit_fn"), "got:\n{rev_md}");
+
+    // A different commit that shares commit 2's 12-character slot name must not reuse it.
+    let url_dir = fs::read_dir(cache_dir.path().join("git"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let meta_path = url_dir.join(&sha2[..12]).join("source.json");
+    let mut meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["origin"]["full_commit"], sha2.as_str());
+    let other_commit = format!("{}{}", &sha2[..12], "0".repeat(28));
+    meta["origin"]["full_commit"] = json!(other_commit);
+    fs::write(&meta_path, meta.to_string()).unwrap();
+    let collision = cache_branch(&url);
+    assert_eq!(collision["result"]["isError"], true, "got: {collision}");
+    let text = collision["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&sha2) && text.contains(&other_commit),
+        "got: {text}"
+    );
+
+    // A slot that records no full commit may hold another commit's tree and docs: it starts
+    // over from the fresh clone, and the full commit is recorded.
+    meta["origin"]["full_commit"] = Value::Null;
+    fs::write(&meta_path, meta.to_string()).unwrap();
+    let lib_rs = url_dir.join(&sha2[..12]).join("source/src/lib.rs");
+    fs::write(&lib_rs, "pub fn other_commit_fn() {}\n").unwrap();
+    let other_docs = url_dir
+        .join(&sha2[..12])
+        .join("variants/other-commit/docs.json");
+    write_atomic(&other_docs, b"{}").unwrap();
+    cached_ok(cache_branch(&url));
+    assert!(
+        !other_docs.exists(),
+        "docs from the old tree must not survive"
+    );
+    assert_eq!(
+        fs::read_to_string(&lib_rs).unwrap(),
+        "pub fn second_commit_fn() {}\n"
+    );
+    let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["origin"]["full_commit"], sha2.as_str());
+
+    // A build that fails still records its commit, so a retry keeps what was built.
+    fs::write(repo_dir.path().join("src/lib.rs"), "pub fn broken( {}\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 3"]);
+    let sha3 = run(&["rev-parse", "HEAD"]);
+    let failed = cache_branch(&url);
+    assert_eq!(failed["result"]["isError"], true, "got: {failed}");
+    let meta_path = url_dir.join(&sha3[..12]).join("source.json");
+    let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["origin"]["full_commit"], sha3.as_str());
 }
 
 #[test]
@@ -1211,7 +1240,8 @@ fn build_script_does_not_receive_git_token_env_vars() {
 #[tokio::test]
 async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
     use rust_docs_mcp::cache::write_atomic;
-    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::mcp::McpServer;
+    use rust_docs_mcp::overview::{CrateOverviewParams, OverviewSection, crate_overview};
 
     let cache_dir = TempDir::new().unwrap();
     let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
@@ -1368,30 +1398,51 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
         DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
         DocsRsClient::new().unwrap(),
     );
-    let md_a = server
-        .lookup_item(GetItemParams {
-            crate_name: "same-crate".into(),
-            version: None,
-            path: Some("same_crate::only_in_a".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: Some(SourceParam::Path {
-                path: dir_a.to_string_lossy().into_owned(),
-                crate_name: None,
-            }),
-            member: None,
-        })
-        .await
-        .unwrap();
+    let mut p_a = get_item_params("same-crate", "same_crate::only_in_a");
+    p_a.source = Some(SourceParam::Path {
+        path: dir_a.to_string_lossy().into_owned(),
+        crate_name: None,
+    });
+    let md_a = server.lookup_item(p_a).await.unwrap();
     assert!(md_a.contains("only_in_a"));
+    let features_a = || {
+        crate_overview(
+            &cache,
+            &docs_rs,
+            CrateOverviewParams {
+                crate_name: "same-crate".into(),
+                version: None,
+                sections: Some(vec![OverviewSection::Features]),
+                max_depth: None,
+                focus: None,
+                source: Some(SourceParam::Path {
+                    path: dir_a.to_string_lossy().into_owned(),
+                    crate_name: None,
+                }),
+                member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+    let (before, _) = features_a().await.unwrap();
+    assert!(!before.contains("new_feat"), "got:\n{before}");
 
-    // Editing the Path crate triggers an automatic rebuild!
+    // Editing the Path crate, manifest included, triggers an automatic rebuild!
     fs::write(dir_a.join("src/lib.rs"), "pub fn edited_fn() {}\n").unwrap();
+    let manifest = fs::read_to_string(dir_a.join("Cargo.toml")).unwrap();
+    fs::write(
+        dir_a.join("Cargo.toml"),
+        manifest.replace("actix = []", "actix = []\nnew_feat = []"),
+    )
+    .unwrap();
     let rebuilt = sources::load(&cache, &docs_rs, &src_a, &LoadOptions::default(), None)
         .await
         .unwrap();
     assert!(!rebuilt.from_cache, "edited path crate must rebuild");
+    let (after, _) = features_a().await.unwrap();
+    assert!(after.contains("new_feat"), "got:\n{after}");
     let krate = rustdoc::parse_bytes(&fs::read(&rebuilt.entries[0].json_path).unwrap()).unwrap();
     assert!(
         krate
@@ -1404,7 +1455,7 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
 #[tokio::test]
 async fn member_validation_rejects_traversal_and_absolute_paths() {
     use rust_docs_mcp::cache::{CacheError, CacheSlot};
-    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::mcp::McpServer;
     use rust_docs_mcp::overview::{CrateOverviewParams, crate_overview};
 
     let src_dir = TempDir::new().unwrap();
@@ -1445,22 +1496,13 @@ async fn member_validation_rejects_traversal_and_absolute_paths() {
             "expected InvalidPathSegment for `{bad_member}`, got: {slot_err}"
         );
 
-        let item_err = server
-            .lookup_item(GetItemParams {
-                crate_name: "member-check".into(),
-                version: None,
-                path: Some("default_handler".into()),
-                items: None,
-                include: None,
-                context_lines: None,
-                source: Some(SourceParam::Path {
-                    path: src_dir.path().to_string_lossy().into_owned(),
-                    crate_name: None,
-                }),
-                member: Some(bad_member.into()),
-            })
-            .await
-            .unwrap_err();
+        let mut item_p = get_item_params("member-check", "default_handler");
+        item_p.source = Some(SourceParam::Path {
+            path: src_dir.path().to_string_lossy().into_owned(),
+            crate_name: None,
+        });
+        item_p.member = Some(bad_member.into());
+        let item_err = server.lookup_item(item_p).await.unwrap_err();
         assert!(
             item_err
                 .to_string()
@@ -1482,6 +1524,9 @@ async fn member_validation_rejects_traversal_and_absolute_paths() {
                     crate_name: None,
                 }),
                 member: Some(bad_member.into()),
+                features: None,
+                no_default_features: None,
+                all_features: None,
             },
         )
         .await
@@ -2517,7 +2562,8 @@ async fn live_registry_falls_back_to_local_build_for_pre_2025_release() {
         &docs_rs,
         &Source::Registry {
             name: "cfg-if".parse().unwrap(),
-            version: "1.0.0".parse().unwrap(),
+            // docs.rs rebuilt 1.0.0 with rustdoc JSON; it has none for this superseded release.
+            version: "0.1.10".parse().unwrap(),
         },
         &LoadOptions::default(),
         None,
@@ -2526,4 +2572,413 @@ async fn live_registry_falls_back_to_local_build_for_pre_2025_release() {
     .unwrap();
     assert!(!matches!(loaded.origin, SourceOrigin::DocsRs));
     assert!(loaded.entries[0].json_path.is_file());
+}
+
+#[tokio::test]
+async fn path_build_does_not_mark_concurrent_source_edit_as_fresh_but_absorbs_cargo_lock() {
+    let docs_rs = DocsRsClient::new().unwrap();
+
+    // 1. Non-Cargo.lock edit during build must not be recorded as fresh.
+    let edited_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(edited_dir.path(), "edit-during-build");
+    fs::write(edited_dir.path().join("src/extra.txt"), "v1\n").unwrap();
+    fs::write(
+        edited_dir.path().join("build.rs"),
+        r#"fn main() {
+    let p = std::path::Path::new("src/extra.txt");
+    if std::fs::read_to_string(p).unwrap_or_default().trim() == "v1" {
+        std::fs::write(p, "v2\n").unwrap();
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let src = Source::Path {
+        path: edited_dir.path().to_path_buf(),
+        name: None,
+    };
+    let opts = LoadOptions::default();
+
+    let first = sources::load(&cache, &docs_rs, &src, &opts, None)
+        .await
+        .unwrap();
+    assert!(!first.from_cache);
+
+    let second = sources::load(&cache, &docs_rs, &src, &opts, None)
+        .await
+        .unwrap();
+    assert!(
+        !second.from_cache,
+        "edit made during the first build must invalidate cache on the next load"
+    );
+
+    let third = sources::load(&cache, &docs_rs, &src, &opts, None)
+        .await
+        .unwrap();
+    assert!(third.from_cache, "subsequent clean load should hit cache");
+
+    // 2. Cargo writing Cargo.lock on first build without other edits stays fresh.
+    let lock_dir = TempDir::new().unwrap();
+    write_feature_fixture(lock_dir.path(), "lock-only");
+    assert!(!lock_dir.path().join("Cargo.lock").exists());
+    let lock_src = Source::Path {
+        path: lock_dir.path().to_path_buf(),
+        name: None,
+    };
+    let a = sources::load(&cache, &docs_rs, &lock_src, &opts, None)
+        .await
+        .unwrap();
+    assert!(!a.from_cache);
+    assert!(
+        lock_dir.path().join("Cargo.lock").is_file(),
+        "cargo should have written Cargo.lock during the build"
+    );
+    let b = sources::load(&cache, &docs_rs, &lock_src, &opts, None)
+        .await
+        .unwrap();
+    assert!(
+        b.from_cache,
+        "Cargo.lock written by cargo during build should be absorbed as fresh"
+    );
+}
+
+#[tokio::test]
+async fn read_tools_read_feature_variant_builds() {
+    use mock_http::{MockHttp, response};
+    use rmcp::handler::server::wrapper::Parameters;
+    use rust_docs_mcp::cache::{CacheSlot, write_atomic};
+    use rust_docs_mcp::docs_rs::Endpoints;
+    use rust_docs_mcp::mcp::{McpServer, ToolError};
+    use rust_docs_mcp::overview::{CrateOverviewParams, OverviewSection, crate_overview};
+    use rust_docs_mcp::search::SearchItemsParams;
+
+    let src_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(src_dir.path(), "feat-read");
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    // crates.io lists a `reg-feat` release newer than any cached one; all else fails.
+    let index = MockHttp::start(|path| match path.rsplit('/').next().unwrap_or_default() {
+        "reg-feat" => response(
+            "200 OK",
+            br#"{"name":"reg-feat","vers":"0.3.0","cksum":"","yanked":false}"#,
+        ),
+        _ => response("500 Internal Server Error", b""),
+    });
+    let docs_rs = DocsRsClient::with_endpoints(Endpoints {
+        index: index.url(),
+        docs: index.url(),
+        archive: index.url(),
+    })
+    .unwrap();
+    let source = Source::Path {
+        path: src_dir.path().to_path_buf(),
+        name: None,
+    };
+    let path_param = SourceParam::Path {
+        path: src_dir.path().display().to_string(),
+        crate_name: None,
+    };
+    let feature_opts = |feature: &str| LoadOptions {
+        features: FeatureOptions::new(Some(vec![feature.into()]), None, None).unwrap(),
+        members: None,
+        force: false,
+        deadline: None,
+    };
+    let overview = |features: Option<Vec<String>>| {
+        crate_overview(
+            &cache,
+            &docs_rs,
+            CrateOverviewParams {
+                crate_name: "feat-read".into(),
+                version: None,
+                sections: Some(vec![OverviewSection::Structure]),
+                max_depth: None,
+                focus: None,
+                source: Some(path_param.clone()),
+                member: None,
+                features,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+
+    // 1. With only an `axum` build cached, omitted features read that build.
+    let axum = sources::load(&cache, &docs_rs, &source, &feature_opts("axum"), None)
+        .await
+        .unwrap();
+    let (sole_md, _) = overview(None).await.unwrap();
+    assert!(sole_md.contains("axum_handler"), "got:\n{sole_md}");
+
+    // 2. With `actix` cached too, omitted features name both builds; explicit ones pick one.
+    let actix = sources::load(&cache, &docs_rs, &source, &feature_opts("actix"), None)
+        .await
+        .unwrap();
+    let ambiguous = overview(None).await.unwrap_err();
+    assert!(
+        ambiguous.contains("actix") && ambiguous.contains("axum"),
+        "got: {ambiguous}"
+    );
+    let (actix_md, _) = overview(Some(vec!["actix".into()])).await.unwrap();
+    assert!(actix_md.contains("actix_handler"), "got:\n{actix_md}");
+    assert!(!actix_md.contains("axum_handler"), "got:\n{actix_md}");
+    // Without `structure`, feature options select nothing, so an uncached set is fine.
+    let (features_md, _) = crate_overview(
+        &cache,
+        &docs_rs,
+        CrateOverviewParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            sections: Some(vec![OverviewSection::Features]),
+            max_depth: None,
+            focus: None,
+            source: Some(path_param.clone()),
+            member: None,
+            features: Some(vec!["default_feat".into()]),
+            no_default_features: None,
+            all_features: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(features_md.contains("`actix`"), "got:\n{features_md}");
+    // Conflicting options still fail, even though they select nothing here.
+    let conflict = crate_overview(
+        &cache,
+        &docs_rs,
+        CrateOverviewParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            sections: Some(vec![OverviewSection::Features]),
+            max_depth: None,
+            focus: None,
+            source: Some(path_param.clone()),
+            member: None,
+            features: Some(vec!["axum".into()]),
+            no_default_features: None,
+            all_features: Some(true),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(conflict.contains("all_features"), "got: {conflict}");
+
+    // Registry `reg-feat`: 0.1.0 holds automatic docs and `axum`; 0.2.0 holds `axum` and
+    // `actix`. `reg-sole` 0.1.0 holds automatic docs; 0.2.0 holds only `axum`. `reg-pick`
+    // 0.1.0 holds only `axum` and `actix`. The axum build stands in for automatic docs.
+    let variant_path = |name: &str, version: &str, feature: Option<&str>| {
+        let slot = CacheSlot::registry(
+            name.parse().unwrap(),
+            CrateVersion::new(version.parse().unwrap()),
+        );
+        let key = feature.map(|f| feature_opts(f).features.variant_key().unwrap().unwrap());
+        cache.slot_variant_json_path(&slot, None, key.as_deref())
+    };
+    let axum_json = fs::read(&axum.entries[0].json_path).unwrap();
+    let actix_json = fs::read(&actix.entries[0].json_path).unwrap();
+    for (path, json) in [
+        (variant_path("reg-feat", "0.1.0", None), &axum_json),
+        (variant_path("reg-feat", "0.1.0", Some("axum")), &axum_json),
+        (variant_path("reg-feat", "0.2.0", Some("axum")), &axum_json),
+        (
+            variant_path("reg-feat", "0.2.0", Some("actix")),
+            &actix_json,
+        ),
+        (variant_path("reg-sole", "0.1.0", None), &axum_json),
+        (variant_path("reg-sole", "0.2.0", Some("axum")), &axum_json),
+        (variant_path("reg-pick", "0.1.0", Some("axum")), &axum_json),
+        (
+            variant_path("reg-pick", "0.1.0", Some("actix")),
+            &actix_json,
+        ),
+    ] {
+        write_atomic(&path, json).unwrap();
+    }
+    // Written later, as `cache_crate` would build them.
+    let default_feat_path = variant_path("reg-feat", "0.1.0", Some("default_feat"));
+    let pick_automatic_path = variant_path("reg-pick", "0.2.0", None);
+    let sole_actix_path = variant_path("reg-sole", "0.2.0", Some("actix"));
+    let newer_actix_path = variant_path("reg-feat", "0.2.1", Some("actix"));
+    let pick_keys =
+        ["axum", "actix"].map(|f| feature_opts(f).features.variant_key().unwrap().unwrap());
+
+    let server = McpServer::new(cache, docs_rs);
+    let get_item = |crate_name: &str,
+                    version: Option<&str>,
+                    path: &str,
+                    source: Option<SourceParam>,
+                    features: Option<Vec<String>>| {
+        let mut p = get_item_params(crate_name, path);
+        p.version = version.map(str::to_owned);
+        p.source = source;
+        p.features = features;
+        server.lookup_item(p)
+    };
+
+    let err = get_item(
+        "feat-read",
+        None,
+        "axum_handler",
+        Some(path_param.clone()),
+        None,
+    )
+    .await
+    .unwrap_err();
+    let ToolError::SourceLoad(SourceLoadError::Invalid(msg)) = &err else {
+        panic!("expected an ambiguous-variant error, got: {err:?}");
+    };
+    assert!(msg.contains("actix") && msg.contains("axum"), "got: {msg}");
+
+    let axum_md = get_item(
+        "feat-read",
+        None,
+        "axum_handler",
+        Some(path_param.clone()),
+        Some(vec!["axum".into()]),
+    )
+    .await
+    .unwrap();
+    assert!(axum_md.contains("axum_handler"), "got:\n{axum_md}");
+
+    let actix_search = server
+        .search_items(Parameters(SearchItemsParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            query: Some("handler".into()),
+            mode: None,
+            kind: None,
+            path: None,
+            limit: Some(10),
+            source: Some(path_param),
+            member: None,
+            features: Some(vec!["actix".into()]),
+            no_default_features: None,
+            all_features: None,
+        }))
+        .await
+        .unwrap();
+    assert!(
+        actix_search.text.contains("actix_handler"),
+        "got:\n{}",
+        actix_search.text
+    );
+    assert!(
+        !actix_search.text.contains("axum_handler"),
+        "got:\n{}",
+        actix_search.text
+    );
+
+    // 3. Omitted features skip 0.2.0, whose two builds no read can choose between.
+    let readable = get_item("reg-feat", None, "axum_handler", None, None)
+        .await
+        .unwrap();
+    assert!(readable.contains("reg-feat 0.1.0"), "got:\n{readable}");
+    // A version whose only build is one variant is readable, so it beats older automatic docs.
+    let sole = get_item("reg-sole", None, "axum_handler", None, None)
+        .await
+        .unwrap();
+    assert!(sole.contains("reg-sole 0.2.0"), "got:\n{sole}");
+    // Once a second build makes 0.2.0 need a choice, the next read falls back to 0.1.0.
+    write_atomic(&sole_actix_path, &actix_json).unwrap();
+    let older = get_item("reg-sole", None, "axum_handler", None, None)
+        .await
+        .unwrap();
+    assert!(older.contains("reg-sole 0.1.0"), "got:\n{older}");
+
+    // When every cached version needs that choice, the read asks for it without crates.io.
+    let err = get_item("reg-pick", None, "axum_handler", None, None)
+        .await
+        .unwrap_err();
+    let ToolError::SourceLoad(SourceLoadError::Invalid(msg)) = &err else {
+        panic!("expected an ambiguous-variant error, got: {err:?}");
+    };
+    assert!(
+        pick_keys.iter().all(|key| msg.contains(key.as_str())),
+        "got: {msg}"
+    );
+    // Once readable docs exist, the next read uses them at once.
+    write_atomic(&pick_automatic_path, &axum_json).unwrap();
+    let picked = get_item("reg-pick", None, "axum_handler", None, None)
+        .await
+        .unwrap();
+    assert!(picked.contains("reg-pick 0.2.0"), "got:\n{picked}");
+
+    // 4. Each feature set resolves `latest` on its own, even right after another one did.
+    let latest_actix = get_item(
+        "reg-feat",
+        None,
+        "actix_handler",
+        None,
+        Some(vec!["actix".into()]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        latest_actix.contains("reg-feat 0.2.0"),
+        "got:\n{latest_actix}"
+    );
+
+    // 5. An exact version reads its cached build.
+    let exact = server
+        .search_items(Parameters(SearchItemsParams {
+            crate_name: "reg-feat".into(),
+            version: Some("0.1.0".into()),
+            query: Some("axum".into()),
+            mode: None,
+            kind: None,
+            path: None,
+            limit: Some(10),
+            source: None,
+            member: None,
+            features: Some(vec!["axum".into()]),
+            no_default_features: None,
+            all_features: None,
+        }))
+        .await
+        .unwrap();
+    assert!(
+        exact.text.contains("reg-feat 0.1.0"),
+        "got:\n{}",
+        exact.text
+    );
+    assert!(exact.text.contains("axum_handler"), "got:\n{}", exact.text);
+
+    // 6. An uncached feature set asks for `cache_crate`. Once that build exists, the same
+    // read finds it, although crates.io lists a newer release.
+    let read_default_feat = || {
+        get_item(
+            "reg-feat",
+            None,
+            "axum_handler",
+            None,
+            Some(vec!["default_feat".into()]),
+        )
+    };
+    let err = read_default_feat().await.unwrap_err();
+    let ToolError::SourceLoad(SourceLoadError::Invalid(msg)) = &err else {
+        panic!("expected a not-cached error, got: {err:?}");
+    };
+    assert!(
+        msg.contains("(default_feat)") && msg.contains("cache_crate"),
+        "got: {msg}"
+    );
+    write_atomic(&default_feat_path, &axum_json).unwrap();
+    let built = read_default_feat().await.unwrap();
+    assert!(built.contains("reg-feat 0.1.0"), "got:\n{built}");
+
+    // 7. A feature read sees a newer cached build of its feature set at once (step 4 read 0.2.0).
+    write_atomic(&newer_actix_path, &actix_json).unwrap();
+    let newer = get_item(
+        "reg-feat",
+        None,
+        "actix_handler",
+        None,
+        Some(vec!["actix".into()]),
+    )
+    .await
+    .unwrap();
+    assert!(newer.contains("reg-feat 0.2.1"), "got:\n{newer}");
 }

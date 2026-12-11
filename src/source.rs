@@ -1,5 +1,6 @@
 //! Safe source-file lookup and context-line snippet extraction for rustdoc spans.
 
+use crate::cache::{CacheSlot, DocsCache};
 use crate::domain::{CrateName, CrateVersion};
 use crate::rustdoc::Span;
 use crate::sources;
@@ -8,6 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Default number of extra context lines shown before and after an item span.
@@ -18,7 +20,7 @@ pub const MAX_CONTEXT_LINES: usize = 50;
 pub const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Errors produced when locating or reading item source code.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum SourceReadError {
     /// Rustdoc JSON did not record a source span for this item.
     #[error("no source span recorded for this item")]
@@ -50,7 +52,7 @@ pub enum SourceReadError {
         path: PathBuf,
         /// Underlying OS error.
         #[source]
-        source: std::io::Error,
+        source: Arc<std::io::Error>,
     },
 }
 
@@ -62,29 +64,45 @@ pub fn candidate_source_roots(
     version: &CrateVersion,
 ) -> Vec<PathBuf> {
     let mut roots = vec![
-        cache_root
-            .join("crates")
-            .join(crate_name.as_str())
-            .join(version.to_string())
+        CacheSlot::registry(crate_name.clone(), version.clone())
+            .dir(cache_root)
             .join("source"),
     ];
-    roots.extend(sources::cargo_registry_source_dirs(crate_name, version));
+    if let Some(home) = sources::cargo_home_dir() {
+        roots.extend(sources::cargo_registry_source_dirs_in(
+            &home, crate_name, version,
+        ));
+    }
     roots
 }
 
-/// Locates the crate's source root: cached `source/` first, then Cargo's registry in place.
-pub fn find_source_root(
-    cached_source_dir: &Path,
-    cargo_home: Option<&Path>,
-    crate_name: &CrateName,
-    version: &CrateVersion,
-) -> Option<PathBuf> {
-    if cached_source_dir.is_dir() {
-        return Some(cached_source_dir.to_path_buf());
-    }
-    match cargo_home {
-        Some(home) => sources::find_cargo_registry_source_in(home, crate_name, version),
-        None => sources::find_cargo_registry_source(crate_name, version),
+/// Returns candidate source roots for any cached [`CacheSlot`]: registry slots check
+/// cached `source/` then `$CARGO_HOME`; Git slots check their cached `source/`; Path
+/// slots check their recorded local `source_path` and optional cached `source/`.
+pub(crate) fn slot_source_roots(cache: &DocsCache, slot: &CacheSlot) -> Vec<PathBuf> {
+    match slot {
+        CacheSlot::Registry { name, version } => {
+            candidate_source_roots(cache.root(), name, version)
+        }
+        CacheSlot::Git {
+            url_hash: _,
+            commit: _,
+        } => vec![cache.slot_dir(slot).join("source")],
+        CacheSlot::Path { path_hash: _ } => {
+            let slot_dir = cache.slot_dir(slot);
+            let mut roots = Vec::new();
+            if let Some(src) =
+                sources::read_json::<sources::CrateMetadata>(&slot_dir.join("source.json"))
+                    .and_then(|m| m.source_path)
+            {
+                roots.push(src);
+            }
+            let cached_src = slot_dir.join("source");
+            if cached_src.is_dir() {
+                roots.push(cached_src);
+            }
+            roots
+        }
     }
 }
 
@@ -116,7 +134,7 @@ pub fn read_source_file(
             Err(source) => {
                 return Err(SourceReadError::Io {
                     path: joined,
-                    source,
+                    source: Arc::new(source),
                 });
             }
         };
@@ -125,7 +143,7 @@ pub fn read_source_file(
         }
         let meta = fs::metadata(&canon_file).map_err(|source| SourceReadError::Io {
             path: canon_file.clone(),
-            source,
+            source: Arc::new(source),
         })?;
         if !meta.is_file() {
             continue;
@@ -138,7 +156,7 @@ pub fn read_source_file(
         }
         return fs::read_to_string(&canon_file).map_err(|source| SourceReadError::Io {
             path: canon_file,
-            source,
+            source: Arc::new(source),
         });
     }
     Err(SourceReadError::Unavailable {
@@ -151,7 +169,7 @@ pub struct SourceReader {
     roots: Vec<PathBuf>,
     crate_name: CrateName,
     version: CrateVersion,
-    files: HashMap<String, Result<String, CachedReadErr>>,
+    files: HashMap<String, Result<String, SourceReadError>>,
     disk_reads: usize,
 }
 
@@ -184,105 +202,36 @@ impl SourceReader {
     ) -> Result<String, SourceReadError> {
         let span = span.ok_or(SourceReadError::MissingSpan)?;
         let context_lines = context_lines.min(MAX_CONTEXT_LINES);
-        if !self.files.contains_key(&span.filename) {
+        let entry = self.files.entry(span.filename.clone()).or_insert_with(|| {
             let loaded = read_source_file(
                 &self.roots,
                 Path::new(&span.filename),
                 &self.crate_name,
                 &self.version,
-            );
-            let cached = match loaded {
-                Ok(text) => {
-                    self.disk_reads += 1;
-                    Ok(text)
+            )
+            .map_err(|err| match err {
+                // Batch reads report an unreadable file as unavailable source.
+                SourceReadError::Io { path: _, source: _ } => SourceReadError::Unavailable {
+                    reason: err.to_string(),
+                },
+                SourceReadError::MissingSpan
+                | SourceReadError::UnsafeSpanPath { filename: _ }
+                | SourceReadError::FileTooLarge {
+                    filename: _,
+                    limit_bytes: _,
                 }
-                Err(err) => Err(CachedReadErr::from_error(err)),
-            };
-            self.files.insert(span.filename.clone(), cached);
-        }
-        let content = match self.files.get(&span.filename) {
-            Some(Ok(text)) => text.as_str(),
-            Some(Err(err)) => return Err(err.to_error()),
-            None => unreachable!("file entry was just inserted"),
+                | SourceReadError::Unavailable { reason: _ } => err,
+            });
+            if loaded.is_ok() {
+                self.disk_reads += 1;
+            }
+            loaded
+        });
+        let content = match entry {
+            Ok(text) => text.as_str(),
+            Err(err) => return Err(err.clone()),
         };
         format_span_snippet(&span.filename, content, span, context_lines)
-    }
-}
-
-/// Reads an optional [`Span`] from `source_root` into a Markdown `## Source` section.
-///
-/// # Errors
-///
-/// Returns [`SourceReadError`] if the span or source root is missing, the path
-/// escapes `source_root`, the file exceeds [`MAX_SOURCE_FILE_BYTES`], or I/O fails.
-pub fn read_item_source(
-    source_root: Option<&Path>,
-    span: Option<&Span>,
-    crate_name: &CrateName,
-    version: &CrateVersion,
-    context_lines: usize,
-) -> Result<String, SourceReadError> {
-    let span = span.ok_or(SourceReadError::MissingSpan)?;
-    let rel = Path::new(&span.filename);
-    if !is_safe_relative(rel) {
-        return Err(SourceReadError::UnsafeSpanPath {
-            filename: span.filename.clone(),
-        });
-    }
-    let root = source_root.ok_or_else(|| SourceReadError::Unavailable {
-        reason: format!(
-            "source files for `{crate_name}` {version} are not cached or in Cargo's registry"
-        ),
-    })?;
-    let content = read_source_file(&[root.to_path_buf()], rel, crate_name, version)?;
-    format_span_snippet(
-        &span.filename,
-        &content,
-        span,
-        context_lines.min(MAX_CONTEXT_LINES),
-    )
-}
-
-enum CachedReadErr {
-    UnsafeSpanPath { filename: String },
-    FileTooLarge { filename: String, limit_bytes: u64 },
-    Unavailable { reason: String },
-}
-
-impl CachedReadErr {
-    fn from_error(err: SourceReadError) -> Self {
-        match err {
-            SourceReadError::UnsafeSpanPath { filename } => Self::UnsafeSpanPath { filename },
-            SourceReadError::FileTooLarge {
-                filename,
-                limit_bytes,
-            } => Self::FileTooLarge {
-                filename,
-                limit_bytes,
-            },
-            SourceReadError::Unavailable { reason } => Self::Unavailable { reason },
-            other => Self::Unavailable {
-                reason: other.to_string(),
-            },
-        }
-    }
-
-    fn to_error(&self) -> SourceReadError {
-        match self {
-            Self::UnsafeSpanPath { filename } => SourceReadError::UnsafeSpanPath {
-                filename: filename.clone(),
-            },
-            Self::FileTooLarge {
-                filename,
-                limit_bytes,
-            } => SourceReadError::FileTooLarge {
-                filename: filename.clone(),
-                limit_bytes: *limit_bytes,
-            },
-            Self::Unavailable { reason } => SourceReadError::Unavailable {
-                reason: reason.clone(),
-            },
-        }
     }
 }
 

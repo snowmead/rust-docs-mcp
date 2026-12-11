@@ -3,7 +3,7 @@
 
 use crate::domain::{CrateName, CrateVersion, VersionSpec};
 use crate::rustdoc::{self, Crate, RustdocError};
-use core::mem::DropGuard;
+use crate::search::SearchIndex;
 use etcetera::HomeDirError;
 use etcetera::base_strategy::{BaseStrategy as _, choose_native_strategy};
 use semver::Version;
@@ -11,10 +11,12 @@ use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
+use std::hash::Hash;
 use std::io::Write as _;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -63,12 +65,22 @@ pub enum CacheError {
 }
 
 /// Returns `true` if `raw` is exactly one [`std::path::Component::Normal`] segment.
-pub(crate) fn is_single_normal_component(raw: &str) -> bool {
+fn is_single_normal_component(raw: &str) -> bool {
     if raw.is_empty() || raw.contains(['\0', '/', '\\']) {
         return false;
     }
     let mut comps = Path::new(raw).components();
     matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn validate_segment<'a>(kind: &'static str, raw: &'a str) -> Result<&'a str, CacheError> {
+    if !is_single_normal_component(raw) {
+        return Err(CacheError::InvalidPathSegment {
+            kind,
+            value: raw.to_owned(),
+        });
+    }
+    Ok(raw)
 }
 
 /// Validates a workspace member name as a single normal path component.
@@ -77,13 +89,7 @@ pub(crate) fn is_single_normal_component(raw: &str) -> bool {
 ///
 /// Returns [`CacheError::InvalidPathSegment`] if `raw` is empty, absolute, or contains traversal.
 pub(crate) fn validate_member_name(raw: &str) -> Result<&str, CacheError> {
-    if !is_single_normal_component(raw) {
-        return Err(CacheError::InvalidPathSegment {
-            kind: "member",
-            value: raw.to_owned(),
-        });
-    }
-    Ok(raw)
+    validate_segment("member", raw)
 }
 
 /// Returns the default versioned cache directory (`<native_cache>/rust-docs-mcp/v1`).
@@ -145,6 +151,18 @@ impl CacheSlot {
         }
     }
 
+    /// Returns the on-disk directory for this slot under `root`.
+    pub(crate) fn dir(&self, root: &Path) -> PathBuf {
+        match self {
+            Self::Registry { name, version } => root
+                .join("crates")
+                .join(name.as_str())
+                .join(version.to_string()),
+            Self::Git { url_hash, commit } => root.join("git").join(url_hash).join(commit),
+            Self::Path { path_hash } => root.join("path").join(path_hash),
+        }
+    }
+
     fn lock_tag(&self) -> String {
         match self {
             Self::Registry { name, version } => format!("r\0{}\0{version}", name.as_str()),
@@ -161,10 +179,65 @@ struct CacheKey {
     variant: Option<String>,
 }
 
+impl CacheKey {
+    fn new(
+        slot: CacheSlot,
+        member: Option<&str>,
+        variant: Option<&str>,
+    ) -> Result<Self, CacheError> {
+        let member = member
+            .map(|m| validate_member_name(m).map(str::to_owned))
+            .transpose()?;
+        let variant = variant
+            .map(|v| validate_segment("variant", v).map(str::to_owned))
+            .transpose()?;
+        Ok(Self {
+            slot,
+            member,
+            variant,
+        })
+    }
+
+    fn lock_tag(&self) -> String {
+        format!(
+            "{}\0{}\0{}",
+            self.slot.lock_tag(),
+            self.member.as_deref().unwrap_or(""),
+            self.variant.as_deref().unwrap_or("")
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VersionCacheKey {
     crate_name: CrateName,
     spec: VersionSpec,
+    docs: CachedDocs,
+}
+
+/// The cached docs that make a registry version count as cached.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CachedDocs {
+    /// The automatic `docs.json`, which `cache_crate` and the Source resource use.
+    Automatic,
+    /// What a read with omitted feature options loads; see [`ReadableDocs`].
+    Readable,
+    /// One explicit feature variant key.
+    Variant(String),
+    /// Automatic docs or any feature variant, even when a read must pick between several.
+    Any,
+}
+
+/// The docs that a read with omitted feature options loads from a slot or member directory.
+pub(crate) enum ReadableDocs {
+    /// The automatic `docs.json`.
+    Automatic,
+    /// The only cached feature variant, when no automatic `docs.json` exists.
+    Variant(String),
+    /// Several cached feature variants and no automatic `docs.json`.
+    Ambiguous(Vec<String>),
+    /// No cached docs.
+    Missing,
 }
 
 struct CachedVersion {
@@ -172,9 +245,49 @@ struct CachedVersion {
     expires_at: Instant,
 }
 
+/// Parsed rustdoc [`Crate`] paired with a lazily built [`SearchIndex`].
+pub struct Docs {
+    krate: Crate,
+    search: OnceLock<SearchIndex>,
+}
+
+impl Docs {
+    fn new(krate: Crate) -> Self {
+        Self {
+            krate,
+            search: OnceLock::new(),
+        }
+    }
+
+    /// Returns the cached [`SearchIndex`] for this crate, building it once on first use.
+    ///
+    /// Callers must pass the same `name` on every call: the first call builds the index and
+    /// later names are ignored. The name only labels a root module that has no name.
+    pub fn search_index(&self, name: &CrateName) -> &SearchIndex {
+        self.search
+            .get_or_init(|| SearchIndex::build(&self.krate, name))
+    }
+}
+
+impl std::fmt::Debug for Docs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Docs")
+            .field("format_version", &self.krate.format_version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Deref for Docs {
+    type Target = Crate;
+
+    fn deref(&self) -> &Self::Target {
+        &self.krate
+    }
+}
+
 struct LruEntry {
     key: CacheKey,
-    krate: Arc<Crate>,
+    krate: Arc<Docs>,
 }
 
 struct LruCache {
@@ -190,7 +303,7 @@ impl LruCache {
         }
     }
 
-    fn get(&mut self, key: &CacheKey) -> Option<Arc<Crate>> {
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<Docs>> {
         let pos = self.entries.iter().position(|entry| entry.key == *key)?;
         let entry = self.entries.remove(pos)?;
         let krate = Arc::clone(&entry.krate);
@@ -198,7 +311,7 @@ impl LruCache {
         Some(krate)
     }
 
-    fn insert(&mut self, key: CacheKey, krate: Arc<Crate>) {
+    fn insert(&mut self, key: CacheKey, krate: Arc<Docs>) {
         if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
             self.entries.remove(pos);
         } else if self.entries.len() >= self.capacity.get() {
@@ -208,31 +321,56 @@ impl LruCache {
     }
 }
 
-/// Exclusive in-process and cross-process file lock for a [`CacheSlot`].
-pub(crate) struct SlotLock {
-    file_lock: Option<File>,
+type KeyedLocks<K> = Arc<StdMutex<HashMap<K, Weak<Mutex<()>>>>>;
+
+struct KeyedGuard<K: Eq + Hash> {
     guard: Option<OwnedMutexGuard<()>>,
-    slot: CacheSlot,
-    locks: Arc<StdMutex<HashMap<CacheSlot, Weak<Mutex<()>>>>>,
+    key: K,
+    locks: KeyedLocks<K>,
 }
 
-impl Drop for SlotLock {
+impl<K: Eq + Hash> Drop for KeyedGuard<K> {
     fn drop(&mut self) {
-        drop(self.file_lock.take());
         drop(self.guard.take());
         let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        if map.get(&self.slot).is_some_and(|w| w.strong_count() == 0) {
-            map.remove(&self.slot);
+        if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.key);
         }
     }
 }
 
-/// Disk-backed and memory-cached store of parsed rustdoc [`Crate`] documents.
+async fn keyed_lock<K: Eq + Hash + Clone>(locks: &KeyedLocks<K>, key: K) -> KeyedGuard<K> {
+    let mutex = {
+        let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let lock = Arc::new(Mutex::new(()));
+            map.insert(key.clone(), Arc::downgrade(&lock));
+            lock
+        }
+    };
+    KeyedGuard {
+        guard: Some(mutex.lock_owned().await),
+        key,
+        locks: Arc::clone(locks),
+    }
+}
+
+/// Exclusive in-process and cross-process file lock for a [`CacheSlot`].
+pub(crate) struct SlotLock {
+    // Field order keeps drop order: file lock, then in-process mutex, then map entry.
+    _file: File,
+    _guard: KeyedGuard<CacheSlot>,
+}
+
+/// Disk-backed and memory-cached store of parsed rustdoc [`Docs`].
 pub struct DocsCache {
     root: PathBuf,
     lru: Mutex<LruCache>,
-    locks: StdMutex<HashMap<CacheKey, Weak<Mutex<()>>>>,
-    slot_locks: Arc<StdMutex<HashMap<CacheSlot, Weak<Mutex<()>>>>>,
+    locks: KeyedLocks<CacheKey>,
+    slot_locks: KeyedLocks<CacheSlot>,
     versions: StdMutex<HashMap<VersionCacheKey, CachedVersion>>,
 }
 
@@ -242,7 +380,7 @@ impl DocsCache {
         Self {
             root,
             lru: Mutex::new(LruCache::new(lru_capacity)),
-            locks: StdMutex::new(HashMap::new()),
+            locks: Arc::new(StdMutex::new(HashMap::new())),
             slot_locks: Arc::new(StdMutex::new(HashMap::new())),
             versions: StdMutex::new(HashMap::new()),
         }
@@ -253,44 +391,17 @@ impl DocsCache {
         &self.root
     }
 
-    /// Returns the on-disk directory for a cached crate version in the registry namespace.
-    pub fn crate_dir(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
-        self.slot_dir(&CacheSlot::registry(name.clone(), version.clone()))
-    }
-
     /// Returns the on-disk directory for any [`CacheSlot`].
     pub fn slot_dir(&self, slot: &CacheSlot) -> PathBuf {
-        match slot {
-            CacheSlot::Registry { name, version } => self
-                .root
-                .join("crates")
-                .join(name.as_str())
-                .join(version.to_string()),
-            CacheSlot::Git { url_hash, commit } => {
-                self.root.join("git").join(url_hash).join(commit)
-            }
-            CacheSlot::Path { path_hash } => self.root.join("path").join(path_hash),
-        }
+        slot.dir(&self.root)
     }
 
     /// Returns the on-disk path for a registry crate version's default `docs.json`.
     pub fn crate_json_path(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
-        self.variant_json_path(name, version, None, None)
-    }
-
-    /// Returns the on-disk path for a registry crate version's `docs.json` for a given
-    /// optional workspace member and feature variant fingerprint.
-    pub fn variant_json_path(
-        &self,
-        name: &CrateName,
-        version: &CrateVersion,
-        member: Option<&str>,
-        variant: Option<&str>,
-    ) -> PathBuf {
         self.slot_variant_json_path(
             &CacheSlot::registry(name.clone(), version.clone()),
-            member,
-            variant,
+            None,
+            None,
         )
     }
 
@@ -329,9 +440,32 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CrateVersion, E>>,
     {
+        // An exact version is the answer either way; any cached docs only spare the request.
+        let docs = match spec {
+            VersionSpec::Exact(_) => CachedDocs::Any,
+            VersionSpec::Latest | VersionSpec::Req(_) => CachedDocs::Automatic,
+        };
+        self.resolve_version_for(name, spec, docs, resolve_remote)
+            .await
+    }
+
+    /// Like [`Self::resolve_version`], but a local version counts only when it has `docs`.
+    pub(crate) async fn resolve_version_for<E, F, Fut>(
+        &self,
+        name: &CrateName,
+        spec: &VersionSpec,
+        docs: CachedDocs,
+        resolve_remote: F,
+    ) -> Result<CrateVersion, E>
+    where
+        E: From<CacheError>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CrateVersion, E>>,
+    {
         let cache_key = VersionCacheKey {
             crate_name: name.clone(),
             spec: spec.clone(),
+            docs: docs.clone(),
         };
         let now = Instant::now();
         {
@@ -342,7 +476,7 @@ impl DocsCache {
             }
         }
 
-        if let Some(local) = self.find_cached_version(name, spec).await? {
+        if let Some(local) = self.find_cached_version(name, spec, docs).await? {
             self.cache_version(cache_key, local.clone());
             return Ok(local);
         }
@@ -352,7 +486,7 @@ impl DocsCache {
         Ok(resolved)
     }
 
-    /// Returns a parsed [`Crate`] from memory, from disk, or by running `fetch`
+    /// Returns a parsed [`Docs`] entry from memory, from disk, or by running `fetch`
     /// under a per-crate lock and atomically persisting the decoded JSON to disk.
     ///
     /// # Errors
@@ -363,53 +497,7 @@ impl DocsCache {
         name: &CrateName,
         version: &CrateVersion,
         fetch: F,
-    ) -> Result<Arc<Crate>, E>
-    where
-        E: From<CacheError>,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Vec<u8>, E>>,
-    {
-        self.get_or_load_variant(name, version, None, None, false, fetch)
-            .await
-    }
-
-    /// Returns a cached [`Crate`] for `(slot, member, variant)` without fetching.
-    pub(crate) async fn get_cached_slot(
-        &self,
-        slot: &CacheSlot,
-        member: Option<&str>,
-        variant: Option<&str>,
-    ) -> Option<Arc<Crate>> {
-        if member.is_some_and(|m| !is_single_normal_component(m))
-            || variant.is_some_and(|v| !is_single_normal_component(v))
-        {
-            return None;
-        }
-        let key = CacheKey {
-            slot: slot.clone(),
-            member: member.map(str::to_owned),
-            variant: variant.map(str::to_owned),
-        };
-        self.read_cached_or_lru(&key, &self.slot_variant_json_path(slot, member, variant))
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// Variant- and member-aware version of [`Self::get_or_load`] for the registry namespace.
-    ///
-    /// # Errors
-    ///
-    /// Returns any error produced by `fetch`, cache I/O, or rustdoc JSON parsing.
-    pub async fn get_or_load_variant<E, F, Fut>(
-        &self,
-        name: &CrateName,
-        version: &CrateVersion,
-        member: Option<&str>,
-        variant: Option<&str>,
-        force: bool,
-        fetch: F,
-    ) -> Result<Arc<Crate>, E>
+    ) -> Result<Arc<Docs>, E>
     where
         E: From<CacheError>,
         F: FnOnce() -> Fut,
@@ -417,12 +505,26 @@ impl DocsCache {
     {
         self.get_or_load_slot(
             &CacheSlot::registry(name.clone(), version.clone()),
-            member,
-            variant,
-            force,
+            None,
+            None,
+            false,
             fetch,
         )
         .await
+    }
+
+    /// Returns a cached [`Docs`] entry for `(slot, member, variant)` without fetching.
+    pub(crate) async fn get_cached_slot(
+        &self,
+        slot: &CacheSlot,
+        member: Option<&str>,
+        variant: Option<&str>,
+    ) -> Option<Arc<Docs>> {
+        let key = CacheKey::new(slot.clone(), member, variant).ok()?;
+        self.read_cached_or_lru(&key, &self.slot_variant_json_path(slot, member, variant))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Slot-, member-, and variant-aware version of [`Self::get_or_load`].
@@ -437,51 +539,27 @@ impl DocsCache {
         variant: Option<&str>,
         force: bool,
         fetch: F,
-    ) -> Result<Arc<Crate>, E>
+    ) -> Result<Arc<Docs>, E>
     where
         E: From<CacheError>,
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<u8>, E>>,
     {
-        if let Some(m) = member {
-            validate_member_name(m)?;
-        }
-        if let Some(v) = variant
-            && !is_single_normal_component(v)
-        {
-            return Err(CacheError::InvalidPathSegment {
-                kind: "variant",
-                value: v.to_owned(),
-            }
-            .into());
-        }
-        let key = CacheKey {
-            slot: slot.clone(),
-            member: member.map(str::to_owned),
-            variant: variant.map(str::to_owned),
-        };
+        let key = CacheKey::new(slot.clone(), member, variant)?;
         if !force && let Some(hit) = self.lru.lock().await.get(&key) {
             return Ok(hit);
         }
-        // Drop order: `_in_proc_guard`, `crate_lock`, `_cleanup`.
-        let _cleanup = DropGuard::new(key.clone(), |k| {
-            let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(&k).is_some_and(|weak| weak.strong_count() == 0) {
-                map.remove(&k);
-            }
-        });
-        let crate_lock = self.crate_mutex(&key);
-        let _in_proc_guard = crate_lock.lock().await;
+        let _in_proc_guard = keyed_lock(&self.locks, key.clone()).await;
         let json_path = self.slot_variant_json_path(slot, member, variant);
         if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
             return Ok(hit);
         }
-        let _file_lock = acquire_file_lock(self.lock_path(&key)).await?;
+        let _file_lock = acquire_file_lock(self.lock_file("", &key.lock_tag())).await?;
         if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
             return Ok(hit);
         }
         let parsed = decode_parse_and_store(json_path, fetch().await?).await?;
-        let krate = Arc::new(parsed);
+        let krate = Arc::new(Docs::new(parsed));
         self.lru.lock().await.insert(key, Arc::clone(&krate));
         Ok(krate)
     }
@@ -490,14 +568,14 @@ impl DocsCache {
         &self,
         key: &CacheKey,
         json_path: &Path,
-    ) -> Result<Option<Arc<Crate>>, CacheError> {
+    ) -> Result<Option<Arc<Docs>>, CacheError> {
         if let Some(hit) = self.lru.lock().await.get(key) {
             return Ok(Some(hit));
         }
         let Some(parsed) = read_cached_crate(json_path.to_path_buf()).await? else {
             return Ok(None);
         };
-        let krate = Arc::new(parsed);
+        let krate = Arc::new(Docs::new(parsed));
         self.lru
             .lock()
             .await
@@ -541,52 +619,19 @@ impl DocsCache {
     ///
     /// Used to serialize source staging, local builds, and cache removals for a slot.
     pub(crate) async fn lock_slot(&self, slot: &CacheSlot) -> Result<SlotLock, CacheError> {
-        let mutex = {
-            let mut map = self.slot_locks.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = map.get(slot).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let lock = Arc::new(Mutex::new(()));
-                map.insert(slot.clone(), Arc::downgrade(&lock));
-                lock
-            }
-        };
-        let guard = mutex.lock_owned().await;
-        let lock_path = self.root.join("locks").join(format!(
-            "slot-{}.lock",
-            short_sha256_hex(slot.lock_tag().as_bytes(), 16)
-        ));
-        let file_lock = acquire_file_lock(lock_path).await?;
+        let guard = keyed_lock(&self.slot_locks, slot.clone()).await;
+        let file = acquire_file_lock(self.lock_file("slot-", &slot.lock_tag())).await?;
         Ok(SlotLock {
-            file_lock: Some(file_lock),
-            guard: Some(guard),
-            slot: slot.clone(),
-            locks: Arc::clone(&self.slot_locks),
+            _file: file,
+            _guard: guard,
         })
     }
 
-    fn lock_path(&self, key: &CacheKey) -> PathBuf {
-        let raw = format!(
-            "{}\0{}\0{}",
-            key.slot.lock_tag(),
-            key.member.as_deref().unwrap_or(""),
-            key.variant.as_deref().unwrap_or("")
-        );
-        self.root
-            .join("locks")
-            .join(format!("{}.lock", short_sha256_hex(raw.as_bytes(), 16)))
-    }
-
-    fn crate_mutex(&self, key: &CacheKey) -> Arc<Mutex<()>> {
-        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
-            return existing;
-        }
-        let lock = Arc::new(Mutex::new(()));
-        map.insert(key.clone(), Arc::downgrade(&lock));
-        lock
+    fn lock_file(&self, prefix: &str, tag: &str) -> PathBuf {
+        self.root.join("locks").join(format!(
+            "{prefix}{}.lock",
+            short_sha256_hex(tag.as_bytes(), 16)
+        ))
     }
 
     fn cache_version(&self, key: VersionCacheKey, version: CrateVersion) {
@@ -601,23 +646,27 @@ impl DocsCache {
         );
     }
 
-    async fn find_cached_version(
+    /// Returns the version matching `spec` whose slot holds `docs`.
+    pub(crate) async fn find_cached_version(
         &self,
         name: &CrateName,
         spec: &VersionSpec,
+        docs: CachedDocs,
     ) -> Result<Option<CrateVersion>, CacheError> {
         if let VersionSpec::Exact(ver) = spec {
             let exact = CrateVersion::new(ver.clone());
-            let key = CacheKey {
-                slot: CacheSlot::registry(name.clone(), exact.clone()),
-                member: None,
-                variant: None,
+            let slot = CacheSlot::registry(name.clone(), exact.clone());
+            let variant = match &docs {
+                CachedDocs::Variant(key) => Some(key.as_str()),
+                CachedDocs::Automatic | CachedDocs::Readable | CachedDocs::Any => None,
             };
-            if self.lru.lock().await.get(&key).is_some() {
+            if let Ok(key) = CacheKey::new(slot.clone(), None, variant)
+                && self.lru.lock().await.get(&key).is_some()
+            {
                 return Ok(Some(exact));
             }
-            let path = self.crate_json_path(name, &exact);
-            let exists = tokio::task::spawn_blocking(move || path.is_file()).await?;
+            let dir = self.slot_dir(&slot);
+            let exists = tokio::task::spawn_blocking(move || docs.is_cached_in(&dir)).await?;
             return Ok(exists.then_some(exact));
         }
 
@@ -628,7 +677,7 @@ impl DocsCache {
             };
             entries
                 .filter_map(Result::ok)
-                .filter(|entry| entry.path().join("docs.json").is_file())
+                .filter(|entry| docs.is_cached_in(&entry.path()))
                 .filter_map(|entry| entry.file_name().into_string().ok())
                 .filter_map(|raw| Version::parse(&raw).ok())
                 .collect::<Vec<_>>()
@@ -636,6 +685,54 @@ impl DocsCache {
         .await?;
         Ok(spec.select(&cached_versions))
     }
+}
+
+impl CachedDocs {
+    /// Returns `true` when the slot or member directory `dir` holds these docs.
+    pub(crate) fn is_cached_in(&self, dir: &Path) -> bool {
+        match self {
+            Self::Automatic => dir.join("docs.json").is_file(),
+            Self::Readable => match ReadableDocs::in_dir(dir) {
+                ReadableDocs::Automatic | ReadableDocs::Variant(_) => true,
+                ReadableDocs::Ambiguous(_) | ReadableDocs::Missing => false,
+            },
+            Self::Variant(key) => dir.join("variants").join(key).join("docs.json").is_file(),
+            Self::Any => match ReadableDocs::in_dir(dir) {
+                ReadableDocs::Automatic | ReadableDocs::Variant(_) | ReadableDocs::Ambiguous(_) => {
+                    true
+                }
+                ReadableDocs::Missing => false,
+            },
+        }
+    }
+}
+
+impl ReadableDocs {
+    /// Classifies the cached docs in `dir`.
+    pub(crate) fn in_dir(dir: &Path) -> Self {
+        if dir.join("docs.json").is_file() {
+            return Self::Automatic;
+        }
+        let mut keys = cached_variants_in(dir);
+        if keys.len() > 1 {
+            return Self::Ambiguous(keys);
+        }
+        keys.pop().map_or(Self::Missing, Self::Variant)
+    }
+}
+
+/// Lists sorted cached feature variant keys under `dir/variants/` that contain `docs.json`.
+fn cached_variants_in(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir.join("variants")) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().join("docs.json").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    keys.sort();
+    keys
 }
 
 /// Writes `bytes` to a sibling temporary file and renames it over `dest` so
@@ -657,14 +754,18 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CacheError> {
     Ok(())
 }
 
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 pub(crate) fn short_sha256_hex(bytes: &[u8], byte_len: usize) -> String {
     let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(byte_len * 2);
-    for b in &digest[..byte_len.min(digest.len())] {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    hex(&digest[..byte_len.min(digest.len())])
 }
 
 pub(crate) fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
@@ -715,16 +816,23 @@ async fn decode_parse_and_store(path: PathBuf, raw_bytes: Vec<u8>) -> Result<Cra
 mod tests {
     use super::*;
 
+    const MINIMAL: &[u8] = br#"{"root":0,"format_version":61,"index":{"0":{"id":0,"name":"demo","inner":{"module":{"items":[]}}}},"paths":{}}"#;
+
+    fn demo() -> (CrateName, CrateVersion) {
+        (
+            "demo".parse().unwrap(),
+            CrateVersion::new("0.1.0".parse().unwrap()),
+        )
+    }
+
     #[tokio::test]
     async fn locks_map_drops_unused_entries_after_load_and_error() {
         let dir = tempfile::TempDir::new().unwrap();
         let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
-        let name: CrateName = "demo".parse().unwrap();
-        let version = CrateVersion::new("0.1.0".parse().unwrap());
+        let (name, version) = demo();
 
-        let minimal = br#"{"root":0,"format_version":61,"index":{"0":{"id":0,"name":"demo","inner":{"module":{"items":[]}}}},"paths":{}}"#;
         cache
-            .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(minimal.to_vec()) })
+            .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(MINIMAL.to_vec()) })
             .await
             .unwrap();
         assert!(cache.locks.lock().unwrap().is_empty());
@@ -740,5 +848,97 @@ mod tests {
             .await;
         assert!(err.is_err());
         assert!(cache.locks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slot_lock_excludes_holders_drops_entries_and_keeps_lock_file_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = Arc::new(DocsCache::new(
+            dir.path().to_path_buf(),
+            DEFAULT_LRU_CAPACITY,
+        ));
+        let (name, version) = demo();
+        let slot = CacheSlot::registry(name.clone(), version.clone());
+
+        let held = cache.lock_slot(&slot).await.unwrap();
+        let mut contender = tokio::spawn({
+            let (cache, slot) = (Arc::clone(&cache), slot.clone());
+            async move { cache.lock_slot(&slot).await.map(drop) }
+        });
+        // Paused time advances only when every task is idle, so the contender is blocked.
+        let blocked = tokio::time::timeout(Duration::from_secs(60), &mut contender).await;
+        assert!(blocked.is_err());
+        drop(held);
+        contender.await.unwrap().unwrap();
+        assert!(cache.slot_locks.lock().unwrap().is_empty());
+
+        // Other processes, including older binaries, lock the same file names.
+        cache
+            .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(MINIMAL.to_vec()) })
+            .await
+            .unwrap();
+        for file in [
+            "slot-ab7bda60c774d5eeeec681a7827752e0.lock",
+            "0eefc232493c42d0643334e062322d46.lock",
+        ] {
+            assert!(dir.path().join("locks").join(file).is_file(), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lru_hits_share_docs_and_their_search_index() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let (name, version) = demo();
+        let load = || {
+            cache
+                .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(MINIMAL.to_vec()) })
+        };
+
+        let first = load().await.unwrap();
+        let second = load().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(std::ptr::eq(
+            first.search_index(&name),
+            second.search_index(&name)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cache_key_rejects_bad_member_and_variant_segments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let (name, version) = demo();
+        let slot = CacheSlot::registry(name, version);
+        // Seed default docs so an unchecked `members/..` or `variants/..` would resolve to them.
+        let slot_dir = cache.slot_dir(&slot);
+        fs::create_dir_all(slot_dir.join("members")).unwrap();
+        fs::create_dir_all(slot_dir.join("variants")).unwrap();
+        write_atomic(&slot_dir.join("docs.json"), MINIMAL).unwrap();
+        assert!(cache.get_cached_slot(&slot, None, None).await.is_some());
+
+        for bad in ["..", "a/b", "", "/x"] {
+            for (member, variant, want) in
+                [(Some(bad), None, "member"), (None, Some(bad), "variant")]
+            {
+                let err = cache
+                    .get_or_load_slot::<CacheError, _, _>(&slot, member, variant, false, || async {
+                        Ok(MINIMAL.to_vec())
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, CacheError::InvalidPathSegment { kind, value: _ } if kind == want),
+                    "{want} `{bad}`: {err}"
+                );
+                assert!(
+                    cache
+                        .get_cached_slot(&slot, member, variant)
+                        .await
+                        .is_none(),
+                    "{want} `{bad}`"
+                );
+            }
+        }
     }
 }

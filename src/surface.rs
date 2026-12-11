@@ -1,6 +1,6 @@
 //! MCP surface metadata, structured output helpers, resources, and completions.
 
-use crate::cache::{CacheError, DocsCache};
+use crate::cache::{CacheSlot, CachedDocs, DocsCache, ReadableDocs};
 use crate::docs_rs::SourceError;
 use crate::domain::{CrateName, CrateVersion, ItemPath, VersionSpec};
 use crate::mcp::{GetItemParams, McpServer, ToolError};
@@ -112,6 +112,17 @@ pub struct StructuredResult<T> {
     pub data: T,
     /// Optional resource links appended for clients on protocol `2025-06-18`+.
     pub links: Vec<Resource>,
+}
+
+impl<T> StructuredResult<T> {
+    /// Creates a structured tool result with no resource links.
+    pub fn new(text: String, data: T) -> Self {
+        Self {
+            text,
+            data,
+            links: Vec::new(),
+        }
+    }
 }
 
 impl<T: Serialize> IntoCallToolResult for StructuredResult<T> {
@@ -265,6 +276,7 @@ impl CacheStatus {
     }
 }
 
+/// Source file path from a `rustdoc://` URI: non-empty and only normal components.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RelativeSourcePath {
     path: PathBuf,
@@ -392,6 +404,9 @@ pub(crate) async fn read_resource(
                 context_lines: None,
                 source: None,
                 member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
             };
             let md = server
                 .lookup_item(params)
@@ -443,12 +458,18 @@ pub(crate) async fn complete(
     let mut values: Vec<String> = match req.argument.name.as_str() {
         "crate" => {
             let p = prefix.to_ascii_lowercase();
-            let crates = blocking(move || scan_cache_sync(&root, None).crates).await?;
-            crates
-                .into_iter()
-                .map(|c| c.name)
-                .filter(|n| n.to_ascii_lowercase().starts_with(&p))
-                .collect()
+            blocking(move || {
+                sorted_subdirs(&root.join("crates"))
+                    .into_iter()
+                    .filter(|(name, path)| {
+                        name.parse::<CrateName>().is_ok()
+                            && name.to_ascii_lowercase().starts_with(&p)
+                            && !cached_versions_in(path).is_empty()
+                    })
+                    .map(|(name, _)| name)
+                    .collect()
+            })
+            .await?
         }
         "version" => match ctx("crate").and_then(|s| s.parse::<CrateName>().ok()) {
             Some(name) => {
@@ -486,28 +507,21 @@ async fn complete_item_paths(
     let Ok(spec) = raw_ver.map_or(Ok(VersionSpec::Latest), str::parse::<VersionSpec>) else {
         return Vec::new();
     };
-    let dir = cache.root().join("crates").join(name.as_str());
-    let Ok(Some(ver)) = blocking(move || {
-        let picked = spec.select(&cached_versions_in(&dir))?;
-        dir.join(picked.to_string())
-            .join("docs.json")
-            .is_file()
-            .then_some(picked)
-    })
-    .await
+    // Complete from the same version and docs that the item resource read loads.
+    let Ok(Some(ver)) = cache
+        .find_cached_version(&name, &spec, CachedDocs::Readable)
+        .await
     else {
         return Vec::new();
     };
-    let not_found = || async {
-        Err(CacheError::Io {
-            path: PathBuf::new(),
-            source: std::io::ErrorKind::NotFound.into(),
-        })
+    let slot = CacheSlot::registry(name, ver);
+    let dir = cache.slot_dir(&slot);
+    let variant = match blocking(move || ReadableDocs::in_dir(&dir)).await {
+        Ok(ReadableDocs::Automatic) => None,
+        Ok(ReadableDocs::Variant(key)) => Some(key),
+        Ok(ReadableDocs::Ambiguous(_) | ReadableDocs::Missing) | Err(_) => return Vec::new(),
     };
-    let Ok(krate) = cache
-        .get_or_load::<CacheError, _, _>(&name, &ver, not_found)
-        .await
-    else {
+    let Some(krate) = cache.get_cached_slot(&slot, None, variant.as_deref()).await else {
         return Vec::new();
     };
     let p = prefix.to_ascii_lowercase();
@@ -552,7 +566,11 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
             } => ErrorData::resource_not_found(err.to_string(), None),
             SourceError::HttpClientInit(_)
             | SourceError::HttpRequest { url: _, source: _ }
-            | SourceError::HttpStatus { url: _, status: _ } => internal_err(err),
+            | SourceError::HttpStatus { url: _, status: _ }
+            | SourceError::ResponseTooLarge {
+                url: _,
+                limit_bytes: _,
+            } => internal_err(err),
         },
         ToolError::Cache(_) => internal_err(err),
         ToolError::Search(_) => invalid_err(err),
@@ -649,31 +667,23 @@ pub(crate) fn scan_cache_sync(cache_root: &Path, allowed: Option<&HashSet<String
             raw_entries.push((name.clone(), ver, ver_dir));
         }
     }
-    for (_, url_dir) in sorted_subdirs(&cache_root.join("git")) {
-        for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+    let push_slot =
+        |raw_entries: &mut Vec<_>, default_name: &str, fallback_ver: String, slot_dir: PathBuf| {
             let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
             let name = meta
                 .as_ref()
                 .and_then(|m| m.crate_name.clone())
-                .unwrap_or_else(|| "git".into());
-            let ver = meta
-                .as_ref()
-                .and_then(|m| m.version.clone())
-                .unwrap_or(commit);
+                .unwrap_or_else(|| default_name.into());
+            let ver = meta.and_then(|m| m.version).unwrap_or(fallback_ver);
             raw_entries.push((name, ver, slot_dir));
+        };
+    for (_, url_dir) in sorted_subdirs(&cache_root.join("git")) {
+        for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+            push_slot(&mut raw_entries, "git", commit, slot_dir);
         }
     }
     for (hash, slot_dir) in sorted_subdirs(&cache_root.join("path")) {
-        let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
-        let name = meta
-            .as_ref()
-            .and_then(|m| m.crate_name.clone())
-            .unwrap_or_else(|| "path".into());
-        let ver = meta
-            .as_ref()
-            .and_then(|m| m.version.clone())
-            .unwrap_or(hash);
-        raw_entries.push((name, ver, slot_dir));
+        push_slot(&mut raw_entries, "path", hash, slot_dir);
     }
 
     raw_entries.retain(|(n, _, _)| allowed.is_none_or(|set| set.contains(n)));
@@ -745,7 +755,7 @@ fn scan_variants(base: &Path) -> Vec<CachedVariant> {
 
 fn cached_versions_in(crate_dir: &Path) -> Vec<Version> {
     let mut vers: Vec<Version> = dir_entries(crate_dir)
-        .filter(|e| e.path().join("docs.json").is_file() || e.path().join("source").is_dir())
+        .filter(|e| CachedDocs::Any.is_cached_in(&e.path()) || e.path().join("source").is_dir())
         .filter_map(|e| Version::parse(&e.file_name().into_string().ok()?).ok())
         .collect();
     vers.sort_by(|a, b| b.cmp(a));
@@ -878,11 +888,81 @@ mod tests {
             "rustdoc://serde/1.0.219/source/%2e%2e/Cargo.toml",
             "rustdoc://serde/1.0.219/source//etc/passwd",
             "rustdoc://serde/1.0.219/source/src%5Clib.rs",
+            "rustdoc://serde/1.0.219/source/",
+            "rustdoc://serde/1.0.219/source/%00",
+            "rustdoc://serde/1.0.219/source/.",
+            "rustdoc://serde/1.0.219/source/./src/lib.rs",
             "rustdoc://../escape/1.0.0/item/Foo",
         ] {
             assert!(
                 bad.parse::<ResourceUri>().is_err(),
                 "expected error for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn source_read_errors_map_to_error_codes_per_path() {
+        use rmcp::model::ErrorCode;
+        use std::io::{Error, ErrorKind};
+
+        // Tool errors keep every I/O failure internal.
+        let io = |kind| SourceReadError::Io {
+            path: PathBuf::from("src/lib.rs"),
+            source: Arc::new(Error::from(kind)),
+        };
+        for (err, code) in [
+            (
+                SourceReadError::UnsafeSpanPath {
+                    filename: "../x".into(),
+                },
+                ErrorCode::INVALID_PARAMS,
+            ),
+            (
+                SourceReadError::FileTooLarge {
+                    filename: "x".into(),
+                    limit_bytes: 1,
+                },
+                ErrorCode::INVALID_PARAMS,
+            ),
+            (SourceReadError::MissingSpan, ErrorCode::RESOURCE_NOT_FOUND),
+            (
+                SourceReadError::Unavailable {
+                    reason: "gone".into(),
+                },
+                ErrorCode::RESOURCE_NOT_FOUND,
+            ),
+            (io(ErrorKind::InvalidData), ErrorCode::INTERNAL_ERROR),
+            (io(ErrorKind::PermissionDenied), ErrorCode::INTERNAL_ERROR),
+        ] {
+            let label = err.to_string();
+            assert_eq!(
+                tool_to_resource_err(ToolError::SourceRead(err)).code,
+                code,
+                "{label}"
+            );
+        }
+
+        // Source resources split invalid UTF-8 from other I/O and never echo host paths.
+        let dir = tempfile::TempDir::new().unwrap();
+        let name: CrateName = "rdm-error-map-probe".parse().unwrap();
+        let version = CrateVersion::new("0.0.1".parse().unwrap());
+        let src = dir
+            .path()
+            .join("crates/rdm-error-map-probe/0.0.1/source/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("bad.rs"), [0xff, 0xfe]).unwrap();
+        for (rel, code) in [
+            ("src/bad.rs", ErrorCode::INVALID_PARAMS),
+            ("src/bad.rs/x", ErrorCode::INTERNAL_ERROR),
+            ("src/missing.rs", ErrorCode::RESOURCE_NOT_FOUND),
+        ] {
+            let err = load_source_sync(dir.path(), &name, &version, Path::new(rel)).unwrap_err();
+            assert_eq!(err.code, code, "{rel}: {}", err.message);
+            assert!(
+                !err.message.contains(&*dir.path().to_string_lossy()),
+                "{rel} leaked a host path: {}",
+                err.message
             );
         }
     }
@@ -940,5 +1020,51 @@ mod tests {
                 .and_then(|v| v.get("crates"))
                 .is_some()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crate_completion_lists_matching_crate_dirs_without_scanning_trees() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Duration;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        // Only `semver` passes every filter: `sem bad` is no crate name, `semverx` has no
+        // cached version, and `other` does not match the prefix.
+        for cached in ["semver", "sem bad", "other"] {
+            let docs = dir
+                .path()
+                .join("crates")
+                .join(cached)
+                .join("1.0.28/docs.json");
+            fs::create_dir_all(docs.parent().unwrap()).unwrap();
+            fs::write(docs, b"{}").unwrap();
+        }
+        fs::create_dir_all(dir.path().join("crates/semverx")).unwrap();
+        let ver_dir = dir.path().join("crates/semver/1.0.28");
+
+        // A FIFO at `source.json` blocks if completion invokes `scan_cache_sync`.
+        let fifo = ver_dir.join("source.json");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let cache = DocsCache::new(dir.path().to_path_buf(), crate::cache::DEFAULT_LRU_CAPACITY);
+        let req: CompleteRequestParams = serde_json::from_value(serde_json::json!({
+            "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+            "argument": { "name": "crate", "value": "sem" }
+        }))
+        .unwrap();
+
+        // A regression blocks on the FIFO forever; the timeout only turns that hang into a failure.
+        let outcome = tokio::time::timeout(Duration::from_secs(10), complete(&cache, req)).await;
+        if outcome.is_err() {
+            // Unblock the lingering reader before failing so the runtime can exit cleanly.
+            let _ = fs::OpenOptions::new().write(true).open(&fifo);
+            panic!("crate completion walked full cache tree instead of listing crate dirs only");
+        }
+        let res = outcome.unwrap().unwrap();
+        assert_eq!(res.completion.values, vec!["semver".to_owned()]);
     }
 }

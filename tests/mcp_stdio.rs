@@ -1,46 +1,24 @@
 //! End-to-end stdio MCP server and CLI `call` tests against offline fixtures,
 //! plus `#[ignore]` live docs.rs checks.
 
-use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
+mod common;
+
+use common::fixtures::{get_item_params, seed_semver};
+use common::stdio::{read_json_line, send_json};
+use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache};
 use rust_docs_mcp::docs_rs::{DocsRsClient, SourceError};
-use rust_docs_mcp::domain::{CrateName, CrateVersion};
-use rust_docs_mcp::mcp::{GetItemParams, McpServer, ToolError};
+use rust_docs_mcp::mcp::{McpServer, ToolError};
 use rust_docs_mcp::query::IncludeSection;
-use rust_docs_mcp::rustdoc;
 use rust_docs_mcp::surface::TOOL_SPECS;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::io::BufReader;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
-
-const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
-
-fn seed_semver_fixture(cache_root: &Path) {
-    let cache = DocsCache::new(cache_root.to_path_buf(), DEFAULT_LRU_CAPACITY);
-    let name: CrateName = "semver".parse().unwrap();
-    let version = CrateVersion::new("1.0.28".parse().unwrap());
-    let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
-    write_atomic(&cache.crate_json_path(&name, &version), &json_bytes).unwrap();
-}
-
-fn send_json(stdin: &mut impl std::io::Write, msg: &Value) {
-    let line = serde_json::to_string(msg).unwrap();
-    writeln!(stdin, "{line}").unwrap();
-    stdin.flush().unwrap();
-}
-
-fn read_json_line(reader: &mut impl std::io::BufRead) -> Value {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).unwrap();
-    assert!(n > 0, "unexpected EOF from MCP server stdout");
-    serde_json::from_str(&line).unwrap_or_else(|err| panic!("invalid JSON `{line}`: {err}"))
-}
 
 #[test]
 fn mcp_stdio_get_item_and_errors_against_fixture() {
     let cache_dir = TempDir::new().unwrap();
-    seed_semver_fixture(cache_dir.path());
+    seed_semver(cache_dir.path(), "1.0.28");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
         .arg("--cache-dir")
@@ -313,7 +291,7 @@ fn mcp_stdio_get_item_and_errors_against_fixture() {
 #[test]
 fn cli_call_get_item_works_offline_on_fixture() {
     let cache_dir = TempDir::new().unwrap();
-    seed_semver_fixture(cache_dir.path());
+    seed_semver(cache_dir.path(), "1.0.28");
 
     let output = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
         .arg("--cache-dir")
@@ -376,16 +354,7 @@ async fn live_docs_rs_get_item_serde_deserialize() {
     );
 
     let md = server
-        .lookup_item(GetItemParams {
-            crate_name: "serde".to_owned(),
-            version: None,
-            path: Some("serde::de::Deserialize".to_owned()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: None,
-            member: None,
-        })
+        .lookup_item(get_item_params("serde", "serde::de::Deserialize"))
         .await
         .unwrap();
 
@@ -394,19 +363,10 @@ async fn live_docs_rs_get_item_serde_deserialize() {
     assert!(md.contains("fn deserialize"));
 
     // Pre-2025-05-23 release should return a clear DocsRsUnavailable error.
-    let err = server
-        .lookup_item(GetItemParams {
-            crate_name: "serde".to_owned(),
-            version: Some("1.0.200".to_owned()),
-            path: Some("serde::de::Deserialize".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Signature]),
-            context_lines: None,
-            source: None,
-            member: None,
-        })
-        .await
-        .unwrap_err();
+    let mut old_params = get_item_params("serde", "serde::de::Deserialize");
+    old_params.version = Some("1.0.200".to_owned());
+    old_params.include = Some(vec![IncludeSection::Signature]);
+    let err = server.lookup_item(old_params).await.unwrap_err();
     assert!(matches!(
         err,
         ToolError::Source(SourceError::DocsRsUnavailable {

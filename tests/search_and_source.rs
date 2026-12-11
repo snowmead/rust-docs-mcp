@@ -1,23 +1,29 @@
 //! Offline tests for `search_items`, warm search latency, batch/ID `get_item`,
 //! and safe cached/registry source reading.
 
+mod common;
+
+use common::crate_archive::{crate_archive, sha256_hex};
+use common::fixtures::{SEMVER_V61, get_item_params};
+use common::mock_http::{MockHttp, response};
 use rmcp::handler::server::wrapper::Parameters;
-use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
-use rust_docs_mcp::docs_rs::DocsRsClient;
-use rust_docs_mcp::domain::{CrateName, CrateVersion};
-use rust_docs_mcp::mcp::{GetItemParams, MAX_BATCH_ITEMS, McpServer, ToolError};
-use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector, resolve_selector_all};
+use rust_docs_mcp::cache::{CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
+use rust_docs_mcp::cache_tools::SourceParam;
+use rust_docs_mcp::docs_rs::{DocsRsClient, Endpoints, SourceError};
+use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
+use rust_docs_mcp::mcp::{MAX_BATCH_ITEMS, McpServer, ToolError};
+use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector_all};
 use rust_docs_mcp::rustdoc::{self, Span};
 use rust_docs_mcp::search::{
     DEFAULT_SEARCH_LIMIT, ItemKindFilter, SearchError, SearchIndex, SearchItemsParams, SearchMode,
     SearchQuery, format_results,
 };
 use rust_docs_mcp::source::{self, SourceReadError};
+use rust_docs_mcp::sources;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
-
-const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
 
 fn semver_crate() -> (Arc<rustdoc::Crate>, CrateName, CrateVersion) {
     let krate = Arc::new(rustdoc::parse_bytes(SEMVER_V61).unwrap());
@@ -254,14 +260,14 @@ fn lookup_by_id_and_struct_field_resolves_canonical_paths() {
 
     // Inherent method ID (`151` = `VersionReq::parse`) not present in `krate.paths`.
     let method_sel: ItemSelector = "#151".parse().unwrap();
-    let resolved_method = resolve_selector(&krate, &name, &version, &method_sel).unwrap();
-    assert_eq!(resolved_method.path, "semver::VersionReq::parse");
+    let resolved_method = resolve_selector_all(&krate, &name, &version, &method_sel, None).unwrap();
+    assert_eq!(resolved_method[0].path, "semver::VersionReq::parse");
 
     // Struct field path lookup (`semver::Version::major`).
     let field_sel: ItemSelector = "semver::Version::major".parse().unwrap();
-    let resolved_field = resolve_selector(&krate, &name, &version, &field_sel).unwrap();
-    assert_eq!(resolved_field.item.name.as_deref(), Some("major"));
-    assert_eq!(resolved_field.item.kind_tag(), "field");
+    let resolved_field = resolve_selector_all(&krate, &name, &version, &field_sel, None).unwrap();
+    assert_eq!(resolved_field[0].item.name.as_deref(), Some("major"));
+    assert_eq!(resolved_field[0].item.kind_tag(), "field");
 }
 
 #[test]
@@ -311,13 +317,15 @@ fn id_lookup_reuses_public_reexport_path_and_deterministic_owner_fallback() {
     // Deterministic owner fallback for blanket/trait impl items shared across owners (`#25` in semver).
     let (semver_krate, semver_name, semver_ver) = semver_crate();
     let id_sel: ItemSelector = "#25".parse().unwrap();
-    let first_path = resolve_selector(&semver_krate, &semver_name, &semver_ver, &id_sel)
+    let first_path = resolve_selector_all(&semver_krate, &semver_name, &semver_ver, &id_sel, None)
         .unwrap()
+        .remove(0)
         .path;
     for _ in 0..8 {
         let reparsed = rustdoc::parse_bytes(SEMVER_V61).unwrap();
-        let next_path = resolve_selector(&reparsed, &semver_name, &semver_ver, &id_sel)
+        let next_path = resolve_selector_all(&reparsed, &semver_name, &semver_ver, &id_sel, None)
             .unwrap()
+            .remove(0)
             .path;
         assert_eq!(next_path, first_path);
     }
@@ -402,20 +410,33 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
     )
     .unwrap();
 
-    let missing_cache = dir.path().join("no_cached_source");
-    let found = source::find_source_root(&missing_cache, Some(&cargo_home), &name, &version);
-    assert_eq!(found.as_deref(), Some(reg_crate.as_path()));
+    assert_eq!(
+        sources::find_cargo_registry_source_in(&cargo_home, &name, &version).as_deref(),
+        Some(reg_crate.as_path())
+    );
 
-    // Cached source directory takes precedence over Cargo registry.
+    // Candidate roots put the cached slot `source/` directory first.
+    let roots = source::candidate_source_roots(dir.path(), &name, &version);
+    assert_eq!(roots[0], dir.path().join("crates/semver/1.0.28/source"));
+
+    // A missing cached root falls back to the registry; a cached copy takes precedence.
     let cached_src = dir.path().join("cached_source");
-    fs::create_dir_all(&cached_src).unwrap();
-    let found_cached = source::find_source_root(&cached_src, Some(&cargo_home), &name, &version);
-    assert_eq!(found_cached.as_deref(), Some(cached_src.as_path()));
+    fs::create_dir_all(cached_src.join("src")).unwrap();
+    fs::write(cached_src.join("src/lib.rs"), "cached\n").unwrap();
+    let read_lib = |roots: &[PathBuf]| {
+        source::read_source_file(roots, Path::new("src/lib.rs"), &name, &version).unwrap()
+    };
+    assert!(
+        read_lib(&[dir.path().join("no_cached_source"), reg_crate.clone()]).starts_with("line1")
+    );
+    assert_eq!(read_lib(&[cached_src, reg_crate.clone()]), "cached\n");
 
     // Valid span read with 1 context line.
     let span: Span =
         serde_json::from_str(r#"{"filename":"src/lib.rs","begin":[4,1],"end":[6,2]}"#).unwrap();
-    let md = source::read_item_source(Some(&reg_crate), Some(&span), &name, &version, 1).unwrap();
+    let md = source::SourceReader::new(vec![reg_crate.clone()], name.clone(), version.clone())
+        .read_span(Some(&span), 1)
+        .unwrap();
     assert!(md.contains("## Source (`src/lib.rs:4-6`)"), "got:\n{md}");
     assert!(md.contains("3 | line3"), "got:\n{md}");
     assert!(md.contains("4 | pub struct Version {"), "got:\n{md}");
@@ -432,7 +453,8 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
     let huge_span: Span =
         serde_json::from_str(r#"{"filename":"src/huge.rs","begin":[1,1],"end":[1,2]}"#).unwrap();
     assert!(matches!(
-        source::read_item_source(Some(&reg_crate), Some(&huge_span), &name, &version, 0),
+        source::SourceReader::new(vec![reg_crate.clone()], name.clone(), version.clone())
+            .read_span(Some(&huge_span), 0),
         Err(SourceReadError::FileTooLarge {
             filename: _,
             limit_bytes: _
@@ -463,7 +485,8 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
         .unwrap();
         assert!(
             matches!(
-                source::read_item_source(Some(&reg_crate), Some(&bad_span), &name, &version, 1),
+                source::SourceReader::new(vec![reg_crate.clone()], name.clone(), version.clone())
+                    .read_span(Some(&bad_span), 1),
                 Err(SourceReadError::UnsafeSpanPath { filename: _ })
             ),
             "expected UnsafeSpanPath for `{bad}`"
@@ -480,10 +503,41 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
             serde_json::from_str(r#"{"filename":"src/escape.rs","begin":[1,1],"end":[1,2]}"#)
                 .unwrap();
         assert!(matches!(
-            source::read_item_source(Some(&reg_crate), Some(&link_span), &name, &version, 0),
+            source::SourceReader::new(vec![reg_crate], name, version)
+                .read_span(Some(&link_span), 0),
             Err(SourceReadError::UnsafeSpanPath { filename: _ })
         ));
     }
+}
+
+#[test]
+fn source_reader_caches_failed_reads_as_unavailable() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/invalid_utf8.rs"), [0xff, 0xfe]).unwrap();
+    let mut reader = source::SourceReader::new(
+        vec![dir.path().to_path_buf()],
+        "demo".parse().unwrap(),
+        CrateVersion::new("0.1.0".parse().unwrap()),
+    );
+    for file in ["src/invalid_utf8.rs", "src/missing.rs"] {
+        let span: Span = serde_json::from_value(serde_json::json!({
+            "filename": file,
+            "begin": [1, 1],
+            "end": [1, 2]
+        }))
+        .unwrap();
+        let first = reader.read_span(Some(&span), 0);
+        assert!(
+            matches!(first, Err(SourceReadError::Unavailable { reason: _ })),
+            "{file}: {first:?}"
+        );
+        // The failure is cached for the batch, so a now-readable file is not re-read.
+        fs::write(dir.path().join(file), "pub fn readable() {}\n").unwrap();
+        let second = reader.read_span(Some(&span), 0);
+        assert_eq!(format!("{second:?}"), format!("{first:?}"));
+    }
+    assert_eq!(reader.disk_reads(), 0);
 }
 
 #[tokio::test]
@@ -505,19 +559,11 @@ async fn get_item_source_inclusion_and_target_validation() {
     fs::write(&src_file, lines.join("\n")).unwrap();
 
     let server = McpServer::new(cache, DocsRsClient::new().unwrap());
-    let md = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Signature, IncludeSection::Source]),
-            context_lines: Some(2),
-            source: None,
-            member: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("semver", "75");
+    p.version = Some("1.0.28".to_owned());
+    p.include = Some(vec![IncludeSection::Signature, IncludeSection::Source]);
+    p.context_lines = Some(2);
+    let md = server.lookup_item(p).await.unwrap();
     assert!(md.contains("pub struct Version"), "got:\n{md}");
     assert!(
         md.contains("## Source (`src/lib.rs:158-164`)"),
@@ -528,88 +574,49 @@ async fn get_item_source_inclusion_and_target_validation() {
     assert!(md.contains("166 | // line 166"), "got:\n{md}");
 
     // Specifying both `path` and `items`, or neither, fails cleanly.
-    let both_err = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: Some("semver::Version".to_owned()),
-            items: Some(vec!["semver::Op".to_owned()]),
-            include: None,
-            context_lines: None,
-            source: None,
-            member: None,
-        })
-        .await
-        .unwrap_err();
+    let mut p = get_item_params("semver", "semver::Version");
+    p.version = Some("1.0.28".to_owned());
+    p.items = Some(vec!["semver::Op".to_owned()]);
+    let both_err = server.lookup_item(p).await.unwrap_err();
     assert!(matches!(both_err, ToolError::Query(_)));
 
-    let empty_err = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: None,
-            items: Some(Vec::new()),
-            include: None,
-            context_lines: None,
-            source: None,
-            member: None,
-        })
-        .await
-        .unwrap_err();
+    let mut p = get_item_params("semver", "");
+    p.version = Some("1.0.28".to_owned());
+    p.path = None;
+    p.items = Some(Vec::new());
+    let empty_err = server.lookup_item(p).await.unwrap_err();
     assert!(matches!(empty_err, ToolError::Query(_)));
 
     // Malformed entry inside a batch fails only that entry instead of aborting the batch.
-    let partial = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: None,
-            items: Some(vec![
-                "semver::Version".to_owned(),
-                "a::::b".to_owned(),
-                "semver::Op".to_owned(),
-            ]),
-            include: Some(vec![IncludeSection::Signature]),
-            context_lines: None,
-            source: None,
-            member: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("semver", "");
+    p.version = Some("1.0.28".to_owned());
+    p.path = None;
+    p.items = Some(vec![
+        "semver::Version".to_owned(),
+        "a::::b".to_owned(),
+        "semver::Op".to_owned(),
+    ]);
+    p.include = Some(vec![IncludeSection::Signature]);
+    let partial = server.lookup_item(p).await.unwrap();
     assert!(partial.contains("pub struct Version"), "got:\n{partial}");
     assert!(partial.contains("# a::::b\n\n*Error:"), "got:\n{partial}");
     assert!(partial.contains("pub enum Op"), "got:\n{partial}");
 
     // Batch size cap rejects requests exceeding MAX_BATCH_ITEMS.
-    let too_many = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: None,
-            items: Some(vec!["semver::Version".to_owned(); MAX_BATCH_ITEMS + 1]),
-            include: Some(vec![IncludeSection::Signature]),
-            context_lines: None,
-            source: None,
-            member: None,
-        })
-        .await
-        .unwrap_err();
+    let mut p = get_item_params("semver", "");
+    p.version = Some("1.0.28".to_owned());
+    p.path = None;
+    p.items = Some(vec!["semver::Version".to_owned(); MAX_BATCH_ITEMS + 1]);
+    p.include = Some(vec![IncludeSection::Signature]);
+    let too_many = server.lookup_item(p).await.unwrap_err();
     assert!(matches!(too_many, ToolError::Query(_)));
 
     // context_lines is capped at MAX_CONTEXT_LINES even if caller requests 10_000.
-    let capped_src = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Source]),
-            context_lines: Some(10_000),
-            source: None,
-            member: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("semver", "75");
+    p.version = Some("1.0.28".to_owned());
+    p.include = Some(vec![IncludeSection::Source]);
+    p.context_lines = Some(10_000);
+    let capped_src = server.lookup_item(p).await.unwrap();
     // Span starts at line 158; MAX_CONTEXT_LINES=50 caps start at line 108, not line 1.
     assert!(
         capped_src.contains("108 | // line 108"),
@@ -639,9 +646,265 @@ async fn live_docs_rs_search_items_auto_caches_on_first_use() {
             kind: None,
             path: None,
             limit: Some(5),
+            source: None,
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         }))
         .await
         .unwrap();
     assert!(out.text.contains("itoa::Buffer"), "got:\n{}", out.text);
     assert!(out.data.hits.iter().any(|h| h.path == "itoa::Buffer"));
+}
+
+#[tokio::test]
+async fn get_item_include_source_uses_git_and_path_slot_roots() {
+    let cache_dir = TempDir::new().unwrap();
+    let local_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
+
+    let make_src = |marker: &str| {
+        let mut lines: Vec<String> = (1..=180).map(|n| format!("// line {n}")).collect();
+        lines[157] = format!("pub struct Version {{ /* {marker} */");
+        lines[163] = "}".to_owned();
+        lines.join("\n")
+    };
+
+    // Decoy registry copy with the same crate name + version must NOT be served for path/git.
+    let name: CrateName = "semver".parse().unwrap();
+    let version = CrateVersion::new("1.0.28".parse().unwrap());
+    let reg_src = cache
+        .crate_json_path(&name, &version)
+        .with_file_name("source")
+        .join("src/lib.rs");
+    write_atomic(&reg_src, make_src("WRONG_REGISTRY_SOURCE").as_bytes()).unwrap();
+
+    // 1. Seed Path slot pointing to `local_dir`.
+    let canon_local = fs::canonicalize(local_dir.path()).unwrap();
+    write_atomic(
+        &canon_local.join("src/lib.rs"),
+        make_src("PATH_SOURCE_MARKER").as_bytes(),
+    )
+    .unwrap();
+    let path_slot = CacheSlot::path(&canon_local);
+    let path_slot_dir = cache.slot_dir(&path_slot);
+    write_atomic(&path_slot_dir.join("docs.json"), &json_bytes).unwrap();
+    write_atomic(
+        &path_slot_dir.join("source.json"),
+        serde_json::json!({
+            "crate_name": "semver",
+            "version": "1.0.28",
+            "origin": { "kind": "local_path", "path": canon_local },
+            "source_path": canon_local,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    // 2. Seed Git slot with its own `source/src/lib.rs`.
+    let git_url = "https://github.com/example/semver.git";
+    let git_slot = CacheSlot::git(git_url, "abcdef012345".to_owned());
+    let git_slot_dir = cache.slot_dir(&git_slot);
+    write_atomic(&git_slot_dir.join("docs.json"), &json_bytes).unwrap();
+    write_atomic(
+        &git_slot_dir.join("source/src/lib.rs"),
+        make_src("GIT_SOURCE_MARKER").as_bytes(),
+    )
+    .unwrap();
+    write_atomic(
+        &git_slot_dir.join("source.json"),
+        serde_json::json!({
+            "crate_name": "semver",
+            "version": "1.0.28",
+            "origin": { "kind": "git", "url": git_url, "reference": "rev:abcdef012345", "commit": "abcdef012345" },
+            "source_path": git_slot_dir.join("source"),
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let server = McpServer::new(cache, DocsRsClient::new().unwrap());
+
+    let mut p = get_item_params("semver", "75");
+    p.include = Some(vec![IncludeSection::Source]);
+    p.context_lines = Some(0);
+    p.source = Some(SourceParam::Path {
+        path: canon_local.display().to_string(),
+        crate_name: None,
+    });
+    let path_md = server.lookup_item(p).await.unwrap();
+    assert!(path_md.contains("PATH_SOURCE_MARKER"), "got:\n{path_md}");
+    assert!(
+        !path_md.contains("WRONG_REGISTRY_SOURCE"),
+        "got:\n{path_md}"
+    );
+
+    let mut p = get_item_params("semver", "75");
+    p.include = Some(vec![IncludeSection::Source]);
+    p.context_lines = Some(0);
+    p.source = Some(SourceParam::Git {
+        url: git_url.to_owned(),
+        branch: None,
+        tag: None,
+        rev: Some("abcdef012345".to_owned()),
+        crate_name: None,
+    });
+    let git_md = server.lookup_item(p).await.unwrap();
+    assert!(git_md.contains("GIT_SOURCE_MARKER"), "got:\n{git_md}");
+    assert!(!git_md.contains("WRONG_REGISTRY_SOURCE"), "got:\n{git_md}");
+}
+
+#[tokio::test]
+async fn get_item_include_source_fetches_missing_registry_crate_archive() {
+    // Source text whose `src/lib.rs` covers `Version`'s span (158..164).
+    let lib_rs = |marker: &str| {
+        let mut lines: Vec<String> = (1..=180).map(|n| format!("// line {n}")).collect();
+        lines[157] = format!("pub struct Version {{ /* {marker} */");
+        lines[163] = "}".to_owned();
+        lines.join("\n")
+    };
+    let archive = crate_archive(
+        "pkg-0.1.0",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", &lib_rs("FETCHED_CRATE_ARCHIVE")),
+        ],
+    );
+    let cksum = sha256_hex(&archive);
+    let zero_cksum = "0".repeat(64);
+    let served_zero_cksum = zero_cksum.clone();
+
+    // `src-ok` and `src-local` serve a matching archive, `src-bad` a checksum mismatch, and
+    // `src-down` HTTP 500.
+    let server = MockHttp::start(move |path| {
+        let index = |sum: &str| {
+            let line = format!(r#"{{"name":"pkg","vers":"0.1.0","cksum":"{sum}","yanked":false}}"#);
+            response("200 OK", line.as_bytes())
+        };
+        match path.rsplit('/').next().unwrap_or_default() {
+            "src-ok" | "src-local" | "src-down" => index(&cksum),
+            "src-bad" => index(&served_zero_cksum),
+            "src-ok-0.1.0.crate" | "src-local-0.1.0.crate" | "src-bad-0.1.0.crate" => {
+                response("200 OK", &archive)
+            }
+            _ => response("500 Internal Server Error", b""),
+        }
+    });
+
+    let cache_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let version = CrateVersion::new("0.1.0".parse().unwrap());
+    let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
+    let source_manifest = |name: &str| {
+        let name: CrateName = name.parse().unwrap();
+        write_atomic(&cache.crate_json_path(&name, &version), &json_bytes).unwrap();
+        cache
+            .crate_json_path(&name, &version)
+            .with_file_name("source")
+            .join("Cargo.toml")
+    };
+    let ok_manifest = source_manifest("src-ok");
+    let bad_manifest = source_manifest("src-bad");
+    let down_manifest = source_manifest("src-down");
+    // `src-local` already has a cached source root, without a manifest.
+    let local_lib = source_manifest("src-local")
+        .with_file_name("src")
+        .join("lib.rs");
+    write_atomic(&local_lib, lib_rs("CACHED_SOURCE").as_bytes()).unwrap();
+
+    let docs_rs = DocsRsClient::with_endpoints(Endpoints {
+        index: server.url(),
+        docs: server.url(),
+        archive: server.url(),
+    })
+    .unwrap();
+    let server = McpServer::new(cache, docs_rs);
+    let get_source = |crate_name: &str| {
+        let mut p = get_item_params(crate_name, "75");
+        p.version = Some("0.1.0".to_owned());
+        p.include = Some(vec![IncludeSection::Signature, IncludeSection::Source]);
+        p.context_lines = Some(0);
+        server.lookup_item(p)
+    };
+
+    let ok_md = get_source("src-ok").await.unwrap();
+    assert!(ok_md.contains("FETCHED_CRATE_ARCHIVE"), "got:\n{ok_md}");
+    assert!(ok_manifest.is_file());
+
+    let local_md = get_source("src-local").await.unwrap();
+    assert!(local_md.contains("CACHED_SOURCE"), "got:\n{local_md}");
+
+    // A failed fetch keeps the signature and says why the source is missing.
+    for (crate_name, manifest, cause) in [
+        ("src-bad", &bad_manifest, zero_cksum.as_str()),
+        ("src-down", &down_manifest, "HTTP 500"),
+    ] {
+        let md = get_source(crate_name).await.unwrap();
+        assert!(md.contains("pub struct Version"), "got:\n{md}");
+        assert!(md.contains(cause), "got:\n{md}");
+        assert!(md.contains("cache_crate"), "got:\n{md}");
+        assert!(!md.contains("FETCHED_CRATE_ARCHIVE"), "got:\n{md}");
+        assert!(
+            !manifest.exists(),
+            "{crate_name} source must not be extracted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn docs_rs_client_caps_rustdoc_and_index_response_bodies() {
+    let server = MockHttp::start(|path| {
+        if path.ends_with("/json") {
+            // Announces one byte more than the 512 MiB rustdoc JSON cap.
+            b"HTTP/1.1 200 OK\r\nContent-Length: 536870913\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            // Streams one byte more than the 32 MiB index cap, with no `Content-Length`.
+            let mut out = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+            out.resize(out.len() + 32 * 1024 * 1024 + 1, b'x');
+            out
+        }
+    });
+    let client = DocsRsClient::with_endpoints(Endpoints {
+        index: server.url(),
+        docs: server.url(),
+        archive: server.url(),
+    })
+    .unwrap();
+    let name: CrateName = "capped".parse().unwrap();
+
+    let docs_err = client
+        .fetch_rustdoc_json(&name, &CrateVersion::new("1.0.0".parse().unwrap()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            docs_err,
+            SourceError::ResponseTooLarge {
+                url: _,
+                limit_bytes: 536_870_912
+            }
+        ),
+        "got: {docs_err:?}"
+    );
+    let index_err = client
+        .resolve_version(&name, &VersionSpec::Latest)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            index_err,
+            SourceError::ResponseTooLarge {
+                url: _,
+                limit_bytes: 33_554_432
+            }
+        ),
+        "got: {index_err:?}"
+    );
 }

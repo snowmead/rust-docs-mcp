@@ -15,8 +15,6 @@ use rmcp::service::serve_directly;
 use rmcp::transport::OneshotTransport;
 use semver::Version;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -410,7 +408,7 @@ pub fn verify_sha256(checksums_text: &str, asset: &str, bytes: &[u8]) -> Result<
         .ok_or_else(|| CliError::MissingChecksum {
             asset: asset.to_owned(),
         })?;
-    let actual = sha256_hex(bytes);
+    let actual = cache::short_sha256_hex(bytes, 32);
     if actual != expected {
         return Err(CliError::ChecksumMismatch {
             asset: asset.to_owned(),
@@ -630,21 +628,18 @@ pub async fn run_update_with_options(
     }
     let asset = release_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
     let https_only = options.transport == TransportSecurity::HttpsOnly;
-    let no_redirect_client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .https_only(https_only)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(options.timeouts.connect)
-        .read_timeout(options.timeouts.read)
-        .timeout(options.timeouts.total)
-        .build()?;
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .https_only(https_only)
-        .connect_timeout(options.timeouts.connect)
-        .read_timeout(options.timeouts.read)
-        .timeout(options.timeouts.total)
-        .build()?;
+    let build_client = |redirect| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .https_only(https_only)
+            .redirect(redirect)
+            .connect_timeout(options.timeouts.connect)
+            .read_timeout(options.timeouts.read)
+            .timeout(options.timeouts.total)
+            .build()
+    };
+    let no_redirect_client = build_client(reqwest::redirect::Policy::none())?;
+    let client = build_client(reqwest::redirect::Policy::default())?;
     let (base, resolved_tag) =
         resolve_release_base(&no_redirect_client, options.release_url, options.version).await?;
 
@@ -690,31 +685,22 @@ fn verify_binary_attestation(
         AttestationPolicy::ExplicitGh(path) => path.as_path(),
         AttestationPolicy::SkipMissingGh => return Ok(AttestationStatus::SkippedGhMissing),
     };
-    let help_out = match std::process::Command::new(gh_program)
-        .args(["attestation", "--help"])
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AttestationStatus::SkippedGhMissing);
+    let gh = |args: &[&str]| -> Result<Option<std::process::ExitStatus>, CliError> {
+        match std::process::Command::new(gh_program).args(args).output() {
+            Ok(out) => Ok(Some(out.status)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_err(gh_program)(err)),
         }
-        Err(err) => return Err(io_err(gh_program)(err)),
     };
-    if !help_out.status.success() {
-        return Ok(AttestationStatus::SkippedGhUnsupported);
+    match gh(&["attestation", "--help"])? {
+        None => return Ok(AttestationStatus::SkippedGhMissing),
+        Some(s) if !s.success() => return Ok(AttestationStatus::SkippedGhUnsupported),
+        Some(_) => {}
     }
-    let auth_out = match std::process::Command::new(gh_program)
-        .args(["auth", "status"])
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(AttestationStatus::SkippedGhMissing);
-        }
-        Err(err) => return Err(io_err(gh_program)(err)),
-    };
-    if !auth_out.status.success() {
-        return Ok(AttestationStatus::SkippedGhUnauthenticated);
+    match gh(&["auth", "status"])? {
+        None => return Ok(AttestationStatus::SkippedGhMissing),
+        Some(s) if !s.success() => return Ok(AttestationStatus::SkippedGhUnauthenticated),
+        Some(_) => {}
     }
 
     let mut tmp = NamedTempFile::new().map_err(io_err(Path::new("attestation_temp")))?;
@@ -837,14 +823,6 @@ pub fn install_self_to_dir(target_dir: &Path, force: bool) -> Result<PathBuf, Cl
     let bytes = std::fs::read(&current).map_err(io_err(&current))?;
     replace_binary_atomic(&dest, &bytes)?;
     Ok(dest)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
 }
 
 fn replace_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), CliError> {

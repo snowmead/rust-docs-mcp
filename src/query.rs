@@ -7,7 +7,7 @@ use crate::rustdoc::{
     Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, FunctionHeader,
     FunctionSignature, GenericArg, GenericArgs, GenericBound, GenericParam, GenericParamKind,
     Generics, Item, ItemId, ItemKind, LOCAL_CRATE_ID, Lenient, MacroKind, Module, Path,
-    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, VariantKind, Visibility,
+    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, Use, VariantKind, Visibility,
     WherePredicate,
 };
 use rmcp::schemars;
@@ -80,7 +80,7 @@ impl fmt::Display for ItemSelector {
 #[derive(Debug, Error)]
 pub enum QueryError {
     /// No item in the crate matched the requested path or ID.
-    #[error("item `{selector}` not found in crate `{crate_name}` {version}")]
+    #[error("item `{selector}` not found in crate `{crate_name}` {version}{reexports}")]
     ItemNotFound {
         /// Requested crate name.
         crate_name: CrateName,
@@ -88,6 +88,8 @@ pub enum QueryError {
         version: CrateVersion,
         /// Requested item path or ID.
         selector: ItemSelector,
+        /// Where to look next.
+        reexports: Reexports,
     },
     /// Caller provided neither `path` nor `items`, both at once, or an empty `items` list.
     #[error("{reason}")]
@@ -95,6 +97,96 @@ pub enum QueryError {
         /// Explanation of the invalid target selection.
         reason: &'static str,
     },
+}
+
+/// Paths in other crates that a failed lookup may have run into through a re-export.
+///
+/// Rustdoc JSON does not inline another crate's items, so a failed path lookup names the
+/// re-exports that may hold the item, and it always points at `search_items`.
+#[derive(Debug, Default)]
+pub struct Reexports {
+    sources: Vec<String>,
+}
+
+impl Reexports {
+    /// Collects the re-exports of other crates at the point where `segments` stops resolving:
+    /// a re-exported module on the path (`pub use other::stream`), or the glob re-exports
+    /// (`pub use other::*`) of the last module reached.
+    ///
+    /// A path that stops inside a type or other local item gets none: its members are local.
+    fn nearest(krate: &Crate, segments: &[String]) -> Self {
+        let Some(mut current) = krate.index.get(&krate.root) else {
+            return Self::default();
+        };
+        // Rustdoc lists another crate's item in `paths` under that crate's id, with the path
+        // that names the crate (`use self::field::Value` does not). A target in neither
+        // `index` nor `paths` is a stripped local item, not another crate.
+        let external = |import: &Use| {
+            import
+                .id
+                .and_then(|id| krate.paths.get(&id))
+                .filter(|summary| summary.crate_id != LOCAL_CRATE_ID && !summary.path.is_empty())
+                .map(|summary| summary.path.join("::"))
+        };
+        for seg in segments.iter().skip(1) {
+            // `find_module_child` yields a `use` item when its target is not in `index`.
+            if let ItemKind::Use(import) = &current.inner {
+                return Self {
+                    sources: external(import).into_iter().collect(),
+                };
+            }
+            let ItemKind::Module(module) = &current.inner else {
+                break;
+            };
+            let mut visited = HashSet::from([current.id]);
+            if let Some(child) = find_module_child(krate, module, seg, &mut visited) {
+                current = child;
+                continue;
+            }
+            let sources = module
+                .items
+                .iter()
+                .filter_map(|id| krate.index.get(id))
+                .filter_map(|item| {
+                    if let ItemKind::Use(import) = &item.inner
+                        && import.is_glob
+                    {
+                        external(import)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            return Self { sources };
+        }
+        Self::default()
+    }
+}
+
+impl fmt::Display for Reexports {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.sources.is_empty() {
+            return f.write_str("; use `search_items` to find its path");
+        }
+        let globs: Vec<String> = self.sources.iter().map(|s| format!("`{s}::*`")).collect();
+        let globs = globs.join(", ");
+        let std_only = self
+            .sources
+            .iter()
+            .all(|s| matches!(s.split("::").next(), Some("std" | "core" | "alloc")));
+        if std_only {
+            return write!(
+                f,
+                "; this path re-exports {globs} from the standard library, \
+                 which this server does not serve"
+            );
+        }
+        write!(
+            f,
+            "; this path re-exports {globs} from another crate, where the item may be \
+             documented; otherwise use `search_items` to find its path"
+        )
+    }
 }
 
 /// Resolved item reference alongside its canonical display path.
@@ -131,6 +223,7 @@ pub fn resolve_selector_all<'a>(
                     crate_name: crate_name.clone(),
                     version: version.clone(),
                     selector: ItemSelector::Id(*id),
+                    reexports: Reexports::default(),
                 })?;
             let path = id_paths
                 .and_then(|paths| paths.get(id).cloned())
@@ -139,21 +232,6 @@ pub fn resolve_selector_all<'a>(
         }
         ItemSelector::Path(path) => resolve_item_all(krate, crate_name, version, path),
     }
-}
-
-/// Resolves either a Rust [`ItemPath`] or a numeric [`ItemId`] inside `krate`.
-///
-/// # Errors
-///
-/// Returns [`QueryError::ItemNotFound`] if no item matches.
-pub fn resolve_selector<'a>(
-    krate: &'a Crate,
-    crate_name: &CrateName,
-    version: &CrateVersion,
-    selector: &ItemSelector,
-) -> Result<ResolvedItem<'a>, QueryError> {
-    resolve_selector_all(krate, crate_name, version, selector, None)
-        .map(|mut items| items.remove(0))
 }
 
 /// Resolves `item_path` inside `krate`, returning all matching items when a type
@@ -201,6 +279,7 @@ pub fn resolve_item_all<'a>(
         crate_name: crate_name.clone(),
         version: version.clone(),
         selector: ItemSelector::Path(item_path.clone()),
+        reexports: Reexports::nearest(krate, &candidate),
     })
 }
 
@@ -434,9 +513,6 @@ fn canonical_path_for_id(
     item: &Item,
     id_paths: Option<&HashMap<ItemId, String>>,
 ) -> String {
-    if let Some(public_path) = id_paths.and_then(|paths| paths.get(&item.id)) {
-        return public_path.clone();
-    }
     if let Some(summary) = krate.paths.get(&item.id)
         && !summary.path.is_empty()
     {
@@ -910,7 +986,7 @@ fn format_fn_param(param: &FnParam) -> String {
     format!("{}: {}", param.name, format_type(&param.ty))
 }
 
-fn format_visibility(vis: &Lenient<Visibility>) -> String {
+pub(crate) fn format_visibility(vis: &Lenient<Visibility>) -> String {
     match vis {
         Lenient::Known(Visibility::Public) => "pub ".to_owned(),
         Lenient::Known(Visibility::Crate) => "pub(crate) ".to_owned(),

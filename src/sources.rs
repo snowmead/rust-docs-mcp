@@ -1,7 +1,9 @@
 //! Unified crate source loading (`Registry`, `Git`, `Path`), safe `.crate` extraction,
 //! `git` CLI cloning, local nightly `cargo rustdoc` builds, and feature variants.
 
-use crate::cache::{CacheError, CacheSlot, DocsCache, io_err, short_sha256_hex, write_atomic};
+use crate::cache::{
+    CacheError, CacheSlot, CachedDocs, DocsCache, io_err, short_sha256_hex, write_atomic,
+};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use core::mem::DropGuard;
@@ -39,12 +41,20 @@ const RUSTDOC_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_FINGERPRINT_FILES: usize = 50_000;
 const MAX_FINGERPRINT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FINGERPRINT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+/// Shortest hex prefix of a cache slot name that may select a cached Git commit.
+const MIN_REV_PREFIX_LEN: usize = 4;
 const LIB_KINDS: &[&str] = &["lib", "proc-macro", "rlib", "dylib", "cdylib", "staticlib"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceFingerprint {
+    full: String,
+    without_lock: String,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum CacheFreshness<'a> {
     Immutable,
-    Fingerprint(&'a str),
+    Fingerprint(&'a SourceFingerprint),
     AlwaysRebuild,
 }
 
@@ -429,6 +439,9 @@ pub enum SourceOrigin {
         reference: String,
         /// Short commit hash.
         commit: String,
+        /// Full commit object id; absent in `source.json` files written before it was recorded.
+        #[serde(default)]
+        full_commit: Option<String>,
     },
     /// Local path read in place.
     LocalPath {
@@ -447,6 +460,7 @@ impl fmt::Display for SourceOrigin {
                 url: _,
                 reference,
                 commit,
+                full_commit: _,
             } => write!(f, "git ({reference} @ {commit})"),
             Self::LocalPath { path } => write!(f, "path ({})", path.display()),
         }
@@ -693,7 +707,7 @@ async fn load_inner(
                 find_cargo_registry_source(name, &ver)
             {
                 let tmp = tempfile::tempdir().map_err(io_err(&env::temp_dir()))?;
-                copy_dir(&reg, tmp.path())?;
+                copy_tree(&reg, tmp.path(), &[]).map_err(io_err(&reg))?;
                 let bp = tmp.path().to_path_buf();
                 (
                     SourceOrigin::CargoRegistry { path: reg.clone() },
@@ -702,18 +716,9 @@ async fn load_inner(
                     Some(tmp),
                 )
             } else {
-                let cached = cache.slot_dir(&slot).join("source");
-                if options.force || !cached.join("Cargo.toml").is_file() {
-                    let expected_cksum = docs_rs.fetch_crate_checksum(name, &ver).await?;
-                    let bytes = download_crate_archive(docs_rs.http_client(), name, &ver).await?;
-                    verify_sha256_hex(&bytes, &expected_cksum)?;
-                    let dest = cached.clone();
-                    tokio::task::spawn_blocking(move || {
-                        extract_crate_tar_gz(&bytes, &dest, MAX_EXTRACTED_BYTES)
-                    })
-                    .await
-                    .map_err(CacheError::from)??;
-                }
+                let cached =
+                    ensure_registry_source_locked(cache, docs_rs, &slot, name, &ver, options.force)
+                        .await?;
                 (SourceOrigin::CrateArchive, cached.clone(), cached, None)
             };
             let ws = inspect_manifest(&build_dir).await?;
@@ -745,15 +750,50 @@ async fn load_inner(
                     .into_iter()
                     .find_map(|v| env::var(v).ok().filter(|s| !s.trim().is_empty()))
             });
-            let (staged, commit) = clone_git_staging(
+            let (staged, fetched) = clone_git_staging(
                 url,
                 reference,
                 &cache.root().join("staging"),
                 token.flatten().as_deref(),
             )
             .await?;
+            let commit = fetched.short;
             let slot = CacheSlot::git(url.as_str(), commit.clone());
             let _slot_lock = cache.lock_slot(&slot).await?;
+            // Slots are named by a 12-character prefix. A slot that records another full commit
+            // is a collision; one that records none may hold another commit's tree and docs, so
+            // it starts over from the fresh clone.
+            let recorded = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"))
+                .and_then(|m| match m.origin {
+                    SourceOrigin::Git {
+                        url: _,
+                        reference: _,
+                        commit: _,
+                        full_commit,
+                    } => full_commit,
+                    SourceOrigin::DocsRs
+                    | SourceOrigin::CargoRegistry { path: _ }
+                    | SourceOrigin::CrateArchive
+                    | SourceOrigin::LocalPath { path: _ } => None,
+                });
+            match &recorded {
+                Some(cached) if *cached != fetched.full => {
+                    return Err(SourceLoadError::Invalid(format!(
+                        "git commit `{}` shares cache slot `{commit}` with cached commit `{cached}`; remove the cached source first",
+                        fetched.full
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    let slot_dir = cache.slot_dir(&slot);
+                    match fs::remove_dir_all(&slot_dir) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(io_err(&slot_dir)(err).into()),
+                    }
+                    cache.evict_slot(&slot).await;
+                }
+            }
             let src_dir = cache.slot_dir(&slot).join("source");
             commit_staged_dir(staged, &src_dir, options.force)?;
             let ws = inspect_manifest(&src_dir).await?;
@@ -767,7 +807,13 @@ async fn load_inner(
                 url: url.as_str().into(),
                 reference: reference.label(),
                 commit: commit.clone(),
+                full_commit: Some(fetched.full),
             };
+            // Record the commit before building, so a retry after a failed, timed-out, or
+            // cancelled build keeps the members it already built.
+            if recorded.is_none() {
+                write_meta(cache, &slot, &name, &ver, &origin, Some(&src_dir))?;
+            }
             let loaded = build_workspace(
                 cache,
                 &slot,
@@ -802,11 +848,7 @@ async fn load_inner(
                 )));
             }
             let canon = fs::canonicalize(path).map_err(io_err(path))?;
-            let canon_dir = if canon.is_file() {
-                canon.parent().unwrap_or(&canon).to_path_buf()
-            } else {
-                canon.clone()
-            };
+            let canon_dir = canonical_dir(&canon);
             let slot = CacheSlot::path(&canon_dir);
             let _slot_lock = cache.lock_slot(&slot).await?;
             emit_progress(
@@ -827,8 +869,8 @@ async fn load_inner(
             let fp = tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
                 .await
                 .map_err(CacheError::from)??;
-            let freshness = match fp.as_deref() {
-                Some(hash) => CacheFreshness::Fingerprint(hash),
+            let freshness = match fp.as_ref() {
+                Some(fp) => CacheFreshness::Fingerprint(fp),
                 None => CacheFreshness::AlwaysRebuild,
             };
             let origin = SourceOrigin::LocalPath { path: canon_dir };
@@ -870,31 +912,17 @@ pub(crate) fn cargo_registry_source_dirs_in(
         .filter_map(Result::ok)
         .filter(|e| {
             e.file_type().ok().is_some_and(|ft| ft.is_dir())
-                && e.file_name()
-                    .to_str()
-                    .is_some_and(is_crates_io_registry_dir)
+                && e.file_name().to_str().is_some_and(|d| {
+                    d.starts_with("index.crates.io-") || d == "github.com-1ecc6299db9ec823"
+                })
         })
         .map(|e| e.path().join(&target))
         .collect()
 }
 
-/// Returns candidate unpacked crates.io source directories from `$CARGO_HOME`.
-pub(crate) fn cargo_registry_source_dirs(name: &CrateName, version: &CrateVersion) -> Vec<PathBuf> {
-    cargo_home_dir()
-        .map(|home| cargo_registry_source_dirs_in(&home, name, version))
-        .unwrap_or_default()
-}
-
 /// Looks up an unpacked crate in `$CARGO_HOME/registry/src` (in place, no copy).
 pub fn find_cargo_registry_source(name: &CrateName, version: &CrateVersion) -> Option<PathBuf> {
-    cargo_registry_source_dirs(name, version)
-        .into_iter()
-        .find(|c| c.join("Cargo.toml").is_file())
-}
-
-/// Returns `true` if `dir_name` under `$CARGO_HOME/registry/src` belongs to crates.io.
-pub(crate) fn is_crates_io_registry_dir(dir_name: &str) -> bool {
-    dir_name.starts_with("index.crates.io-") || dir_name == "github.com-1ecc6299db9ec823"
+    find_cargo_registry_source_in(&cargo_home_dir()?, name, version)
 }
 
 /// Looks up `<cargo_home>/registry/src/<crates.io-index>/<name>-<version>/Cargo.toml`.
@@ -1037,13 +1065,62 @@ fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), SourceLoadE
     Ok(())
 }
 
+/// Downloads a registry crate's `.crate` archive into its slot's `source/` unless a source
+/// root that the reader uses already exists in the cache or `$CARGO_HOME`.
+///
+/// # Errors
+///
+/// Returns [`SourceLoadError`] if the download, checksum check, or extraction fails.
+pub(crate) async fn fetch_registry_source_if_missing(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    name: &CrateName,
+    version: &CrateVersion,
+) -> Result<(), SourceLoadError> {
+    let slot = CacheSlot::registry(name.clone(), version.clone());
+    let roots = crate::source::candidate_source_roots(cache.root(), name, version);
+    // Check before locking so reads never wait behind a long build of the same slot.
+    let present = tokio::task::spawn_blocking(move || roots.iter().any(|root| root.is_dir()))
+        .await
+        .map_err(CacheError::from)?;
+    if present {
+        return Ok(());
+    }
+    let _slot_lock = cache.lock_slot(&slot).await?;
+    ensure_registry_source_locked(cache, docs_rs, &slot, name, version, false)
+        .await
+        .map(drop)
+}
+
+async fn ensure_registry_source_locked(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    slot: &CacheSlot,
+    name: &CrateName,
+    version: &CrateVersion,
+    force: bool,
+) -> Result<PathBuf, SourceLoadError> {
+    let cached = cache.slot_dir(slot).join("source");
+    if !force && cached.join("Cargo.toml").is_file() {
+        return Ok(cached);
+    }
+    let expected_cksum = docs_rs.fetch_crate_checksum(name, version).await?;
+    let bytes = download_crate_archive(docs_rs, name, version).await?;
+    verify_sha256_hex(&bytes, &expected_cksum)?;
+    let dest = cached.clone();
+    tokio::task::spawn_blocking(move || extract_crate_tar_gz(&bytes, &dest, MAX_EXTRACTED_BYTES))
+        .await
+        .map_err(CacheError::from)??;
+    Ok(cached)
+}
+
 async fn download_crate_archive(
-    client: &reqwest::Client,
+    docs_rs: &DocsRsClient,
     name: &CrateName,
     version: &CrateVersion,
 ) -> Result<Vec<u8>, SourceLoadError> {
-    let url = format!("https://static.crates.io/crates/{name}/{name}-{version}.crate");
-    let mut resp = client.get(&url).send().await?;
+    let url = docs_rs.crate_archive_url(name, version);
+    let mut resp = docs_rs.http_client().get(&url).send().await?;
     if !resp.status().is_success() {
         return Err(SourceLoadError::Invalid(format!(
             "downloading `{url}` returned HTTP {}",
@@ -1063,12 +1140,18 @@ async fn download_crate_archive(
     Ok(buf)
 }
 
+/// A fetched Git commit: its 12-character cache slot name and its full object id.
+struct FetchedCommit {
+    short: String,
+    full: String,
+}
+
 async fn clone_git_staging(
     url: &GitUrl,
     reference: &GitRef,
     staging_parent: &Path,
     token: Option<&str>,
-) -> Result<(tempfile::TempDir, String), SourceLoadError> {
+) -> Result<(tempfile::TempDir, FetchedCommit), SourceLoadError> {
     fs::create_dir_all(staging_parent).map_err(io_err(staging_parent))?;
     let staging = tempfile::tempdir_in(staging_parent).map_err(io_err(staging_parent))?;
     let gh_token = token
@@ -1111,16 +1194,20 @@ async fn clone_git_staging(
             .await?;
         }
     }
-    let commit = run_git(&["rev-parse", "--short=12", "HEAD"], Some(dest), None)
+    let short = run_git(&["rev-parse", "--short=12", "HEAD"], Some(dest), None)
         .await?
         .trim()
         .to_owned();
-    if commit.is_empty() {
+    let full = run_git(&["rev-parse", "HEAD"], Some(dest), None)
+        .await?
+        .trim()
+        .to_owned();
+    if short.is_empty() || full.is_empty() {
         return Err(SourceLoadError::Command(
             "git rev-parse returned empty hash".into(),
         ));
     }
-    Ok((staging, commit))
+    Ok((staging, FetchedCommit { short, full }))
 }
 
 const GITHUB_CRED_HELPER: &str = "!f() { test \"$1\" = get && printf 'username=x-access-token\\npassword=%s\\n' \"$RUST_DOCS_MCP_GIT_TOKEN\"; }; f";
@@ -1387,6 +1474,15 @@ async fn build_workspace(
             continue;
         }
         from_cache = false;
+        // A rebuilt mutable source may have a new manifest, so its overview metadata is stale.
+        if !matches!(freshness, CacheFreshness::Immutable) {
+            let stale = crate::overview::metadata_path(cache, slot, member);
+            match fs::remove_file(&stale) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(io_err(&stale)(err).into()),
+            }
+        }
         let tc = match &tc_opt {
             Some(tc) => tc,
             None => tc_opt.insert(discover_nightly().await?),
@@ -1400,12 +1496,13 @@ async fn build_workspace(
         );
         let (raw, eff) = build_rustdoc_json(tc, &ws.workspace_root, pkg, &options.features).await?;
         let stored_fp = match freshness {
-            CacheFreshness::Immutable => None,
-            CacheFreshness::Fingerprint(_) | CacheFreshness::AlwaysRebuild => {
+            CacheFreshness::Immutable | CacheFreshness::AlwaysRebuild => None,
+            CacheFreshness::Fingerprint(pre) => {
                 let ws_root = ws.workspace_root.clone();
-                tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
+                let post = tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
                     .await
-                    .map_err(CacheError::from)??
+                    .map_err(CacheError::from)??;
+                Some(stored_fingerprint(pre, post.as_ref()))
             }
         };
         emit_progress(progress, format!("Indexing rustdoc JSON for {}", pkg.name));
@@ -1657,7 +1754,8 @@ async fn warm_entry(
     };
     let meta = read_json::<VariantMetadata>(&parent.join("variant.json"));
     if let CacheFreshness::Fingerprint(expected) = freshness
-        && meta.as_ref().and_then(|m| m.source_fingerprint.as_deref()) != Some(expected)
+        && meta.as_ref().and_then(|m| m.source_fingerprint.as_deref())
+            != Some(expected.full.as_str())
     {
         return Ok(None);
     }
@@ -1853,16 +1951,12 @@ pub(crate) fn resolve_cached_source(
     source: &Source,
     crate_name: &CrateName,
     member: Option<&str>,
+    variant: Option<&str>,
 ) -> Result<(CacheSlot, Option<String>, CrateVersion), SourceLoadError> {
     let slot = match source {
         Source::Path { path, name: _ } => {
             let canon = fs::canonicalize(path).map_err(io_err(path))?;
-            let canon_dir = if canon.is_file() {
-                canon.parent().unwrap_or(&canon).to_path_buf()
-            } else {
-                canon
-            };
-            let slot = CacheSlot::path(&canon_dir);
+            let slot = CacheSlot::path(&canonical_dir(&canon));
             if !cache.slot_dir(&slot).is_dir() {
                 return Err(SourceLoadError::Invalid(format!(
                     "path source `{}` is not cached; call `cache_crate` first",
@@ -1899,6 +1993,13 @@ pub(crate) fn resolve_cached_source(
             candidates.sort_by(|a, b| a.0.cmp(&b.0));
             let has_commit = |commit: &str| candidates.iter().any(|(c, _, _)| c == commit);
             let label = reference.label();
+            let by_label = || {
+                refs_index
+                    .refs
+                    .get(&label)
+                    .filter(|e| has_commit(&e.commit))
+                    .map(|e| e.commit.clone())
+            };
             let newest_matching_meta = |want: &str| {
                 candidates
                     .iter()
@@ -1907,31 +2008,15 @@ pub(crate) fn resolve_cached_source(
                     .map(|(c, _, _)| c.clone())
             };
             let picked = match reference {
-                GitRef::Rev(r) => candidates
-                    .iter()
-                    .find(|(c, _, _)| {
-                        c == r || c.starts_with(r.as_str()) || r.starts_with(c.as_str())
-                    })
-                    .map(|(c, _, _)| c.clone())
-                    .or_else(|| {
-                        refs_index
-                            .refs
-                            .get(&label)
-                            .filter(|e| has_commit(&e.commit))
-                            .map(|e| e.commit.clone())
-                    })
-                    .or_else(|| newest_matching_meta(&label)),
-                GitRef::Branch(_) | GitRef::Tag(_) => refs_index
-                    .refs
-                    .get(&label)
-                    .filter(|e| has_commit(&e.commit))
-                    .map(|e| e.commit.clone())
-                    .or_else(|| newest_matching_meta(&label)),
-                GitRef::Default => refs_index
-                    .refs
-                    .get(&label)
-                    .filter(|e| has_commit(&e.commit))
-                    .map(|e| e.commit.clone())
+                GitRef::Rev(r) => pick_git_rev(
+                    r,
+                    &candidates,
+                    by_label().or_else(|| newest_matching_meta(&label)),
+                )?,
+                GitRef::Branch(_) | GitRef::Tag(_) => {
+                    by_label().or_else(|| newest_matching_meta(&label))
+                }
+                GitRef::Default => by_label()
                     .or_else(|| {
                         refs_index
                             .refs
@@ -1961,17 +2046,13 @@ pub(crate) fn resolve_cached_source(
         }
     };
     let slot_dir = cache.slot_dir(&slot);
+    let docs = variant.map_or(CachedDocs::Any, |key| CachedDocs::Variant(key.to_owned()));
     let resolved_member = if let Some(m) = member {
         crate::cache::validate_member_name(m)?;
         Some(m.to_owned())
-    } else if slot_dir.join("docs.json").is_file() {
+    } else if docs.is_cached_in(&slot_dir) {
         None
-    } else if slot_dir
-        .join("members")
-        .join(crate_name.as_str())
-        .join("docs.json")
-        .is_file()
-    {
+    } else if docs.is_cached_in(&slot_dir.join("members").join(crate_name.as_str())) {
         Some(crate_name.as_str().to_owned())
     } else {
         return Err(SourceLoadError::Invalid(format!(
@@ -1986,6 +2067,55 @@ pub(crate) fn resolve_cached_source(
             CrateVersion::new,
         );
     Ok((slot, resolved_member, ver))
+}
+
+/// Picks the cached commit slot for a requested Git `rev`.
+///
+/// A slot name matches exactly. A longer hex rev matches only a slot whose `source.json`
+/// records a full commit that starts with it, because slot names keep 12 characters and
+/// another commit can share them. Next comes `by_label`, the commit recorded for this rev,
+/// then a unique hex prefix of a slot name.
+fn pick_git_rev(
+    rev: &str,
+    candidates: &[(String, Option<CrateMetadata>, Option<SystemTime>)],
+    by_label: Option<String>,
+) -> Result<Option<String>, SourceLoadError> {
+    let is_hex = rev.bytes().all(|b| b.is_ascii_hexdigit());
+    let full_commit_matches = |meta: &Option<CrateMetadata>| {
+        matches!(
+            meta.as_ref().map(|m| &m.origin),
+            Some(SourceOrigin::Git {
+                url: _,
+                reference: _,
+                commit: _,
+                full_commit: Some(full),
+            }) if full.starts_with(rev)
+        )
+    };
+    if let Some((slot, _, _)) = candidates.iter().find(|(slot, meta, _)| {
+        slot == rev || (is_hex && rev.len() > slot.len() && full_commit_matches(meta))
+    }) {
+        return Ok(Some(slot.clone()));
+    }
+    if by_label.is_some() {
+        return Ok(by_label);
+    }
+    if !is_hex || rev.len() < MIN_REV_PREFIX_LEN {
+        return Ok(None);
+    }
+    let matches: Vec<&str> = candidates
+        .iter()
+        .map(|(slot, _, _)| slot.as_str())
+        .filter(|slot| slot.starts_with(rev))
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some((*only).to_owned())),
+        many => Err(SourceLoadError::Invalid(format!(
+            "ambiguous git rev `{rev}` matches multiple cached commits ({}); pass a longer commit hash",
+            many.join(", ")
+        ))),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2033,11 +2163,24 @@ fn git_ref_matches(meta: &Option<CrateMetadata>, label: &str) -> bool {
             url: _,
             reference,
             commit: _,
+            full_commit: _,
         }) if reference == label
     )
 }
 
-fn fingerprint_source_tree(root: &Path) -> Result<Option<String>, SourceLoadError> {
+fn stored_fingerprint(pre: &SourceFingerprint, post: Option<&SourceFingerprint>) -> String {
+    // Absorb a `Cargo.lock` written by cargo during the build only when no other
+    // source file changed while rustdoc was running.
+    if let Some(post) = post
+        && post.without_lock == pre.without_lock
+    {
+        post.full.clone()
+    } else {
+        pre.full.clone()
+    }
+}
+
+fn fingerprint_source_tree(root: &Path) -> Result<Option<SourceFingerprint>, SourceLoadError> {
     fingerprint_source_tree_with_limits(
         root,
         MAX_FINGERPRINT_FILES,
@@ -2051,23 +2194,35 @@ fn fingerprint_source_tree_with_limits(
     max_files: usize,
     max_file_bytes: u64,
     max_total_bytes: u64,
-) -> Result<Option<String>, SourceLoadError> {
+) -> Result<Option<SourceFingerprint>, SourceLoadError> {
     let mut files = Vec::new();
     if !collect_source_files(root, root, max_files, &mut files)? {
         return Ok(None);
     }
     files.sort();
-    let mut hasher = Sha256::new();
+    let mut full_hasher = Sha256::new();
+    let mut non_lock_hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total_hashed = 0u64;
     for rel in files {
-        hasher.update(rel.as_os_str().as_encoded_bytes());
-        hasher.update([0]);
+        // `Cargo.lock` feeds only the full hash, so a lockfile that cargo writes during a build
+        // can be told apart from other edits. It never counts toward the total cap, so its
+        // size cannot change how the other files hash.
+        let is_lock = rel == Path::new("Cargo.lock");
+        let mut feed = |bytes: &[u8]| {
+            full_hasher.update(bytes);
+            if !is_lock {
+                non_lock_hasher.update(bytes);
+            }
+        };
         let full = root.join(&rel);
         let meta = fs::metadata(&full).map_err(io_err(&full))?;
         let len = meta.len();
-        hasher.update(len.to_le_bytes());
-        if len <= max_file_bytes && total_hashed.saturating_add(len) <= max_total_bytes {
+        feed(rel.as_os_str().as_encoded_bytes());
+        feed(&[0]);
+        feed(&len.to_le_bytes());
+        if len <= max_file_bytes && (is_lock || total_hashed.saturating_add(len) <= max_total_bytes)
+        {
             let mut file = File::open(&full)
                 .map_err(io_err(&full))?
                 .take(max_file_bytes);
@@ -2076,8 +2231,10 @@ fn fingerprint_source_tree_with_limits(
                 if n == 0 {
                     break;
                 }
-                hasher.update(&buf[..n]);
-                total_hashed = total_hashed.saturating_add(n as u64);
+                feed(&buf[..n]);
+                if !is_lock {
+                    total_hashed = total_hashed.saturating_add(n as u64);
+                }
             }
         } else {
             // File exceeds content-streaming cap: mix in its modification timestamp instead.
@@ -2086,17 +2243,14 @@ fn fingerprint_source_tree_with_limits(
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0u128, |d| d.as_nanos());
-            hasher.update(b"M");
-            hasher.update(mtime.to_le_bytes());
+            feed(b"M");
+            feed(&mtime.to_le_bytes());
         }
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(32);
-    for b in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    Ok(Some(hex))
+    Ok(Some(SourceFingerprint {
+        full: crate::cache::hex(&full_hasher.finalize()[..16]),
+        without_lock: crate::cache::hex(&non_lock_hasher.finalize()[..16]),
+    }))
 }
 
 /// Collects regular files under `dir`, skipping only the root `target` and `.git` directories.
@@ -2133,20 +2287,41 @@ fn collect_source_files(
     Ok(true)
 }
 
+fn canonical_dir(canon: &Path) -> PathBuf {
+    if canon.is_file() {
+        canon.parent().unwrap_or(canon).to_path_buf()
+    } else {
+        canon.to_path_buf()
+    }
+}
+
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn copy_dir(src: &Path, dst: &Path) -> Result<(), SourceLoadError> {
-    fs::create_dir_all(dst).map_err(io_err(dst))?;
-    for entry in fs::read_dir(src).map_err(io_err(src))? {
-        let entry = entry.map_err(io_err(src))?;
+/// Copies regular files and directories from `src` into `dst`, skipping symlinks and the
+/// top-level entries named in `skip_at_root`.
+pub(crate) fn copy_tree(src: &Path, dst: &Path, skip_at_root: &[&str]) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| skip_at_root.contains(&name))
+        {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let target = dst.join(entry.file_name());
-        let ft = entry.file_type().map_err(io_err(&entry.path()))?;
         if ft.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+            copy_tree(&path, &target, &[])?;
         } else if ft.is_file() {
-            fs::copy(entry.path(), &target).map_err(io_err(&target))?;
+            fs::copy(&path, &target)?;
         }
     }
     Ok(())
@@ -2487,5 +2662,80 @@ beta-aarch64-apple-darwin
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn git_rev_matches_exact_unique_prefix_or_recorded_full_commit_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), crate::cache::DEFAULT_LRU_CAPACITY);
+        let url = GitUrl::parse("https://github.com/example/demo.git").unwrap();
+        let crate_name: CrateName = "demo".parse().unwrap();
+        let full = "deadbeef00020123456789abcdef0123456789ab";
+
+        // Only `deadbeef0002` records its full commit, as `cache_crate` now writes it.
+        for (commit, full_commit) in [
+            ("deadbeef0001", None),
+            ("deadbeef0002", Some(full)),
+            ("cafebabe0001", None),
+        ] {
+            let slot = CacheSlot::git(url.as_str(), commit.to_owned());
+            let slot_dir = cache.slot_dir(&slot);
+            fs::create_dir_all(&slot_dir).unwrap();
+            fs::write(slot_dir.join("docs.json"), b"{}").unwrap();
+            let origin = SourceOrigin::Git {
+                url: url.as_str().to_owned(),
+                reference: "branch:main".to_owned(),
+                commit: commit.to_owned(),
+                full_commit: full_commit.map(str::to_owned),
+            };
+            let meta = CrateMetadata {
+                crate_name: Some("demo".to_owned()),
+                version: Some("0.1.0".to_owned()),
+                origin,
+                source_path: None,
+            };
+            fs::write(
+                slot_dir.join("source.json"),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let resolve = |rev: &str| {
+            let src = Source::Git {
+                url: url.clone(),
+                reference: GitRef::Rev(rev.to_owned()),
+                name: None,
+            };
+            resolve_cached_source(&cache, &src, &crate_name, None, None).map(|(slot, _, _)| slot)
+        };
+        let slot = |commit: &str| CacheSlot::git(url.as_str(), commit.to_owned());
+
+        assert_eq!(resolve("deadbeef0002").unwrap(), slot("deadbeef0002"));
+        assert_eq!(resolve("cafebabe").unwrap(), slot("cafebabe0001"));
+        assert_eq!(resolve(full).unwrap(), slot("deadbeef0002"));
+
+        let Err(SourceLoadError::Invalid(ambiguous)) = resolve("deadbeef") else {
+            panic!("an ambiguous prefix must not pick a commit");
+        };
+        assert!(
+            ambiguous.contains("deadbeef0001") && ambiguous.contains("deadbeef0002"),
+            "got: {ambiguous}"
+        );
+        for rev in [
+            // Shorter than the minimum prefix.
+            "caf",
+            // Not hex, although it starts with a cached commit.
+            "deadbeef0002zz",
+            // Shares the 12-character slot name but not the recorded full commit.
+            "deadbeef0002ffffffffffffffffffffffffffff",
+            // Its slot records no full commit to compare with.
+            "deadbeef00010123456789abcdef0123456789ab",
+        ] {
+            assert!(
+                matches!(resolve(rev), Err(SourceLoadError::Invalid(_))),
+                "`{rev}` must not resolve"
+            );
+        }
     }
 }

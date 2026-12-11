@@ -2,15 +2,14 @@
 //!
 //! [`Crate`]: crate::rustdoc::Crate
 
+use crate::cache_tools::SourceParam;
 use crate::domain::{CrateName, CrateVersion};
 use crate::rustdoc::{Crate, Item, ItemId, ItemKind, LOCAL_CRATE_ID};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex as StdMutex, Weak};
 use thiserror::Error;
 
 /// Default maximum number of rows returned by [`SearchIndex::search`].
@@ -18,6 +17,7 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 20;
 
 const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_QUERY_TOKENS: usize = 16;
+const _: () = assert!(MAX_QUERY_TOKENS < 64);
 const MAX_SUMMARY_CHARS: usize = 120;
 
 /// Errors produced when validating search parameters.
@@ -35,7 +35,7 @@ pub struct SearchItemsParams {
     /// Crate name on crates.io (for example `"serde"`).
     #[serde(rename = "crate")]
     pub crate_name: String,
-    /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`).
+    /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`). `"latest"` and requirements read the newest matching version in the cache and ask crates.io only when none is cached; call `cache_crate` with `force: true` to move to the newest release.
     pub version: Option<String>,
     /// Optional search query; omit to browse items matching filters.
     pub query: Option<String>,
@@ -47,6 +47,21 @@ pub struct SearchItemsParams {
     pub path: Option<String>,
     /// Maximum number of one-line rows to return (default: `20`, max: `200`).
     pub limit: Option<usize>,
+    /// Optional explicit source (`registry`, `git`, or `path`) to search cached Git or Path entries.
+    #[serde(default)]
+    pub source: Option<SourceParam>,
+    /// Optional workspace member name when searching a multi-crate Git or Path workspace.
+    #[serde(default)]
+    pub member: Option<String>,
+    /// Explicit Cargo features matching a `cache_crate` feature build.
+    #[serde(default)]
+    pub features: Option<Vec<String>>,
+    /// Disable default features (`--no-default-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub no_default_features: Option<bool>,
+    /// Enable all features (`--all-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub all_features: Option<bool>,
 }
 
 /// Matching mode for [`SearchIndex::search`].
@@ -296,11 +311,6 @@ impl SearchIndex {
         }
     }
 
-    /// Returns the preferred public path for `id` if present in this index.
-    pub fn path_for_id(&self, id: ItemId) -> Option<&str> {
-        self.id_paths.get(&id).map(String::as_str)
-    }
-
     /// Returns the map from indexed [`ItemId`]s to their preferred public paths.
     pub fn id_paths(&self) -> &HashMap<ItemId, String> {
         &self.id_paths
@@ -340,17 +350,12 @@ impl SearchIndex {
                 q_tokens.push(t);
             }
         });
-        let tracked = q_tokens.len().min(64);
-        let full_mask = if tracked == 64 {
-            u64::MAX
-        } else {
-            (1u64 << tracked) - 1
-        };
+        let full_mask = (1u64 << q_tokens.len()) - 1;
         let n_docs = self.entries.len().max(1) as f64;
         let mut scores: HashMap<u32, ScoreAcc> = HashMap::new();
 
         for (qi, qt) in q_tokens.iter().enumerate() {
-            let bit = if qi < 64 { 1u64 << qi } else { 0 };
+            let bit = 1u64 << qi;
             let max_dist = if qt.len() <= 4 { 1 } else { 2 };
             for (tok, list) in &self.postings {
                 let Some(factor) = token_match_factor(qt, tok, req.mode, max_dist) else {
@@ -391,7 +396,7 @@ impl SearchIndex {
             } else {
                 0.0
             };
-            let bonus = f64::from(u8::from(tracked > 1 && acc.mask == full_mask)) * 15.0
+            let bonus = f64::from(u8::from(q_tokens.len() > 1 && acc.mask == full_mask)) * 15.0
                 + f64::from(u8::from(!matches!(
                     e.kind.as_str(),
                     "field" | "variant" | "re-export"
@@ -450,91 +455,6 @@ pub fn format_results(
     out.trim_end().to_owned()
 }
 
-/// In-memory LRU cache of [`SearchIndex`] instances keyed by loaded [`Crate`] identity.
-pub struct SearchCache {
-    capacity: NonZeroUsize,
-    entries: StdMutex<VecDeque<CachedIndex>>,
-}
-
-impl SearchCache {
-    /// Creates an empty search index cache with the given capacity.
-    pub fn new(capacity: NonZeroUsize) -> Self {
-        Self {
-            capacity,
-            entries: StdMutex::new(VecDeque::new()),
-        }
-    }
-
-    /// Returns a cached [`SearchIndex`] for `krate`, building it outside the lock on first use.
-    pub fn get_or_build(&self, krate: &Arc<Crate>, crate_name: &CrateName) -> Arc<SearchIndex> {
-        if let Some(hit) = self.lookup(Arc::as_ptr(krate)) {
-            return hit;
-        }
-        let built = Arc::new(SearchIndex::build(krate, crate_name));
-        self.insert(krate, built)
-    }
-
-    /// Returns a cached [`SearchIndex`] for `krate`, building it on a blocking worker thread on miss.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`tokio::task::JoinError`] if the blocking build task panics or is cancelled.
-    pub async fn get_or_build_async(
-        &self,
-        krate: Arc<Crate>,
-        crate_name: CrateName,
-    ) -> Result<Arc<SearchIndex>, tokio::task::JoinError> {
-        if let Some(hit) = self.lookup(Arc::as_ptr(&krate)) {
-            return Ok(hit);
-        }
-        let krate_for_build = Arc::clone(&krate);
-        let built = tokio::task::spawn_blocking(move || {
-            Arc::new(SearchIndex::build(&krate_for_build, &crate_name))
-        })
-        .await?;
-        Ok(self.insert(&krate, built))
-    }
-
-    fn lookup(&self, ptr: *const Crate) -> Option<Arc<SearchIndex>> {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|e| e.krate.strong_count() > 0);
-        let pos = guard
-            .iter()
-            .position(|e| std::ptr::eq(e.krate.as_ptr(), ptr))?;
-        let entry = guard.remove(pos)?;
-        let hit = Arc::clone(&entry.index);
-        guard.push_back(entry);
-        Some(hit)
-    }
-
-    fn insert(&self, krate: &Arc<Crate>, built: Arc<SearchIndex>) -> Arc<SearchIndex> {
-        let ptr = Arc::as_ptr(krate);
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|e| e.krate.strong_count() > 0);
-        if let Some(pos) = guard
-            .iter()
-            .position(|e| std::ptr::eq(e.krate.as_ptr(), ptr))
-            && let Some(entry) = guard.remove(pos)
-        {
-            let hit = Arc::clone(&entry.index);
-            guard.push_back(entry);
-            return hit;
-        }
-        if guard.len() >= self.capacity.get() {
-            guard.pop_front();
-        }
-        guard.push_back(CachedIndex {
-            krate: Arc::downgrade(krate),
-            index: Arc::clone(&built),
-        });
-        built
-    }
-}
-
-struct CachedIndex {
-    krate: Weak<Crate>,
-    index: Arc<SearchIndex>,
-}
 #[derive(Clone, Copy)]
 struct Posting {
     entry_idx: u32,

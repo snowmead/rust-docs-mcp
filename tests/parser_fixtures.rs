@@ -245,3 +245,84 @@ fn resolves_glob_reexports_and_package_lib_name_mismatch() {
         assert!(md.contains("pub struct Md5;"), "for `{raw}` got:\n{md}");
     }
 }
+
+#[test]
+fn missing_item_names_the_external_glob_reexports_of_its_module() {
+    // `facade` re-exports three items of other crates: `facade_core` with a glob, its `stream`
+    // module by name, and `std::time::Duration`. Rustdoc lists those targets (9, 10, 13) in
+    // `paths` only, and the hint prints that path, which names the crate. Targets 11 and 12
+    // are stripped local items, in neither map.
+    let json = br#"{
+        "root": 0,
+        "index": {
+            "0": { "id": 0, "name": "facade", "visibility": "public",
+                   "inner": { "module": { "items": [1, 2, 3, 4, 5, 6, 7] } } },
+            "1": { "id": 1, "name": null, "visibility": "public",
+                   "inner": { "use": { "source": "facade_core", "name": "facade_core", "id": 9, "is_glob": true } } },
+            "2": { "id": 2, "name": "local", "visibility": "public",
+                   "inner": { "module": { "items": [] } } },
+            "3": { "id": 3, "name": "Local", "visibility": "public",
+                   "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "4": { "id": 4, "name": null, "visibility": "public",
+                   "inner": { "use": { "source": "self::reexported::stream", "name": "stream", "id": 10, "is_glob": false } } },
+            "5": { "id": 5, "name": null, "visibility": "public",
+                   "inner": { "use": { "source": "private::Hidden", "name": "Hidden", "id": 11, "is_glob": false } } },
+            "6": { "id": 6, "name": null, "visibility": "public",
+                   "inner": { "use": { "source": "private", "name": "private", "id": 12, "is_glob": true } } },
+            "7": { "id": 7, "name": null, "visibility": "public",
+                   "inner": { "use": { "source": "std::time::Duration", "name": "Duration", "id": 13, "is_glob": false } } }
+        },
+        "paths": {
+            "9": { "crate_id": 1, "path": ["facade_core"] },
+            "10": { "crate_id": 1, "path": ["facade_core", "stream"] },
+            "13": { "crate_id": 2, "path": ["core", "time", "Duration"] }
+        }
+    }"#;
+    let krate = rustdoc::parse_bytes(json).unwrap();
+    let crate_name: CrateName = "facade".parse().unwrap();
+    let version = CrateVersion::new("1.0.0".parse().unwrap());
+    let not_found = |raw: &str| {
+        let item_path: ItemPath = raw.parse().unwrap();
+        match resolve_item(&krate, &crate_name, &version, &item_path) {
+            Ok(found) => panic!("`{raw}` resolved to `{}`", found.path),
+            Err(err) => err.to_string(),
+        }
+    };
+
+    assert_eq!(
+        not_found("facade::Thing"),
+        "item `facade::Thing` not found in crate `facade` 1.0.0; this path re-exports \
+         `facade_core::*` from another crate, where the item may be documented; \
+         otherwise use `search_items` to find its path"
+    );
+    assert_eq!(
+        not_found("facade::stream::Thing"),
+        "item `facade::stream::Thing` not found in crate `facade` 1.0.0; this path re-exports \
+         `facade_core::stream::*` from another crate, where the item may be documented; \
+         otherwise use `search_items` to find its path"
+    );
+    assert_eq!(
+        not_found("facade::Duration::from_secs"),
+        "item `facade::Duration::from_secs` not found in crate `facade` 1.0.0; this path \
+         re-exports `core::time::Duration::*` from the standard library, \
+         which this server does not serve"
+    );
+    // A re-export of a stripped local item is not another crate.
+    assert_eq!(
+        not_found("facade::Hidden::new"),
+        "item `facade::Hidden::new` not found in crate `facade` 1.0.0; \
+         use `search_items` to find its path"
+    );
+    // The hint comes from the module where the path stops, and `local` re-exports nothing.
+    assert_eq!(
+        not_found("facade::local::Thing"),
+        "item `facade::local::Thing` not found in crate `facade` 1.0.0; \
+         use `search_items` to find its path"
+    );
+    // A missing member of a local type cannot come from a re-export.
+    assert_eq!(
+        not_found("facade::Local::nope"),
+        "item `facade::Local::nope` not found in crate `facade` 1.0.0; \
+         use `search_items` to find its path"
+    );
+}
