@@ -97,7 +97,7 @@ lookup_expected_sha256() {
             name = $2
             sub(/^\*/, "", name)
             sub(/^\.\//, "", name)
-            if (name == target && digest ~ /^[0-9a-f]{64}$/) {
+            if (name == target && length(digest) == 64 && digest !~ /[^0-9a-f]/) {
                 print digest
                 exit 0
             }

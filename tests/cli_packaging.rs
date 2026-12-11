@@ -592,3 +592,54 @@ fn install_sh_refuses_checksum_mismatch_without_installing() {
         "binary must not be installed when checksum fails"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_checksum_lookup_avoids_interval_regex() {
+    let script = fs::read_to_string(install_sh_path()).unwrap();
+    assert!(
+        !script.contains("{64}"),
+        "install.sh must not use {{64}} interval regex (breaks mawk 1.3.4)"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let sums = tmp.path().join("SHA256SUMS.txt");
+    let valid = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+    let short = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde";
+    let long = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+    let bad_hex = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+    fs::write(
+        &sums,
+        format!(
+            "{valid}  rust-docs-mcp-linux\n\
+             {upper}  *./rust-docs-mcp-darwin\n\
+             {short}  short-asset\n\
+             {long}  long-asset\n\
+             {bad_hex}  bad-hex-asset\n"
+        ),
+    )
+    .unwrap();
+
+    let lookup = |asset: &str| {
+        let out = Command::new("bash")
+            .args([
+                "-c",
+                r#"eval "$(sed -n '/^lookup_expected_sha256()/,/^}/p' "$1")"; lookup_expected_sha256 "$2" "$3""#,
+                "--",
+            ])
+            .arg(install_sh_path())
+            .arg(&sums)
+            .arg(asset)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    assert_eq!(lookup("rust-docs-mcp-linux"), valid);
+    assert_eq!(lookup("rust-docs-mcp-darwin"), upper.to_ascii_lowercase());
+    assert_eq!(lookup("short-asset"), "");
+    assert_eq!(lookup("long-asset"), "");
+    assert_eq!(lookup("bad-hex-asset"), "");
+}
