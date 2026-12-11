@@ -256,6 +256,16 @@ struct LoadedCrate {
     krate: Arc<Crate>,
 }
 
+/// The targets and sections that one `get_item` call renders.
+struct RenderRequest {
+    raw_targets: Vec<String>,
+    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
+    sections: Vec<IncludeSection>,
+    ctx_lines: usize,
+    /// Why a missing registry source archive could not be fetched, added to source misses.
+    source_fetch_err: Option<String>,
+}
+
 struct RenderedItems {
     crate_name: CrateName,
     version: CrateVersion,
@@ -419,47 +429,28 @@ impl McpServer {
             .context_lines
             .unwrap_or(DEFAULT_CONTEXT_LINES)
             .min(MAX_CONTEXT_LINES);
-        let cache = Arc::clone(&self.cache);
-
-        let mut source_fetch_err = None;
-        if sections.contains(&IncludeSection::Source)
+        let source_fetch_err = if sections.contains(&IncludeSection::Source)
             && let CacheSlot::Registry { name, version } = &loaded.target.slot
+            && let Err(err) =
+                sources::fetch_registry_source_if_missing(&self.cache, &self.source, name, version)
+                    .await
         {
-            let root = self.cache.root().to_path_buf();
-            let n = name.clone();
-            let v = version.clone();
-            let has_local = tokio::task::spawn_blocking(move || {
-                source::candidate_source_roots(&root, &n, &v)
-                    .iter()
-                    .any(|p| p.is_dir())
-            })
-            .await?;
-            if !has_local
-                && let Err(err) = sources::fetch_registry_source_if_missing(
-                    &self.cache,
-                    &self.source,
-                    name,
-                    version,
-                )
-                .await
-            {
-                source_fetch_err = Some(format!(
-                    "failed to fetch source archive ({err}); run `cache_crate` when online or build locally with Cargo"
-                ));
-            }
-        }
-
+            Some(format!(
+                "failed to fetch source archive ({err}); run `cache_crate` when online or build locally with Cargo"
+            ))
+        } else {
+            None
+        };
+        let cache = Arc::clone(&self.cache);
+        let request = RenderRequest {
+            raw_targets,
+            parsed_targets,
+            sections,
+            ctx_lines,
+            source_fetch_err,
+        };
         tokio::task::spawn_blocking(move || {
-            render_targets_blocking(
-                loaded,
-                search_index.as_deref(),
-                &cache,
-                raw_targets,
-                parsed_targets,
-                &sections,
-                ctx_lines,
-                source_fetch_err.as_deref(),
-            )
+            render_targets_blocking(loaded, search_index.as_deref(), &cache, request)
         })
         .await?
     }
@@ -641,17 +632,21 @@ async fn resolve_effective_variant(
     .await?
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_targets_blocking(
     loaded: LoadedCrate,
     search_index: Option<&search::SearchIndex>,
     cache: &DocsCache,
-    raw_targets: Vec<String>,
-    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
-    sections: &[IncludeSection],
-    ctx_lines: usize,
-    source_fetch_err: Option<&str>,
+    request: RenderRequest,
 ) -> Result<RenderedItems, ToolError> {
+    let RenderRequest {
+        raw_targets,
+        parsed_targets,
+        sections,
+        ctx_lines,
+        source_fetch_err,
+    } = request;
+    let sections = sections.as_slice();
+    let source_fetch_err = source_fetch_err.as_deref();
     let want_source = sections.contains(&IncludeSection::Source);
     let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
     let mut reader = want_source.then(|| {
