@@ -403,20 +403,16 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
     )
     .unwrap();
 
-    let missing_cache = dir.path().join("no_cached_source");
-    let found = source::find_source_root(&missing_cache, Some(&cargo_home), &name, &version);
-    assert_eq!(found.as_deref(), Some(reg_crate.as_path()));
-
-    // Cached source directory takes precedence over Cargo registry.
-    let cached_src = dir.path().join("cached_source");
-    fs::create_dir_all(&cached_src).unwrap();
-    let found_cached = source::find_source_root(&cached_src, Some(&cargo_home), &name, &version);
-    assert_eq!(found_cached.as_deref(), Some(cached_src.as_path()));
+    // Candidate roots put the cached slot `source/` directory first.
+    let roots = source::candidate_source_roots(dir.path(), &name, &version);
+    assert_eq!(roots[0], dir.path().join("crates/semver/1.0.28/source"));
 
     // Valid span read with 1 context line.
     let span: Span =
         serde_json::from_str(r#"{"filename":"src/lib.rs","begin":[4,1],"end":[6,2]}"#).unwrap();
-    let md = source::read_item_source(Some(&reg_crate), Some(&span), &name, &version, 1).unwrap();
+    let md = source::SourceReader::new(vec![reg_crate.clone()], name.clone(), version.clone())
+        .read_span(Some(&span), 1)
+        .unwrap();
     assert!(md.contains("## Source (`src/lib.rs:4-6`)"), "got:\n{md}");
     assert!(md.contains("3 | line3"), "got:\n{md}");
     assert!(md.contains("4 | pub struct Version {"), "got:\n{md}");
@@ -433,7 +429,8 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
     let huge_span: Span =
         serde_json::from_str(r#"{"filename":"src/huge.rs","begin":[1,1],"end":[1,2]}"#).unwrap();
     assert!(matches!(
-        source::read_item_source(Some(&reg_crate), Some(&huge_span), &name, &version, 0),
+        source::SourceReader::new(vec![reg_crate.clone()], name.clone(), version.clone())
+            .read_span(Some(&huge_span), 0),
         Err(SourceReadError::FileTooLarge {
             filename: _,
             limit_bytes: _
@@ -464,7 +461,8 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
         .unwrap();
         assert!(
             matches!(
-                source::read_item_source(Some(&reg_crate), Some(&bad_span), &name, &version, 1),
+                source::SourceReader::new(vec![reg_crate.clone()], name.clone(), version.clone())
+                    .read_span(Some(&bad_span), 1),
                 Err(SourceReadError::UnsafeSpanPath { filename: _ })
             ),
             "expected UnsafeSpanPath for `{bad}`"
@@ -481,7 +479,8 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
             serde_json::from_str(r#"{"filename":"src/escape.rs","begin":[1,1],"end":[1,2]}"#)
                 .unwrap();
         assert!(matches!(
-            source::read_item_source(Some(&reg_crate), Some(&link_span), &name, &version, 0),
+            source::SourceReader::new(vec![reg_crate], name, version)
+                .read_span(Some(&link_span), 0),
             Err(SourceReadError::UnsafeSpanPath { filename: _ })
         ));
     }

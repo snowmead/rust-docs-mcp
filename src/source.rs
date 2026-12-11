@@ -63,13 +63,15 @@ pub fn candidate_source_roots(
     version: &CrateVersion,
 ) -> Vec<PathBuf> {
     let mut roots = vec![
-        cache_root
-            .join("crates")
-            .join(crate_name.as_str())
-            .join(version.to_string())
+        CacheSlot::registry(crate_name.clone(), version.clone())
+            .dir(cache_root)
             .join("source"),
     ];
-    roots.extend(sources::cargo_registry_source_dirs(crate_name, version));
+    if let Some(home) = sources::cargo_home_dir() {
+        roots.extend(sources::cargo_registry_source_dirs_in(
+            &home, crate_name, version,
+        ));
+    }
     roots
 }
 
@@ -100,22 +102,6 @@ pub(crate) fn slot_source_roots(cache: &DocsCache, slot: &CacheSlot) -> Vec<Path
             }
             roots
         }
-    }
-}
-
-/// Locates the crate's source root: cached `source/` first, then Cargo's registry in place.
-pub fn find_source_root(
-    cached_source_dir: &Path,
-    cargo_home: Option<&Path>,
-    crate_name: &CrateName,
-    version: &CrateVersion,
-) -> Option<PathBuf> {
-    if cached_source_dir.is_dir() {
-        return Some(cached_source_dir.to_path_buf());
-    }
-    match cargo_home {
-        Some(home) => sources::find_cargo_registry_source_in(home, crate_name, version),
-        None => sources::find_cargo_registry_source(crate_name, version),
     }
 }
 
@@ -238,40 +224,6 @@ impl SourceReader {
         };
         format_span_snippet(&span.filename, content, span, context_lines)
     }
-}
-
-/// Reads an optional [`Span`] from `source_root` into a Markdown `## Source` section.
-///
-/// # Errors
-///
-/// Returns [`SourceReadError`] if the span or source root is missing, the path
-/// escapes `source_root`, the file exceeds [`MAX_SOURCE_FILE_BYTES`], or I/O fails.
-pub fn read_item_source(
-    source_root: Option<&Path>,
-    span: Option<&Span>,
-    crate_name: &CrateName,
-    version: &CrateVersion,
-    context_lines: usize,
-) -> Result<String, SourceReadError> {
-    let span = span.ok_or(SourceReadError::MissingSpan)?;
-    let rel = Path::new(&span.filename);
-    if !is_safe_relative(rel) {
-        return Err(SourceReadError::UnsafeSpanPath {
-            filename: span.filename.clone(),
-        });
-    }
-    let root = source_root.ok_or_else(|| SourceReadError::Unavailable {
-        reason: format!(
-            "source files for `{crate_name}` {version} are not cached or in Cargo's registry"
-        ),
-    })?;
-    let content = read_source_file(&[root.to_path_buf()], rel, crate_name, version)?;
-    format_span_snippet(
-        &span.filename,
-        &content,
-        span,
-        context_lines.min(MAX_CONTEXT_LINES),
-    )
 }
 
 enum CachedReadErr {

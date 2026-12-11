@@ -867,31 +867,17 @@ pub(crate) fn cargo_registry_source_dirs_in(
         .filter_map(Result::ok)
         .filter(|e| {
             e.file_type().ok().is_some_and(|ft| ft.is_dir())
-                && e.file_name()
-                    .to_str()
-                    .is_some_and(is_crates_io_registry_dir)
+                && e.file_name().to_str().is_some_and(|d| {
+                    d.starts_with("index.crates.io-") || d == "github.com-1ecc6299db9ec823"
+                })
         })
         .map(|e| e.path().join(&target))
         .collect()
 }
 
-/// Returns candidate unpacked crates.io source directories from `$CARGO_HOME`.
-pub(crate) fn cargo_registry_source_dirs(name: &CrateName, version: &CrateVersion) -> Vec<PathBuf> {
-    cargo_home_dir()
-        .map(|home| cargo_registry_source_dirs_in(&home, name, version))
-        .unwrap_or_default()
-}
-
 /// Looks up an unpacked crate in `$CARGO_HOME/registry/src` (in place, no copy).
 pub fn find_cargo_registry_source(name: &CrateName, version: &CrateVersion) -> Option<PathBuf> {
-    cargo_registry_source_dirs(name, version)
-        .into_iter()
-        .find(|c| c.join("Cargo.toml").is_file())
-}
-
-/// Returns `true` if `dir_name` under `$CARGO_HOME/registry/src` belongs to crates.io.
-pub(crate) fn is_crates_io_registry_dir(dir_name: &str) -> bool {
-    dir_name.starts_with("index.crates.io-") || dir_name == "github.com-1ecc6299db9ec823"
+    find_cargo_registry_source_in(&cargo_home_dir()?, name, version)
 }
 
 /// Looks up `<cargo_home>/registry/src/<crates.io-index>/<name>-<version>/Cargo.toml`.

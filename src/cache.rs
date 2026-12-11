@@ -145,6 +145,18 @@ impl CacheSlot {
         }
     }
 
+    /// Returns the on-disk directory for this slot under `root`.
+    pub(crate) fn dir(&self, root: &Path) -> PathBuf {
+        match self {
+            Self::Registry { name, version } => root
+                .join("crates")
+                .join(name.as_str())
+                .join(version.to_string()),
+            Self::Git { url_hash, commit } => root.join("git").join(url_hash).join(commit),
+            Self::Path { path_hash } => root.join("path").join(path_hash),
+        }
+    }
+
     fn lock_tag(&self) -> String {
         match self {
             Self::Registry { name, version } => format!("r\0{}\0{version}", name.as_str()),
@@ -261,17 +273,7 @@ impl DocsCache {
 
     /// Returns the on-disk directory for any [`CacheSlot`].
     pub fn slot_dir(&self, slot: &CacheSlot) -> PathBuf {
-        match slot {
-            CacheSlot::Registry { name, version } => self
-                .root
-                .join("crates")
-                .join(name.as_str())
-                .join(version.to_string()),
-            CacheSlot::Git { url_hash, commit } => {
-                self.root.join("git").join(url_hash).join(commit)
-            }
-            CacheSlot::Path { path_hash } => self.root.join("path").join(path_hash),
-        }
+        slot.dir(&self.root)
     }
 
     /// Returns the on-disk path for a registry crate version's default `docs.json`.
