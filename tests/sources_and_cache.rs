@@ -8,14 +8,14 @@ use flate2::write::GzEncoder;
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache};
 use rust_docs_mcp::cache_tools::{
     CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam, cache_status,
-    parse_cache_request, remove_crate,
+    cache_task_options, parse_cache_request, remove_crate,
 };
 use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
 use rust_docs_mcp::rustdoc;
 use rust_docs_mcp::sources::{
-    self, FeatureOptions, GitUrl, LoadOptions, Source, SourceLoadError, SourceOrigin,
-    extract_crate_tar_gz, find_cargo_registry_source_in,
+    self, FeatureOptions, GitUrl, LOAD_DEADLINE, LoadOptions, Source, SourceLoadError,
+    SourceOrigin, extract_crate_tar_gz, find_cargo_registry_source_in,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -319,6 +319,7 @@ async fn path_source_auto_feature_fallback_and_separate_variants_and_status() {
         features: FeatureOptions::new(Some(vec!["axum".into()]), None, None).unwrap(),
         members: None,
         force: false,
+        deadline: None,
     };
     let axum_loaded = sources::load(&cache, &docs_rs, &source, &axum_opts, None)
         .await
@@ -337,6 +338,7 @@ async fn path_source_auto_feature_fallback_and_separate_variants_and_status() {
         features: FeatureOptions::new(Some(vec!["actix".into()]), None, None).unwrap(),
         members: None,
         force: false,
+        deadline: None,
     };
     let actix_loaded = sources::load(&cache, &docs_rs, &source, &actix_opts, None)
         .await
@@ -419,6 +421,7 @@ async fn path_workspace_caches_members_and_reports_unknown_member() {
             features: FeatureOptions::Auto,
             members: Some(vec!["nope".into()]),
             force: false,
+            deadline: None,
         },
         None,
     )
@@ -436,6 +439,7 @@ async fn path_workspace_caches_members_and_reports_unknown_member() {
             features: FeatureOptions::Auto,
             members: Some(vec!["crates/alpha".into()]),
             force: false,
+            deadline: None,
         },
         None,
     )
@@ -883,6 +887,51 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
             .index
             .values()
             .any(|i| i.name.as_deref() == Some("edited_fn"))
+    );
+}
+
+#[tokio::test]
+async fn task_ttl_covers_load_deadline_and_load_enforces_deadline() {
+    let opts = cache_task_options(LOAD_DEADLINE);
+    let min_ms = u64::try_from(LOAD_DEADLINE.as_millis()).unwrap();
+    assert!(
+        opts.ttl_ms.is_some_and(|ttl| ttl >= min_ms),
+        "task TTL {:?} must be at least LOAD_DEADLINE ({min_ms}ms)",
+        opts.ttl_ms
+    );
+
+    let slow_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_slow_build_fixture(slow_dir.path());
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+
+    let start = Instant::now();
+    let err = sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Path {
+            path: slow_dir.path().to_path_buf(),
+            name: None,
+        },
+        &LoadOptions {
+            features: FeatureOptions::Auto,
+            members: None,
+            force: false,
+            deadline: Some(Duration::from_millis(250)),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected deadline timeout error, got: {err}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "load deadline did not fire promptly: {:?}",
+        start.elapsed()
     );
 }
 

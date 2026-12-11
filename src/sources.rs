@@ -26,6 +26,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 /// Decompressed `.crate` extraction cap (512 MiB).
 pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+/// Overall wall-clock deadline covering all strategies and members in [`load`].
+pub const LOAD_DEADLINE: Duration = Duration::from_secs(1800);
 
 const TOOLCHAIN_ENV_VAR: &str = "RUST_DOCS_MCP_TOOLCHAIN";
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -398,6 +400,15 @@ pub struct LoadOptions {
     pub members: Option<Vec<String>>,
     /// Bypass cached entries and re-fetch/rebuild.
     pub force: bool,
+    /// Optional override for the overall load deadline (defaults to [`LOAD_DEADLINE`]).
+    pub deadline: Option<Duration>,
+}
+
+impl LoadOptions {
+    /// Returns the effective overall deadline for a load operation.
+    pub fn effective_deadline(&self) -> Duration {
+        self.deadline.unwrap_or(LOAD_DEADLINE)
+    }
 }
 
 /// Source provenance persisted in `source.json`.
@@ -571,6 +582,27 @@ impl SourceLoadError {
 ///
 /// Returns [`SourceLoadError`] if fetching, safe extraction, local compilation, or caching fails.
 pub async fn load(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    source: &Source,
+    options: &LoadOptions,
+    progress: Option<&ProgressSender>,
+) -> Result<LoadedCrate, SourceLoadError> {
+    let deadline = options.effective_deadline();
+    tokio::time::timeout(
+        deadline,
+        load_inner(cache, docs_rs, source, options, progress),
+    )
+    .await
+    .map_err(|_| {
+        SourceLoadError::Command(format!(
+            "crate load timed out after {}s",
+            deadline.as_secs()
+        ))
+    })?
+}
+
+async fn load_inner(
     cache: &DocsCache,
     docs_rs: &DocsRsClient,
     source: &Source,

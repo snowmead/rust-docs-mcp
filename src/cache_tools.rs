@@ -21,6 +21,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Tagged source selector for `cache_crate`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -156,8 +157,19 @@ pub fn parse_cache_request(
             features,
             members: params.members,
             force: params.force,
+            deadline: None,
         },
     ))
+}
+
+/// Builds [`TaskOptions`] whose TTL covers at least `deadline` plus a retention buffer.
+pub fn cache_task_options(deadline: Duration) -> TaskOptions {
+    let ttl_ms = u64::try_from(deadline.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(60_000);
+    TaskOptions::new()
+        .with_ttl_ms(ttl_ms)
+        .with_status_message("Starting crate cache")
 }
 
 /// Executes `cache_crate`: validates upfront, spawns an MCP task only when the client
@@ -178,7 +190,7 @@ pub async fn handle_cache_crate(
         .is_some_and(|c| c.supports_tasks())
     {
         let task = tasks.spawn(
-            TaskOptions::new().with_status_message("Starting crate cache"),
+            cache_task_options(options.effective_deadline()),
             move |task_ctx| {
                 Box::pin(async move {
                     let cancel_ctx = task_ctx.clone();
