@@ -1,13 +1,14 @@
 //! Compact crate overview: rustdoc module tree, features, direct dependencies,
 //! and local `cargo metadata` dependency trees.
 
-use crate::cache::{self, CacheError, CacheSlot, DocsCache};
-use crate::cache_tools::{self, SourceParam};
-use crate::docs_rs::{DocsRsClient, SourceError};
-use crate::domain::{CrateName, CrateVersion, ItemPath, VersionSpec};
+use crate::cache::{self, CacheSlot, DocsCache};
+use crate::cache_tools::SourceParam;
+use crate::docs_rs::DocsRsClient;
+use crate::domain::{CrateName, CrateVersion, ItemPath};
+use crate::mcp;
 use crate::query;
 use crate::rustdoc::{Crate, Item, ItemId, ItemKind, Lenient, Visibility};
-use crate::sources::{self, CrateMetadata as SourceCrateMeta, Source};
+use crate::sources::{self, CrateMetadata as SourceCrateMeta};
 use reqwest::StatusCode;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,6 @@ use std::fmt::{Display, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use thiserror::Error;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
 
@@ -111,71 +111,22 @@ pub async fn crate_overview_structured(
     source: &DocsRsClient,
     params: CrateOverviewParams,
 ) -> Result<(String, CrateOverviewOutput), String> {
-    let name: CrateName = params.crate_name.parse().map_err(err)?;
-    if let Some(m) = params.member.as_deref() {
-        cache::validate_member_name(m).map_err(err)?;
-    }
     let focus: Option<ItemPath> = params
         .focus
         .as_deref()
         .map(str::parse)
         .transpose()
         .map_err(err)?;
-    let explicit = params
-        .source
-        .map(cache_tools::parse_source_param)
-        .transpose()
-        .map_err(err)?;
-
-    let (name, slot, member, ver, is_registry) = match explicit {
-        Some(
-            ref src @ (Source::Git {
-                url: _,
-                reference: _,
-                name: _,
-            }
-            | Source::Path { path: _, name: _ }),
-        ) => {
-            let (slot, member, ver) =
-                sources::resolve_cached_source(cache, src, &name, params.member.as_deref())
-                    .map_err(err)?;
-            (name, slot, member, ver, false)
-        }
-        Some(Source::Registry {
-            name: reg_name,
-            version: reg_spec,
-        }) => {
-            let ver = cache
-                .resolve_version(&reg_name, &reg_spec, || async {
-                    source
-                        .resolve_version(&reg_name, &reg_spec)
-                        .await
-                        .map_err(LoadErr::from)
-                })
-                .await
-                .map_err(err)?;
-            let slot = CacheSlot::registry(reg_name.clone(), ver.clone());
-            (reg_name, slot, None, ver, true)
-        }
-        None => {
-            let spec: VersionSpec = params
-                .version
-                .as_deref()
-                .map_or(Ok(VersionSpec::Latest), str::parse)
-                .map_err(err)?;
-            let ver = cache
-                .resolve_version(&name, &spec, || async {
-                    source
-                        .resolve_version(&name, &spec)
-                        .await
-                        .map_err(LoadErr::from)
-                })
-                .await
-                .map_err(err)?;
-            let slot = CacheSlot::registry(name.clone(), ver.clone());
-            (name, slot, None, ver, true)
-        }
-    };
+    let target = mcp::resolve_target(
+        cache,
+        source,
+        &params.crate_name,
+        params.version.as_deref(),
+        params.source,
+        params.member.as_deref(),
+    )
+    .await
+    .map_err(err)?;
 
     let defaults = [
         OverviewSection::Structure,
@@ -183,34 +134,23 @@ pub async fn crate_overview_structured(
         OverviewSection::Deps,
     ];
     let sections = params.sections.as_deref().unwrap_or(&defaults);
-    let mut out = format!("# {name} {ver}\n");
+    let mut out = format!("# {} {}\n", target.name, target.version);
     let mut structure_out = None;
     let mut features_out = None;
     let mut deps_out = None;
     let mut tree_out = None;
 
     if sections.contains(&OverviewSection::Structure) {
-        let krate = if is_registry {
-            cache
-                .get_or_load(&name, &ver, || async {
-                    source
-                        .fetch_rustdoc_json(&name, &ver)
-                        .await
-                        .map_err(LoadErr::from)
-                })
-                .await
-                .map_err(err)?
-        } else {
-            cache
-                .get_cached_slot(&slot, member.as_deref(), None)
-                .await
-                .ok_or_else(|| {
-                    format!(
-                        "cached docs not found for `{name}` in requested source; call `cache_crate` first"
-                    )
-                })?
-        };
-        let tree = render_structure(&krate, &name, &ver, focus.as_ref(), params.max_depth)?;
+        let krate = mcp::load_target(cache, source, &target)
+            .await
+            .map_err(err)?;
+        let tree = render_structure(
+            &krate,
+            &target.name,
+            &target.version,
+            focus.as_ref(),
+            params.max_depth,
+        )?;
         let _ = writeln!(out, "\n## Structure\n\n```text\n{tree}\n```");
         structure_out = Some(tree);
     }
@@ -219,7 +159,7 @@ pub async fn crate_overview_structured(
         .iter()
         .any(|s| !matches!(s, OverviewSection::Structure))
     {
-        let meta = load_metadata(cache, &slot, &name, &ver, is_registry).await?;
+        let meta = load_metadata(cache, &target.slot, &target.name, &target.version).await?;
         if sections.contains(&OverviewSection::Features) {
             let _ = writeln!(out, "\n## Features\n\n{}", meta.features);
             features_out = Some(meta.features);
@@ -238,8 +178,8 @@ pub async fn crate_overview_structured(
         }
     }
     let data = CrateOverviewOutput {
-        crate_name: name.as_str().to_owned(),
-        version: ver.to_string(),
+        crate_name: target.name.as_str().to_owned(),
+        version: target.version.to_string(),
         structure: structure_out,
         features: features_out,
         deps: deps_out,
@@ -281,14 +221,6 @@ pub fn render_structure(
     };
     ctx.write_node(start, label.as_deref(), 0);
     Ok(ctx.out.trim_end().to_owned())
-}
-
-#[derive(Debug, Error)]
-enum LoadErr {
-    #[error(transparent)]
-    Cache(#[from] CacheError),
-    #[error(transparent)]
-    Source(#[from] SourceError),
 }
 
 struct StructureCtx<'a> {
@@ -578,17 +510,8 @@ async fn load_metadata(
     slot: &CacheSlot,
     name: &CrateName,
     version: &CrateVersion,
-    is_registry: bool,
 ) -> Result<CrateMetadata, String> {
-    load_metadata_with_index_base(
-        cache,
-        slot,
-        name,
-        version,
-        is_registry,
-        SPARSE_INDEX_BASE_URL,
-    )
-    .await
+    load_metadata_with_index_base(cache, slot, name, version, SPARSE_INDEX_BASE_URL).await
 }
 
 async fn load_metadata_with_index_base(
@@ -596,9 +519,15 @@ async fn load_metadata_with_index_base(
     slot: &CacheSlot,
     name: &CrateName,
     version: &CrateVersion,
-    is_registry: bool,
     index_base_url: &str,
 ) -> Result<CrateMetadata, String> {
+    let is_registry = matches!(
+        slot,
+        CacheSlot::Registry {
+            name: _,
+            version: _,
+        }
+    );
     let crate_dir = cache.slot_dir(slot);
     let meta_path = crate_dir.join("metadata.json");
 
@@ -1119,7 +1048,7 @@ app 0.1.0
         fs::write(slot_dir.join("source.json"), src_meta.to_string()).unwrap();
 
         let base = format!("http://{addr}");
-        let meta = load_metadata_with_index_base(&cache, &slot, &name, &ver, true, &base)
+        let meta = load_metadata_with_index_base(&cache, &slot, &name, &ver, &base)
             .await
             .expect("registry slot with source.json must fall back to sparse index");
         assert!(
@@ -1144,7 +1073,7 @@ app 0.1.0
         .unwrap();
         fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
 
-        let meta2 = load_metadata_with_index_base(&cache, &slot, &name, &ver, true, &base)
+        let meta2 = load_metadata_with_index_base(&cache, &slot, &name, &ver, &base)
             .await
             .expect("unresolvable extracted registry source must fall back to sparse index");
         assert!(meta2.features.contains("- `default`: std"));
@@ -1191,14 +1120,14 @@ app 0.1.0
         fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
 
         let base = format!("http://{addr}");
-        let first = load_metadata_with_index_base(&cache, &slot, &name, &ver, true, &base)
+        let first = load_metadata_with_index_base(&cache, &slot, &name, &ver, &base)
             .await
             .expect("first call falls back to sparse index");
         assert!(first.features.contains("- `default`: std"));
         server.join().unwrap();
 
         // Second call must hit cached metadata.json without re-running cargo metadata or fetching.
-        let second = load_metadata_with_index_base(&cache, &slot, &name, &ver, true, &base)
+        let second = load_metadata_with_index_base(&cache, &slot, &name, &ver, &base)
             .await
             .expect("second call must reuse cached fallback metadata without network");
         assert_eq!(second.features, first.features);
