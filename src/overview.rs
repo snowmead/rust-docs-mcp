@@ -558,12 +558,16 @@ where
     let body = fetch_index().await?;
     let mut meta = parse_sparse_index_metadata(&body, name, version)?;
     meta.local_metadata = local_state;
-    let bytes = serde_json::to_vec(&meta).map_err(err)?;
+    store_metadata(meta_path, &meta).await?;
+    Ok(meta)
+}
+
+async fn store_metadata(meta_path: PathBuf, meta: &CrateMetadata) -> Result<(), String> {
+    let bytes = serde_json::to_vec(meta).map_err(err)?;
     tokio::task::spawn_blocking(move || cache::write_atomic(&meta_path, &bytes))
         .await
         .map_err(err)?
-        .map_err(err)?;
-    Ok(meta)
+        .map_err(err)
 }
 
 fn local_manifest_in(
@@ -596,9 +600,7 @@ async fn load_disk_metadata(
     let reg_probe = (is_registry && want_tree).then(|| (name.clone(), version.clone()));
     let (cached, manifest) =
         tokio::task::spawn_blocking(move || -> (Option<CrateMetadata>, Option<PathBuf>) {
-            let cached = fs::read(dir.join("metadata.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<CrateMetadata>(&b).ok());
+            let cached = sources::read_json::<CrateMetadata>(&dir.join("metadata.json"));
             // Only probe `$CARGO_HOME` when no cached docs.rs-only `metadata.json` already exists.
             let probe = cached
                 .is_none()
@@ -632,31 +634,42 @@ async fn load_disk_metadata(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let has_lockfile = manifest_dir.join("Cargo.lock").is_file();
-    let (_tmp_copy, run_manifest) = if has_lockfile {
-        (None, manifest)
+    let prepared = if has_lockfile {
+        Ok((None, manifest))
     } else {
         let src_dir = manifest_dir.clone();
-        let copy_res = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, String> {
-            let tmp = tempfile::tempdir().map_err(err)?;
-            copy_source_for_metadata(&src_dir, &src_dir, tmp.path()).map_err(err)?;
-            Ok(tmp)
-        })
-        .await
-        .map_err(err)?;
-        match copy_res {
-            Ok(tmp) => {
+        tokio::task::spawn_blocking(
+            move || -> Result<(Option<tempfile::TempDir>, PathBuf), String> {
+                let tmp = tempfile::tempdir().map_err(err)?;
+                copy_source_for_metadata(&src_dir, &src_dir, tmp.path()).map_err(err)?;
                 let path = tmp.path().join("Cargo.toml");
-                (Some(tmp), path)
-            }
-            Err(_) if is_registry => {
-                return Ok(DiskMetadata::Missing {
-                    local_state: LocalMetadataState::Unavailable,
-                });
-            }
-            Err(e) => return Err(e),
-        }
+                Ok((Some(tmp), path))
+            },
+        )
+        .await
+        .map_err(err)?
     };
 
+    let meta = match local_metadata(prepared, has_lockfile, name, version).await {
+        Ok(meta) => meta,
+        Err(_) if is_registry => {
+            return Ok(DiskMetadata::Missing {
+                local_state: LocalMetadataState::Unavailable,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    store_metadata(crate_dir.join("metadata.json"), &meta).await?;
+    Ok(DiskMetadata::Ready(meta))
+}
+
+async fn local_metadata(
+    prepared: Result<(Option<tempfile::TempDir>, PathBuf), String>,
+    has_lockfile: bool,
+    name: &CrateName,
+    version: &CrateVersion,
+) -> Result<CrateMetadata, String> {
+    let (_tmp_copy, run_manifest) = prepared?;
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1", "--offline"]);
     if has_lockfile {
@@ -666,43 +679,17 @@ async fn load_disk_metadata(
         .arg(&run_manifest)
         .env("CARGO_TERM_COLOR", "never");
     sources::sanitize_cargo_env(&mut cmd);
-    let out = match sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata").await {
-        Ok(out) => out,
-        Err(_) if is_registry => {
-            return Ok(DiskMetadata::Missing {
-                local_state: LocalMetadataState::Unavailable,
-            });
-        }
-        Err(e) => return Err(err(e)),
-    };
+    let out = sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata")
+        .await
+        .map_err(err)?;
     if !out.status.success() {
-        if is_registry {
-            return Ok(DiskMetadata::Missing {
-                local_state: LocalMetadataState::Unavailable,
-            });
-        }
         return Err(format!(
             "`cargo metadata` failed (exit {:?}): {}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let meta = match extract_cargo_metadata(&out.stdout, name, version) {
-        Ok(meta) => meta,
-        Err(_) if is_registry => {
-            return Ok(DiskMetadata::Missing {
-                local_state: LocalMetadataState::Unavailable,
-            });
-        }
-        Err(e) => return Err(e),
-    };
-    let bytes = serde_json::to_vec(&meta).map_err(err)?;
-    let meta_path = crate_dir.join("metadata.json");
-    tokio::task::spawn_blocking(move || cache::write_atomic(&meta_path, &bytes))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
-    Ok(DiskMetadata::Ready(meta))
+    extract_cargo_metadata(&out.stdout, name, version)
 }
 
 fn copy_source_for_metadata(root: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
