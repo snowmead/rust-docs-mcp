@@ -10,6 +10,7 @@ use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock, ProtocolVersion, Tool};
 use rust_docs_mcp::cache::write_atomic;
+use rust_docs_mcp::rustdoc;
 use rust_docs_mcp::surface::{
     self, CACHE_RESOURCE_URI, CacheStatus, CachedCrate, IMMUTABLE_TTL_MS, ITEM_RESOURCE_TEMPLATE,
     MUTABLE_VERSION_TTL_MS, SERVER_INSTRUCTIONS, SOURCE_RESOURCE_TEMPLATE, StructuredResult,
@@ -18,6 +19,8 @@ use rust_docs_mcp::surface::{
 use serde_json::{Value, json};
 use std::fs;
 use tempfile::TempDir;
+
+const ITOA_V61: &[u8] = include_bytes!("fixtures/itoa-1.0.19-v61.json.zst");
 
 fn meta_2026() -> Value {
     json!({
@@ -485,11 +488,17 @@ fn completions_for_crate_version_and_item_path_work_offline() {
 }
 
 #[test]
-fn item_path_completion_skips_source_only_newer_version() {
+fn completion_offers_what_reads_load_including_variant_only_versions() {
     let dir = TempDir::new().unwrap();
     seed_semver(dir.path(), "1.0.27");
     let source_only = dir.path().join("crates/semver/1.0.28/source/src/lib.rs");
     write_atomic(&source_only, b"pub struct Version;\n").unwrap();
+    // `itoa` is cached only as one feature variant, which an item read with omitted
+    // feature options loads.
+    let itoa_variant = dir
+        .path()
+        .join("crates/itoa/1.0.19/variants/feature-only/docs.json");
+    write_atomic(&itoa_variant, &rustdoc::decode_bytes(ITOA_V61).unwrap()).unwrap();
 
     let mut client = StdioClient::spawn(dir.path());
     let _init = client.request(&json!({
@@ -524,6 +533,43 @@ fn item_path_completion_skips_source_only_newer_version() {
         vals.contains(&"semver::Version"),
         "expected item completions from 1.0.27 with docs.json, got {vals:?}"
     );
+
+    let resp = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+            "argument": { "name": "path", "value": "Buf" },
+            "context": { "arguments": { "crate": "itoa", "version": "latest" } }
+        }
+    }));
+    assert_eq!(
+        resp["result"]["completion"]["values"],
+        json!(["itoa::Buffer"]),
+        "got: {resp}"
+    );
+
+    // Crate and version completion list the variant-only version too.
+    for (id, argument, value, expected) in [
+        (4, "crate", "ito", json!(["itoa"])),
+        (5, "version", "1.", json!(["1.0.19"])),
+    ] {
+        let resp = client.request(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+                "argument": { "name": argument, "value": value },
+                "context": { "arguments": { "crate": "itoa" } }
+            }
+        }));
+        assert_eq!(
+            resp["result"]["completion"]["values"], expected,
+            "got: {resp}"
+        );
+    }
     client.shutdown();
 }
 

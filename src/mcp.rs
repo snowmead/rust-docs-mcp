@@ -1,6 +1,6 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
-use crate::cache::{CacheError, CacheSlot, Docs, DocsCache};
+use crate::cache::{CacheError, CacheSlot, CachedDocs, Docs, DocsCache, ReadableDocs};
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
@@ -237,6 +237,16 @@ struct LoadedCrate {
     krate: Arc<Docs>,
 }
 
+/// The targets and sections that one `get_item` call renders.
+struct RenderRequest {
+    raw_targets: Vec<String>,
+    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
+    sections: Vec<IncludeSection>,
+    ctx_lines: usize,
+    /// Why a missing registry source archive could not be fetched, added to source misses.
+    source_fetch_err: Option<String>,
+}
+
 struct RenderedItems {
     crate_name: CrateName,
     version: CrateVersion,
@@ -375,48 +385,28 @@ impl McpServer {
             .context_lines
             .unwrap_or(DEFAULT_CONTEXT_LINES)
             .min(MAX_CONTEXT_LINES);
-        let cache = Arc::clone(&self.cache);
-
-        let mut source_fetch_err = None;
-        if sections.contains(&IncludeSection::Source)
+        let source_fetch_err = if sections.contains(&IncludeSection::Source)
             && let CacheSlot::Registry { name, version } = &loaded.target.slot
+            && let Err(err) =
+                sources::fetch_registry_source_if_missing(&self.cache, &self.source, name, version)
+                    .await
         {
-            let root = self.cache.root().to_path_buf();
-            let n = name.clone();
-            let v = version.clone();
-            let has_local = tokio::task::spawn_blocking(move || {
-                source::candidate_source_roots(&root, &n, &v)
-                    .iter()
-                    .any(|p| p.is_dir())
-            })
-            .await?;
-            if !has_local
-                && let Err(err) = sources::fetch_registry_source_if_missing(
-                    &self.cache,
-                    &self.source,
-                    name,
-                    version,
-                )
-                .await
-            {
-                source_fetch_err = Some(format!(
-                    "failed to fetch source archive ({err}); run `cache_crate` when online or build locally with Cargo"
-                ));
-            }
-        }
-
-        tokio::task::spawn_blocking(move || {
-            render_targets_blocking(
-                loaded,
-                &cache,
-                raw_targets,
-                parsed_targets,
-                &sections,
-                ctx_lines,
-                source_fetch_err.as_deref(),
-            )
-        })
-        .await?
+            Some(format!(
+                "failed to fetch source archive ({err}); run `cache_crate` when online or build locally with Cargo"
+            ))
+        } else {
+            None
+        };
+        let cache = Arc::clone(&self.cache);
+        let request = RenderRequest {
+            raw_targets,
+            parsed_targets,
+            sections,
+            ctx_lines,
+            source_fetch_err,
+        };
+        tokio::task::spawn_blocking(move || render_targets_blocking(loaded, &cache, request))
+            .await?
     }
 
     async fn load_crate(
@@ -488,14 +478,15 @@ pub(crate) async fn resolve_target(
             (name, spec)
         }
     };
-    let version = cache
-        .resolve_version_for(&reg_name, &spec, variant.as_deref(), || async {
-            docs_rs
-                .resolve_version(&reg_name, &spec)
-                .await
-                .map_err(ToolError::from)
-        })
-        .await?;
+    let version = resolve_read_version(
+        cache,
+        docs_rs,
+        &reg_name,
+        &spec,
+        variant.as_deref(),
+        &features,
+    )
+    .await?;
     let slot = CacheSlot::registry(reg_name.clone(), version.clone());
     Ok(CrateTarget {
         name: reg_name,
@@ -505,6 +496,46 @@ pub(crate) async fn resolve_target(
         features,
         variant,
     })
+}
+
+/// Resolves the registry version that a read tool loads, preferring cached docs.
+async fn resolve_read_version(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    name: &CrateName,
+    spec: &VersionSpec,
+    variant: Option<&str>,
+    features: &FeatureOptions,
+) -> Result<CrateVersion, ToolError> {
+    if let Some(key) = variant {
+        // Read tools never build a feature variant, so a crates.io version could not load,
+        // and caching one would hide the version that `cache_crate` builds.
+        return cache
+            .resolve_version_for(name, spec, CachedDocs::Variant(key.to_owned()), || async {
+                Err(variant_not_cached(name, features))
+            })
+            .await;
+    }
+    // A cached version whose variants need a choice beats crates.io, so the ambiguity error
+    // appears offline. It stays out of the resolution TTL, which keeps readable answers only.
+    if cache
+        .find_cached_version(name, spec, CachedDocs::Readable)
+        .await?
+        .is_none()
+        && let Some(version) = cache
+            .find_cached_version(name, spec, CachedDocs::Any)
+            .await?
+    {
+        return Ok(version);
+    }
+    cache
+        .resolve_version_for(name, spec, CachedDocs::Readable, || async {
+            docs_rs
+                .resolve_version(name, spec)
+                .await
+                .map_err(ToolError::from)
+        })
+        .await
 }
 
 pub(crate) async fn load_target(
@@ -517,13 +548,7 @@ pub(crate) async fn load_target(
         return cache
             .get_cached_slot(&target.slot, target.member.as_deref(), Some(&vk))
             .await
-            .ok_or_else(|| {
-                SourceLoadError::Invalid(format!(
-                    "cached docs not found for `{}` ({}); call `cache_crate` with the same features first",
-                    target.name, target.features
-                ))
-                .into()
-            });
+            .ok_or_else(|| variant_not_cached(&target.name, &target.features));
     }
     match &target.slot {
         CacheSlot::Registry { name, version } => {
@@ -553,6 +578,13 @@ pub(crate) async fn load_target(
     }
 }
 
+fn variant_not_cached(name: &CrateName, features: &FeatureOptions) -> ToolError {
+    SourceLoadError::Invalid(format!(
+        "cached docs not found for `{name}` ({features}); call `cache_crate` with the same features first"
+    ))
+    .into()
+}
+
 async fn resolve_effective_variant(
     cache: &DocsCache,
     target: &CrateTarget,
@@ -565,29 +597,23 @@ async fn resolve_effective_variant(
         base_dir = base_dir.join("members").join(m);
     }
     let crate_name = target.name.clone();
-    tokio::task::spawn_blocking(move || {
-        if base_dir.join("docs.json").is_file() {
-            return Ok(None);
-        }
-        let variants = crate::cache::cached_variants_in(&base_dir);
-        match variants.as_slice() {
-            [] => Ok(None),
-            [only] => Ok(Some(only.clone())),
-            many => {
-                let labels: Vec<String> = many
-                    .iter()
-                    .map(|k| {
-                        let meta_path = base_dir.join("variants").join(k).join("variant.json");
-                        read_json::<VariantMetadata>(&meta_path)
-                            .map_or_else(|| k.clone(), |vm| vm.requested.to_string())
-                    })
-                    .collect();
-                Err(SourceLoadError::Invalid(format!(
-                    "multiple feature variants are cached for `{crate_name}` ({}); pass `features`, `no_default_features`, or `all_features` to select one",
-                    labels.join(", ")
-                ))
-                .into())
-            }
+    tokio::task::spawn_blocking(move || match ReadableDocs::in_dir(&base_dir) {
+        ReadableDocs::Automatic | ReadableDocs::Missing => Ok(None),
+        ReadableDocs::Variant(key) => Ok(Some(key)),
+        ReadableDocs::Ambiguous(keys) => {
+            let labels: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    let meta_path = base_dir.join("variants").join(&k).join("variant.json");
+                    read_json::<VariantMetadata>(&meta_path)
+                        .map_or(k, |vm| vm.requested.to_string())
+                })
+                .collect();
+            Err(SourceLoadError::Invalid(format!(
+                "multiple feature variants are cached for `{crate_name}` ({}); pass `features`, `no_default_features`, or `all_features` to select one",
+                labels.join(", ")
+            ))
+            .into())
         }
     })
     .await?
@@ -596,12 +622,17 @@ async fn resolve_effective_variant(
 fn render_targets_blocking(
     loaded: LoadedCrate,
     cache: &DocsCache,
-    raw_targets: Vec<String>,
-    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
-    sections: &[IncludeSection],
-    ctx_lines: usize,
-    source_fetch_err: Option<&str>,
+    request: RenderRequest,
 ) -> Result<RenderedItems, ToolError> {
+    let RenderRequest {
+        raw_targets,
+        parsed_targets,
+        sections,
+        ctx_lines,
+        source_fetch_err,
+    } = request;
+    let sections = sections.as_slice();
+    let source_fetch_err = source_fetch_err.as_deref();
     let want_source = sections.contains(&IncludeSection::Source);
     let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
     let mut reader = want_source.then(|| {

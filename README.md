@@ -140,12 +140,15 @@ Cache, documentation, search, and dependency tools accept the same three fields:
 `all_features: true` cannot be combined with a feature list or
 `no_default_features: true`. Explicit requests never fall back to another set.
 
-Feature selections are separate cache variants. Names are sorted and deduplicated
-before computing the cache key. A query must supply the same feature options as
-the cache request to use that variant. Omitted options select the automatic
-fallback variant, regardless of which variant was cached last. Queries generate
-missing variants from the cached source. Item IDs belong to a variant; pass its
-feature options when requesting an item's docs, details, or source.
+Feature selections are separate cache variants. Names are sorted and
+deduplicated before computing the cache key. A query must supply the same
+feature options as the cache request to use that variant. Omitted options read
+the automatic fallback variant when it is cached. Otherwise they read the only
+cached variant. For `latest` or a range, they pick the newest version they can
+read without a choice, and they fail with an error only when every matching
+cached version has several variants. Queries do not build missing variants; run
+`cache_crate` with the same options first. Item IDs belong to a variant; pass
+its feature options when requesting an item's docs, details, or source.
 
 ```json
 {"crate_name":"leptos-use","version":"0.15.8","features":["axum"],"pattern":"use_"}
@@ -153,8 +156,9 @@ feature options when requesting an item's docs, details, or source.
 
 Use this request with `search_items_preview` to search a selected feature set.
 `list_cached_crates` and `list_crate_versions` report each variant's requested
-features, effective features, and toolchain. Dependency metadata uses the same
-successful feature selection as the docs, including automatic fallback.
+features, effective features, and toolchain. In `crate_overview`, feature
+options select the docs that `structure` reads; `tree` resolves Cargo's default
+features.
 
 Search and listing include public `use` declarations and renamed imports.
 `get_item_details` returns the import signature and a `reexport` object containing

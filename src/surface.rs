@@ -1,6 +1,6 @@
 //! MCP surface metadata, structured output helpers, resources, and completions.
 
-use crate::cache::{CacheSlot, DocsCache};
+use crate::cache::{CacheSlot, CachedDocs, DocsCache, ReadableDocs};
 use crate::docs_rs::SourceError;
 use crate::domain::{CrateName, CrateVersion, ItemPath, VersionSpec};
 use crate::mcp::{GetItemParams, McpServer, ToolError};
@@ -507,13 +507,21 @@ async fn complete_item_paths(
     let Ok(spec) = raw_ver.map_or(Ok(VersionSpec::Latest), str::parse::<VersionSpec>) else {
         return Vec::new();
     };
-    let Ok(Some(ver)) = cache.find_cached_version(&name, &spec).await else {
-        return Vec::new();
-    };
-    let Some(krate) = cache
-        .get_cached_slot(&CacheSlot::registry(name, ver), None, None)
+    // Complete from the same version and docs that the item resource read loads.
+    let Ok(Some(ver)) = cache
+        .find_cached_version(&name, &spec, CachedDocs::Readable)
         .await
     else {
+        return Vec::new();
+    };
+    let slot = CacheSlot::registry(name, ver);
+    let dir = cache.slot_dir(&slot);
+    let variant = match blocking(move || ReadableDocs::in_dir(&dir)).await {
+        Ok(ReadableDocs::Automatic) => None,
+        Ok(ReadableDocs::Variant(key)) => Some(key),
+        Ok(ReadableDocs::Ambiguous(_) | ReadableDocs::Missing) | Err(_) => return Vec::new(),
+    };
+    let Some(krate) = cache.get_cached_slot(&slot, None, variant.as_deref()).await else {
         return Vec::new();
     };
     let p = prefix.to_ascii_lowercase();
@@ -747,7 +755,7 @@ fn scan_variants(base: &Path) -> Vec<CachedVariant> {
 
 fn cached_versions_in(crate_dir: &Path) -> Vec<Version> {
     let mut vers: Vec<Version> = dir_entries(crate_dir)
-        .filter(|e| e.path().join("docs.json").is_file() || e.path().join("source").is_dir())
+        .filter(|e| CachedDocs::Any.is_cached_in(&e.path()) || e.path().join("source").is_dir())
         .filter_map(|e| Version::parse(&e.file_name().into_string().ok()?).ok())
         .collect();
     vers.sort_by(|a, b| b.cmp(a));
@@ -1016,15 +1024,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn crate_completion_does_not_scan_full_cache_tree() {
+    async fn crate_completion_lists_matching_crate_dirs_without_scanning_trees() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::time::Duration;
 
         let dir = tempfile::TempDir::new().unwrap();
+        // Only `semver` passes every filter: `sem bad` is no crate name, `semverx` has no
+        // cached version, and `other` does not match the prefix.
+        for cached in ["semver", "sem bad", "other"] {
+            let docs = dir
+                .path()
+                .join("crates")
+                .join(cached)
+                .join("1.0.28/docs.json");
+            fs::create_dir_all(docs.parent().unwrap()).unwrap();
+            fs::write(docs, b"{}").unwrap();
+        }
+        fs::create_dir_all(dir.path().join("crates/semverx")).unwrap();
         let ver_dir = dir.path().join("crates/semver/1.0.28");
-        fs::create_dir_all(&ver_dir).unwrap();
-        fs::write(ver_dir.join("docs.json"), b"{}").unwrap();
 
         // A FIFO at `source.json` blocks if completion invokes `scan_cache_sync`.
         let fifo = ver_dir.join("source.json");
@@ -1039,7 +1057,8 @@ mod tests {
         }))
         .unwrap();
 
-        let outcome = tokio::time::timeout(Duration::from_millis(300), complete(&cache, req)).await;
+        // A regression blocks on the FIFO forever; the timeout only turns that hang into a failure.
+        let outcome = tokio::time::timeout(Duration::from_secs(10), complete(&cache, req)).await;
         if outcome.is_err() {
             // Unblock the lingering reader before failing so the runtime can exit cleanly.
             let _ = fs::OpenOptions::new().write(true).open(&fifo);

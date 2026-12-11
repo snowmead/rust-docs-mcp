@@ -1,6 +1,6 @@
 //! Cache atomicity, per-crate lock deduplication, and in-memory LRU tests.
 
-use rust_docs_mcp::cache::{CacheError, DocsCache, write_atomic};
+use rust_docs_mcp::cache::{CacheError, CacheSlot, DocsCache, write_atomic};
 use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
 use std::fs;
 use std::num::NonZeroUsize;
@@ -160,6 +160,19 @@ async fn resolve_version_prefers_highest_matching_cached_version_offline() {
         .await
         .unwrap();
 
+    // A newer version cached only as a feature variant has no automatic docs for
+    // `cache_crate`, so `latest` must not pick it. An exact request for it needs no lookup.
+    let v29 = CrateVersion::new("1.0.29".parse().unwrap());
+    write_atomic(
+        &cache.slot_variant_json_path(
+            &CacheSlot::registry(name.clone(), v29.clone()),
+            None,
+            Some("feature-only"),
+        ),
+        SEMVER_V61,
+    )
+    .unwrap();
+
     let latest = cache
         .resolve_version::<CacheError, _, _>(&name, &VersionSpec::Latest, || async {
             panic!("should resolve latest from cache without network");
@@ -167,6 +180,17 @@ async fn resolve_version_prefers_highest_matching_cached_version_offline() {
         .await
         .unwrap();
     assert_eq!(latest, v28);
+    let exact = cache
+        .resolve_version::<CacheError, _, _>(
+            &name,
+            &VersionSpec::Exact(v29.as_semver().clone()),
+            || async {
+                panic!("should resolve an exact cached version without network");
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact, v29);
 
     let req: VersionSpec = "<1.0.28".parse().unwrap();
     let bounded = cache

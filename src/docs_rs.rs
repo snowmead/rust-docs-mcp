@@ -78,9 +78,18 @@ pub enum SourceError {
 #[derive(Clone)]
 pub struct DocsRsClient {
     client: reqwest::Client,
-    index_base: String,
-    docs_base: String,
-    archive_base: String,
+    endpoints: Endpoints,
+}
+
+/// Base URLs that a [`DocsRsClient`] fetches from, without trailing slashes.
+#[derive(Debug, Clone)]
+pub struct Endpoints {
+    /// crates.io sparse index, such as `https://index.crates.io`.
+    pub index: String,
+    /// docs.rs, such as `https://docs.rs`.
+    pub docs: String,
+    /// `.crate` archive downloads, such as `https://static.crates.io/crates`.
+    pub archive: String,
 }
 
 impl DocsRsClient {
@@ -90,23 +99,19 @@ impl DocsRsClient {
     ///
     /// Returns [`SourceError::HttpClientInit`] if the TLS/HTTP client cannot be built.
     pub fn new() -> Result<Self, SourceError> {
-        Self::with_base_urls(
-            INDEX_BASE_URL.to_owned(),
-            DOCS_BASE_URL.to_owned(),
-            CRATE_ARCHIVE_BASE_URL.to_owned(),
-        )
+        Self::with_endpoints(Endpoints {
+            index: INDEX_BASE_URL.to_owned(),
+            docs: DOCS_BASE_URL.to_owned(),
+            archive: CRATE_ARCHIVE_BASE_URL.to_owned(),
+        })
     }
 
-    /// Creates a client with custom base URLs for sparse index, docs.rs, and `.crate` archives.
+    /// Creates a client that fetches from custom [`Endpoints`].
     ///
     /// # Errors
     ///
     /// Returns [`SourceError::HttpClientInit`] if the TLS/HTTP client cannot be built.
-    pub fn with_base_urls(
-        index_base: String,
-        docs_base: String,
-        archive_base: String,
-    ) -> Result<Self, SourceError> {
+    pub fn with_endpoints(endpoints: Endpoints) -> Result<Self, SourceError> {
         let user_agent = format!(
             "{}/{} (+{})",
             env!("CARGO_PKG_NAME"),
@@ -119,35 +124,17 @@ impl DocsRsClient {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(SourceError::HttpClientInit)?;
-        Ok(Self {
-            client,
-            index_base,
-            docs_base,
-            archive_base,
-        })
+        Ok(Self { client, endpoints })
     }
 
     /// Returns the `.crate` archive download URL for `(name, version)`.
     pub(crate) fn crate_archive_url(&self, name: &CrateName, version: &CrateVersion) -> String {
-        format!("{}/{name}/{name}-{version}.crate", self.archive_base)
+        format!("{}/{name}/{name}-{version}.crate", self.endpoints.archive)
     }
 
     /// Returns the underlying configured HTTP client for registry archive downloads.
     pub(crate) fn http_client(&self) -> &reqwest::Client {
         &self.client
-    }
-
-    /// Fetches the raw crates.io sparse-index body for `name`.
-    pub(crate) async fn index_body(&self, name: &CrateName) -> Result<String, SourceError> {
-        let url = format!("{}/{}", self.index_base, name.sparse_index_path());
-        let bytes = self
-            .get_bytes(url, MAX_INDEX_BYTES, |status| {
-                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
-                    crate_name: name.clone(),
-                })
-            })
-            .await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
@@ -160,8 +147,7 @@ impl DocsRsClient {
         name: &CrateName,
         spec: &VersionSpec,
     ) -> Result<CrateVersion, SourceError> {
-        let body = self.index_body(name).await?;
-        resolve_from_index_lines(&body, spec, name)
+        resolve_from_index_lines(&self.sparse_index(name).await?, spec, name)
     }
 
     /// Fetches the SHA-256 hex checksum for `(name, version)` from the crates.io sparse index.
@@ -174,8 +160,25 @@ impl DocsRsClient {
         name: &CrateName,
         version: &CrateVersion,
     ) -> Result<String, SourceError> {
-        let body = self.index_body(name).await?;
-        parse_checksum_from_index(&body, name, version)
+        parse_checksum_from_index(&self.sparse_index(name).await?, name, version)
+    }
+
+    /// Fetches the newline-delimited crates.io sparse index file for `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::CrateNotFound`] on HTTP 404, or another [`SourceError`] if the
+    /// request fails or the body exceeds the index byte cap.
+    pub(crate) async fn sparse_index(&self, name: &CrateName) -> Result<String, SourceError> {
+        let url = format!("{}/{}", self.endpoints.index, name.sparse_index_path());
+        let bytes = self
+            .get_bytes(url, MAX_INDEX_BYTES, |status| {
+                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
+                    crate_name: name.clone(),
+                })
+            })
+            .await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// Downloads raw (possibly zstd-compressed) rustdoc JSON bytes for `(name, version)`.
@@ -188,7 +191,7 @@ impl DocsRsClient {
         name: &CrateName,
         version: &CrateVersion,
     ) -> Result<Vec<u8>, SourceError> {
-        let url = format!("{}/crate/{name}/{version}/json", self.docs_base);
+        let url = format!("{}/crate/{name}/{version}/json", self.endpoints.docs);
         self.get_bytes(url, MAX_RUSTDOC_RESPONSE_BYTES, |status| {
             matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE).then(|| {
                 SourceError::DocsRsUnavailable {
@@ -365,70 +368,5 @@ mod tests {
         );
         let missing = CrateVersion::new("9.9.9".parse().unwrap());
         assert!(parse_checksum_from_index(&index, &name, &missing).is_err());
-    }
-
-    #[tokio::test]
-    async fn get_bytes_enforces_response_size_cap() {
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let responses = [
-                "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\nhello"
-                    .to_owned(),
-                format!(
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
-                    "x".repeat(128)
-                ),
-                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_owned(),
-            ];
-            for resp in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut req = [0u8; 1024];
-                let _ = stream.read(&mut req);
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-
-        let client = DocsRsClient::new().unwrap();
-        // 1. Oversized Content-Length header rejected immediately.
-        let err1 = client
-            .get_bytes(
-                format!("http://{addr}/cl"),
-                MAX_RUSTDOC_RESPONSE_BYTES,
-                |_| None,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err1,
-            SourceError::ResponseTooLarge {
-                url: _,
-                limit_bytes: MAX_RUSTDOC_RESPONSE_BYTES
-            }
-        ));
-
-        // 2. Oversized streamed body without Content-Length rejected mid-stream.
-        let err2 = client
-            .get_bytes(format!("http://{addr}/stream"), 64, |_| None)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err2,
-            SourceError::ResponseTooLarge {
-                url: _,
-                limit_bytes: 64
-            }
-        ));
-
-        // 3. Body within cap succeeds.
-        let ok = client
-            .get_bytes(format!("http://{addr}/ok"), 64, |_| None)
-            .await
-            .unwrap();
-        assert_eq!(ok, b"hello");
-        server.join().unwrap();
     }
 }
