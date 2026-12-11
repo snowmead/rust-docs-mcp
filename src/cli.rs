@@ -15,8 +15,6 @@ use rmcp::service::serve_directly;
 use rmcp::transport::OneshotTransport;
 use semver::Version;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -410,7 +408,7 @@ pub fn verify_sha256(checksums_text: &str, asset: &str, bytes: &[u8]) -> Result<
         .ok_or_else(|| CliError::MissingChecksum {
             asset: asset.to_owned(),
         })?;
-    let actual = sha256_hex(bytes);
+    let actual = cache::short_sha256_hex(bytes, 32);
     if actual != expected {
         return Err(CliError::ChecksumMismatch {
             asset: asset.to_owned(),
@@ -825,14 +823,6 @@ pub fn install_self_to_dir(target_dir: &Path, force: bool) -> Result<PathBuf, Cl
     let bytes = std::fs::read(&current).map_err(io_err(&current))?;
     replace_binary_atomic(&dest, &bytes)?;
     Ok(dest)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
 }
 
 fn replace_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), CliError> {

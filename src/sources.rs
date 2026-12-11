@@ -2158,17 +2158,9 @@ fn fingerprint_source_tree_with_limits(
             }
         }
     }
-    let hex16 = |digest: &[u8]| {
-        let mut hex = String::with_capacity(32);
-        for b in &digest[..16] {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{b:02x}");
-        }
-        hex
-    };
     Ok(Some(SourceFingerprint {
-        full: hex16(&full_hasher.finalize()),
-        without_lock: hex16(&non_lock_hasher.finalize()),
+        full: crate::cache::hex(&full_hasher.finalize()[..16]),
+        without_lock: crate::cache::hex(&non_lock_hasher.finalize()[..16]),
     }))
 }
 

@@ -720,14 +720,18 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CacheError> {
     Ok(())
 }
 
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 pub(crate) fn short_sha256_hex(bytes: &[u8], byte_len: usize) -> String {
     let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(byte_len * 2);
-    for b in &digest[..byte_len.min(digest.len())] {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    hex(&digest[..byte_len.min(digest.len())])
 }
 
 pub(crate) fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
