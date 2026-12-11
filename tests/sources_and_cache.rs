@@ -2551,7 +2551,8 @@ async fn live_registry_falls_back_to_local_build_for_pre_2025_release() {
         &docs_rs,
         &Source::Registry {
             name: "cfg-if".parse().unwrap(),
-            version: "1.0.0".parse().unwrap(),
+            // docs.rs rebuilt 1.0.0 with rustdoc JSON; it has none for this superseded release.
+            version: "0.1.10".parse().unwrap(),
         },
         &LoadOptions::default(),
         None,
