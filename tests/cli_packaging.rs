@@ -2330,8 +2330,45 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
     fs::set_permissions(&ok_gh, fs::Permissions::from_mode(0o755)).unwrap();
 
     let fail_gh = fail_gh_dir.join("gh");
-    fs::write(&fail_gh, "#!/bin/sh\necho 'invalid bundle' >&2\nexit 1\n").unwrap();
+    fs::write(
+        &fail_gh,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"attestation\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\n\
+         if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\n\
+         echo 'invalid bundle' >&2\n\
+         exit 1\n",
+    )
+    .unwrap();
     fs::set_permissions(&fail_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let unsupported_gh_dir = tmp.path().join("gh-unsupported");
+    let unauth_gh_dir = tmp.path().join("gh-unauth");
+    fs::create_dir_all(&unsupported_gh_dir).unwrap();
+    fs::create_dir_all(&unauth_gh_dir).unwrap();
+
+    // Simulates older distro gh (e.g. Debian 12 2.23.0 / Ubuntu 22.04 2.4.0) with no `attestation`.
+    let unsupported_gh = unsupported_gh_dir.join("gh");
+    fs::write(
+        &unsupported_gh,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"attestation\" ]; then echo 'unknown command' >&2; exit 1; fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&unsupported_gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Simulates logged-out gh where `gh auth status` exits 4.
+    let unauth_gh = unauth_gh_dir.join("gh");
+    fs::write(
+        &unauth_gh,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"attestation\" ] && [ \"$2\" = \"--help\" ]; then exit 0; fi\n\
+         if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo 'not logged in' >&2; exit 4; fi\n\
+         echo 'must authenticate' >&2\n\
+         exit 4\n",
+    )
+    .unwrap();
+    fs::set_permissions(&unauth_gh, fs::Permissions::from_mode(0o755)).unwrap();
 
     // 1. CLI update with passing gh verifies attestation.
     let cli_ok = tmp.path().join("cli-ok");
@@ -2418,11 +2455,65 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
         res,
         cli::UpdateOutcome::Updated {
             asset,
-            sha256: sum,
+            sha256: sum.clone(),
             tag: None,
             attestation: cli::AttestationStatus::SkippedGhMissing,
         }
     );
+
+    // 3b. CLI update when gh lacks `attestation` falls back to checksum only.
+    let cli_unsupported = tmp.path().join("cli-unsupported");
+    let res = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&direct_url),
+            force: false,
+            current_version: env!("CARGO_PKG_VERSION"),
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::ExplicitGh(unsupported_gh),
+        },
+        &cli_unsupported,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res,
+        cli::UpdateOutcome::Updated {
+            asset,
+            sha256: sum.clone(),
+            tag: None,
+            attestation: cli::AttestationStatus::SkippedGhUnsupported,
+        }
+    );
+    assert_eq!(fs::read(&cli_unsupported).unwrap(), payload);
+
+    // 3c. CLI update when gh is logged out falls back to checksum only.
+    let cli_unauth = tmp.path().join("cli-unauth");
+    let res = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&direct_url),
+            force: false,
+            current_version: env!("CARGO_PKG_VERSION"),
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
+            attestation: cli::AttestationPolicy::ExplicitGh(unauth_gh),
+        },
+        &cli_unauth,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        res,
+        cli::UpdateOutcome::Updated {
+            asset,
+            sha256: sum,
+            tag: None,
+            attestation: cli::AttestationStatus::SkippedGhUnauthenticated,
+        }
+    );
+    assert_eq!(fs::read(&cli_unauth).unwrap(), payload);
 
     // 4. install.sh with stubbed passing gh, failing gh, and missing gh.
     let no_gh_path = path_without_bins(tmp.path(), &["claude", "gh"]);
@@ -2499,6 +2590,46 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
         fs::read(sh_fallback_dir.join("rust-docs-mcp")).unwrap(),
         payload
     );
+
+    // 5. install.sh falls back cleanly when gh lacks `attestation` or is logged out.
+    for (label, dir, expected_note) in [
+        (
+            "unsupported",
+            &unsupported_gh_dir,
+            "gh does not support 'attestation'; verified SHA-256 checksum only",
+        ),
+        (
+            "unauth",
+            &unauth_gh_dir,
+            "gh is not authenticated; verified SHA-256 checksum only",
+        ),
+    ] {
+        let sh_dir = tmp.path().join(format!("sh-{label}"));
+        let custom_path = format!("{}:{no_gh_path}", dir.display());
+        let out = Command::new("bash")
+            .arg(install_sh_path())
+            .env("PATH", &custom_path)
+            .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
+            .args(["--install-dir"])
+            .arg(&sh_dir)
+            .args(["--release-url", &direct_url])
+            .args(["--claude-settings"])
+            .arg(tmp.path().join("missing.json"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "[{label}] install.sh should fall back to SHA-256, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains(expected_note),
+            "[{label}] expected note `{expected_note}` in stdout:\n{stdout}"
+        );
+        assert_eq!(fs::read(sh_dir.join("rust-docs-mcp")).unwrap(), payload);
+    }
 }
 
 #[test]

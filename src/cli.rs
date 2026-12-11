@@ -297,10 +297,23 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     tag: _,
                     attestation,
                 } => {
-                    if attestation == AttestationStatus::SkippedGhMissing {
-                        eprintln!(
-                            "note: gh not installed; verified SHA-256 checksum only (install gh to verify GitHub attestations)"
-                        );
+                    match attestation {
+                        AttestationStatus::Verified => {}
+                        AttestationStatus::SkippedGhMissing => {
+                            eprintln!(
+                                "note: gh not installed; verified SHA-256 checksum only (install gh to verify GitHub attestations)"
+                            );
+                        }
+                        AttestationStatus::SkippedGhUnsupported => {
+                            eprintln!(
+                                "note: gh does not support 'attestation'; verified SHA-256 checksum only (upgrade gh to verify GitHub attestations)"
+                            );
+                        }
+                        AttestationStatus::SkippedGhUnauthenticated => {
+                            eprintln!(
+                                "note: gh is not authenticated; verified SHA-256 checksum only (run 'gh auth login' to verify GitHub attestations)"
+                            );
+                        }
                     }
                     println!("Updated {} ({asset}, sha256 {sha256})", path.display());
                 }
@@ -547,6 +560,10 @@ pub enum AttestationStatus {
     Verified,
     /// `gh` was not installed; fell back to SHA-256 verification only.
     SkippedGhMissing,
+    /// Installed `gh` does not support the `attestation` command; fell back to SHA-256 only.
+    SkippedGhUnsupported,
+    /// `gh` is not authenticated (`gh auth status` failed); fell back to SHA-256 only.
+    SkippedGhUnauthenticated,
 }
 
 /// Options controlling [`run_update_with_options`].
@@ -673,15 +690,8 @@ fn verify_binary_attestation(
         AttestationPolicy::ExplicitGh(path) => path.as_path(),
         AttestationPolicy::SkipMissingGh => return Ok(AttestationStatus::SkippedGhMissing),
     };
-    let mut tmp = NamedTempFile::new().map_err(io_err(Path::new("attestation_temp")))?;
-    let tmp_path = tmp.path().to_path_buf();
-    tmp.write_all(bytes).map_err(io_err(&tmp_path))?;
-    tmp.as_file().sync_all().map_err(io_err(&tmp_path))?;
-
-    let output = match std::process::Command::new(gh_program)
-        .args(["attestation", "verify"])
-        .arg(&tmp_path)
-        .args(["--repo", REPO_SLUG])
+    let help_out = match std::process::Command::new(gh_program)
+        .args(["attestation", "--help"])
         .output()
     {
         Ok(out) => out,
@@ -690,6 +700,34 @@ fn verify_binary_attestation(
         }
         Err(err) => return Err(io_err(gh_program)(err)),
     };
+    if !help_out.status.success() {
+        return Ok(AttestationStatus::SkippedGhUnsupported);
+    }
+    let auth_out = match std::process::Command::new(gh_program)
+        .args(["auth", "status"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AttestationStatus::SkippedGhMissing);
+        }
+        Err(err) => return Err(io_err(gh_program)(err)),
+    };
+    if !auth_out.status.success() {
+        return Ok(AttestationStatus::SkippedGhUnauthenticated);
+    }
+
+    let mut tmp = NamedTempFile::new().map_err(io_err(Path::new("attestation_temp")))?;
+    let tmp_path = tmp.path().to_path_buf();
+    tmp.write_all(bytes).map_err(io_err(&tmp_path))?;
+    tmp.as_file().sync_all().map_err(io_err(&tmp_path))?;
+
+    let output = std::process::Command::new(gh_program)
+        .args(["attestation", "verify"])
+        .arg(&tmp_path)
+        .args(["--repo", REPO_SLUG])
+        .output()
+        .map_err(io_err(gh_program))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let detail = if stderr.is_empty() {
