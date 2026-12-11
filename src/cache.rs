@@ -65,7 +65,7 @@ pub enum CacheError {
 }
 
 /// Returns `true` if `raw` is exactly one [`std::path::Component::Normal`] segment.
-pub(crate) fn is_single_normal_component(raw: &str) -> bool {
+fn is_single_normal_component(raw: &str) -> bool {
     if raw.is_empty() || raw.contains(['\0', '/', '\\']) {
         return false;
     }
@@ -186,7 +186,7 @@ impl CacheKey {
         variant: Option<&str>,
     ) -> Result<Self, CacheError> {
         let member = member
-            .map(|m| validate_segment("member", m).map(str::to_owned))
+            .map(|m| validate_member_name(m).map(str::to_owned))
             .transpose()?;
         let variant = variant
             .map(|v| validate_segment("variant", v).map(str::to_owned))
@@ -196,6 +196,15 @@ impl CacheKey {
             member,
             variant,
         })
+    }
+
+    fn lock_tag(&self) -> String {
+        format!(
+            "{}\0{}\0{}",
+            self.slot.lock_tag(),
+            self.member.as_deref().unwrap_or(""),
+            self.variant.as_deref().unwrap_or("")
+        )
     }
 }
 
@@ -226,6 +235,9 @@ impl Docs {
     }
 
     /// Returns the cached [`SearchIndex`] for this crate, building it once on first use.
+    ///
+    /// Callers must pass the same `name` on every call: the first call builds the index and
+    /// later names are ignored. The name only labels a root module that has no name.
     pub fn search_index(&self, name: &CrateName) -> &SearchIndex {
         self.search
             .get_or_init(|| SearchIndex::build(&self.krate, name))
@@ -328,7 +340,7 @@ pub(crate) struct SlotLock {
     _guard: KeyedGuard<CacheSlot>,
 }
 
-/// Disk-backed and memory-cached store of parsed rustdoc [`Crate`] documents.
+/// Disk-backed and memory-cached store of parsed rustdoc [`Docs`].
 pub struct DocsCache {
     root: PathBuf,
     lru: Mutex<LruCache>,
@@ -511,13 +523,7 @@ impl DocsCache {
         if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
             return Ok(hit);
         }
-        let raw_lock_key = format!(
-            "{}\0{}\0{}",
-            key.slot.lock_tag(),
-            key.member.as_deref().unwrap_or(""),
-            key.variant.as_deref().unwrap_or("")
-        );
-        let _file_lock = acquire_file_lock(self.lock_file("", &raw_lock_key)).await?;
+        let _file_lock = acquire_file_lock(self.lock_file("", &key.lock_tag())).await?;
         if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
             return Ok(hit);
         }
@@ -782,16 +788,23 @@ async fn decode_parse_and_store(path: PathBuf, raw_bytes: Vec<u8>) -> Result<Cra
 mod tests {
     use super::*;
 
+    const MINIMAL: &[u8] = br#"{"root":0,"format_version":61,"index":{"0":{"id":0,"name":"demo","inner":{"module":{"items":[]}}}},"paths":{}}"#;
+
+    fn demo() -> (CrateName, CrateVersion) {
+        (
+            "demo".parse().unwrap(),
+            CrateVersion::new("0.1.0".parse().unwrap()),
+        )
+    }
+
     #[tokio::test]
     async fn locks_map_drops_unused_entries_after_load_and_error() {
         let dir = tempfile::TempDir::new().unwrap();
         let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
-        let name: CrateName = "demo".parse().unwrap();
-        let version = CrateVersion::new("0.1.0".parse().unwrap());
+        let (name, version) = demo();
 
-        let minimal = br#"{"root":0,"format_version":61,"index":{"0":{"id":0,"name":"demo","inner":{"module":{"items":[]}}}},"paths":{}}"#;
         cache
-            .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(minimal.to_vec()) })
+            .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(MINIMAL.to_vec()) })
             .await
             .unwrap();
         assert!(cache.locks.lock().unwrap().is_empty());
@@ -807,5 +820,97 @@ mod tests {
             .await;
         assert!(err.is_err());
         assert!(cache.locks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slot_lock_excludes_holders_drops_entries_and_keeps_lock_file_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = Arc::new(DocsCache::new(
+            dir.path().to_path_buf(),
+            DEFAULT_LRU_CAPACITY,
+        ));
+        let (name, version) = demo();
+        let slot = CacheSlot::registry(name.clone(), version.clone());
+
+        let held = cache.lock_slot(&slot).await.unwrap();
+        let mut contender = tokio::spawn({
+            let (cache, slot) = (Arc::clone(&cache), slot.clone());
+            async move { cache.lock_slot(&slot).await.map(drop) }
+        });
+        // Paused time advances only when every task is idle, so the contender is blocked.
+        let blocked = tokio::time::timeout(Duration::from_secs(60), &mut contender).await;
+        assert!(blocked.is_err());
+        drop(held);
+        contender.await.unwrap().unwrap();
+        assert!(cache.slot_locks.lock().unwrap().is_empty());
+
+        // Other processes, including older binaries, lock the same file names.
+        cache
+            .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(MINIMAL.to_vec()) })
+            .await
+            .unwrap();
+        for file in [
+            "slot-ab7bda60c774d5eeeec681a7827752e0.lock",
+            "0eefc232493c42d0643334e062322d46.lock",
+        ] {
+            assert!(dir.path().join("locks").join(file).is_file(), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lru_hits_share_docs_and_their_search_index() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let (name, version) = demo();
+        let load = || {
+            cache
+                .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(MINIMAL.to_vec()) })
+        };
+
+        let first = load().await.unwrap();
+        let second = load().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(std::ptr::eq(
+            first.search_index(&name),
+            second.search_index(&name)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cache_key_rejects_bad_member_and_variant_segments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let (name, version) = demo();
+        let slot = CacheSlot::registry(name, version);
+        // Seed default docs so an unchecked `members/..` or `variants/..` would resolve to them.
+        let slot_dir = cache.slot_dir(&slot);
+        fs::create_dir_all(slot_dir.join("members")).unwrap();
+        fs::create_dir_all(slot_dir.join("variants")).unwrap();
+        write_atomic(&slot_dir.join("docs.json"), MINIMAL).unwrap();
+        assert!(cache.get_cached_slot(&slot, None, None).await.is_some());
+
+        for bad in ["..", "a/b", "", "/x"] {
+            for (member, variant, want) in
+                [(Some(bad), None, "member"), (None, Some(bad), "variant")]
+            {
+                let err = cache
+                    .get_or_load_slot::<CacheError, _, _>(&slot, member, variant, false, || async {
+                        Ok(MINIMAL.to_vec())
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, CacheError::InvalidPathSegment { kind, value: _ } if kind == want),
+                    "{want} `{bad}`: {err}"
+                );
+                assert!(
+                    cache
+                        .get_cached_slot(&slot, member, variant)
+                        .await
+                        .is_none(),
+                    "{want} `{bad}`"
+                );
+            }
+        }
     }
 }

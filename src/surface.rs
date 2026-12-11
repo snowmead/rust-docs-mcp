@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{Display, Write as _};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -276,6 +276,28 @@ impl CacheStatus {
     }
 }
 
+/// Source file path from a `rustdoc://` URI: non-empty and only normal components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelativeSourcePath {
+    path: PathBuf,
+}
+
+impl FromStr for RelativeSourcePath {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let path = Path::new(raw);
+        let ok = !raw.is_empty()
+            && !raw.contains(['\0', '\\'])
+            && path.components().next().is_some()
+            && path.components().all(|c| matches!(c, Component::Normal(_)));
+        ok.then(|| Self {
+            path: path.to_path_buf(),
+        })
+        .ok_or_else(|| format!("invalid source path `{raw}`"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResourceUri {
     Cache,
@@ -287,7 +309,7 @@ pub(crate) enum ResourceUri {
     Source {
         crate_name: CrateName,
         version: VersionSpec,
-        file: PathBuf,
+        file: RelativeSourcePath,
     },
 }
 
@@ -315,17 +337,11 @@ impl FromStr for ResourceUri {
                 version,
                 path: decode_parse(t)?,
             }),
-            "source" => {
-                let file: PathBuf = decode_parse(t)?;
-                if !source::is_safe_relative(&file) {
-                    return Err(bad());
-                }
-                Ok(Self::Source {
-                    crate_name,
-                    version,
-                    file,
-                })
-            }
+            "source" => Ok(Self::Source {
+                crate_name,
+                version,
+                file: decode_parse(t)?,
+            }),
             _ => Err(bad()),
         }
     }
@@ -414,7 +430,7 @@ pub(crate) async fn read_resource(
                 .map_err(tool_to_resource_err)?;
             let root = server.cache().root().to_path_buf();
             let (src, mime) =
-                blocking(move || load_source_sync(&root, &crate_name, &ver, &file)).await??;
+                blocking(move || load_source_sync(&root, &crate_name, &ver, &file.path)).await??;
             (src, mime, version_ttl(&version), CacheScope::Public)
         }
     };
@@ -550,28 +566,19 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
         },
         ToolError::Cache(_) => internal_err(err),
         ToolError::Search(_) => invalid_err(err),
-        ToolError::SourceRead(src_err) => source_read_to_error_data(src_err),
+        ToolError::SourceRead(src_err) => match src_err {
+            SourceReadError::UnsafeSpanPath { filename: _ }
+            | SourceReadError::FileTooLarge {
+                filename: _,
+                limit_bytes: _,
+            } => invalid_err(err),
+            SourceReadError::MissingSpan | SourceReadError::Unavailable { reason: _ } => {
+                ErrorData::resource_not_found(err.to_string(), None)
+            }
+            SourceReadError::Io { path: _, source: _ } => internal_err(err),
+        },
         ToolError::SourceLoad(_) => invalid_err(err),
         ToolError::TaskJoin(_) => internal_err(err),
-    }
-}
-
-fn source_read_to_error_data(err: &SourceReadError) -> ErrorData {
-    match err {
-        SourceReadError::UnsafeSpanPath { filename: _ }
-        | SourceReadError::FileTooLarge {
-            filename: _,
-            limit_bytes: _,
-        } => invalid_err(err),
-        SourceReadError::MissingSpan | SourceReadError::Unavailable { reason: _ } => {
-            ErrorData::resource_not_found(err.to_string(), None)
-        }
-        SourceReadError::Io { path: _, source }
-            if source.kind() == std::io::ErrorKind::InvalidData =>
-        {
-            invalid_err(err)
-        }
-        SourceReadError::Io { path: _, source: _ } => internal_err(err),
     }
 }
 
@@ -754,8 +761,25 @@ fn load_source_sync(
     rel_file: &Path,
 ) -> Result<(String, &'static str), ErrorData> {
     let roots = source::candidate_source_roots(cache_root, crate_name, version);
-    let text = source::read_source_file(&roots, rel_file, crate_name, version)
-        .map_err(|err| source_read_to_error_data(&err))?;
+    let text =
+        source::read_source_file(&roots, rel_file, crate_name, version).map_err(
+            |err| match err {
+                SourceReadError::UnsafeSpanPath { filename: _ }
+                | SourceReadError::FileTooLarge {
+                    filename: _,
+                    limit_bytes: _,
+                } => invalid_err(err),
+                SourceReadError::MissingSpan | SourceReadError::Unavailable { reason: _ } => {
+                    ErrorData::resource_not_found(err.to_string(), None)
+                }
+                SourceReadError::Io { path: _, source }
+                    if source.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    invalid_err(source)
+                }
+                SourceReadError::Io { path: _, source } => internal_err(source),
+            },
+        )?;
     let mime = match rel_file.extension().and_then(|e| e.to_str()) {
         Some("rs") => "text/x-rust",
         Some("toml") => "text/toml",
@@ -856,11 +880,81 @@ mod tests {
             "rustdoc://serde/1.0.219/source/%2e%2e/Cargo.toml",
             "rustdoc://serde/1.0.219/source//etc/passwd",
             "rustdoc://serde/1.0.219/source/src%5Clib.rs",
+            "rustdoc://serde/1.0.219/source/",
+            "rustdoc://serde/1.0.219/source/%00",
+            "rustdoc://serde/1.0.219/source/.",
+            "rustdoc://serde/1.0.219/source/./src/lib.rs",
             "rustdoc://../escape/1.0.0/item/Foo",
         ] {
             assert!(
                 bad.parse::<ResourceUri>().is_err(),
                 "expected error for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn source_read_errors_map_to_error_codes_per_path() {
+        use rmcp::model::ErrorCode;
+        use std::io::{Error, ErrorKind};
+
+        // Tool errors keep every I/O failure internal.
+        let io = |kind| SourceReadError::Io {
+            path: PathBuf::from("src/lib.rs"),
+            source: Arc::new(Error::from(kind)),
+        };
+        for (err, code) in [
+            (
+                SourceReadError::UnsafeSpanPath {
+                    filename: "../x".into(),
+                },
+                ErrorCode::INVALID_PARAMS,
+            ),
+            (
+                SourceReadError::FileTooLarge {
+                    filename: "x".into(),
+                    limit_bytes: 1,
+                },
+                ErrorCode::INVALID_PARAMS,
+            ),
+            (SourceReadError::MissingSpan, ErrorCode::RESOURCE_NOT_FOUND),
+            (
+                SourceReadError::Unavailable {
+                    reason: "gone".into(),
+                },
+                ErrorCode::RESOURCE_NOT_FOUND,
+            ),
+            (io(ErrorKind::InvalidData), ErrorCode::INTERNAL_ERROR),
+            (io(ErrorKind::PermissionDenied), ErrorCode::INTERNAL_ERROR),
+        ] {
+            let label = err.to_string();
+            assert_eq!(
+                tool_to_resource_err(ToolError::SourceRead(err)).code,
+                code,
+                "{label}"
+            );
+        }
+
+        // Source resources split invalid UTF-8 from other I/O and never echo host paths.
+        let dir = tempfile::TempDir::new().unwrap();
+        let name: CrateName = "rdm-error-map-probe".parse().unwrap();
+        let version = CrateVersion::new("0.0.1".parse().unwrap());
+        let src = dir
+            .path()
+            .join("crates/rdm-error-map-probe/0.0.1/source/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("bad.rs"), [0xff, 0xfe]).unwrap();
+        for (rel, code) in [
+            ("src/bad.rs", ErrorCode::INVALID_PARAMS),
+            ("src/bad.rs/x", ErrorCode::INTERNAL_ERROR),
+            ("src/missing.rs", ErrorCode::RESOURCE_NOT_FOUND),
+        ] {
+            let err = load_source_sync(dir.path(), &name, &version, Path::new(rel)).unwrap_err();
+            assert_eq!(err.code, code, "{rel}: {}", err.message);
+            assert!(
+                !err.message.contains(&*dir.path().to_string_lossy()),
+                "{rel} leaked a host path: {}",
+                err.message
             );
         }
     }

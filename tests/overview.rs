@@ -751,3 +751,89 @@ async fn registry_slot_with_source_json_renders_dependency_tree_offline() {
         "must never write Cargo.lock into external registry source dir"
     );
 }
+
+#[tokio::test]
+async fn features_fall_back_to_sparse_index_through_docs_rs_client() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let index_line =
+        r#"{"name":"demo","vers":"0.1.0","deps":[],"features":{"default":["std"],"std":[]}}"#;
+    let responses = [
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{index_line}",
+            index_line.len()
+        ),
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+        // Over the 32 MiB sparse-index cap.
+        "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\nhello"
+            .to_owned(),
+    ];
+    let server = std::thread::spawn(move || {
+        responses.map(|resp| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let n = stream.read(&mut req).unwrap();
+            stream.write_all(resp.as_bytes()).unwrap();
+            let req = String::from_utf8_lossy(&req[..n]).into_owned();
+            req.lines().next().unwrap_or_default().to_owned()
+        })
+    });
+    let base = format!("http://{addr}");
+    let source = DocsRsClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
+
+    // Each call uses a fresh registry slot with cached docs and no local source or metadata.
+    async fn features(source: &DocsRsClient) -> (Result<String, String>, bool) {
+        let dir = TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let name: CrateName = "demo".parse().unwrap();
+        let version = CrateVersion::new("0.1.0".parse().unwrap());
+        let json_path = cache.crate_json_path(&name, &version);
+        write_atomic(&json_path, nested_fixture_json()).unwrap();
+        let res = crate_overview(
+            &cache,
+            source,
+            CrateOverviewParams {
+                crate_name: "demo".to_owned(),
+                version: Some("0.1.0".to_owned()),
+                sections: Some(vec![OverviewSection::Features]),
+                max_depth: None,
+                focus: None,
+                source: None,
+                member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+        .await
+        .map(|(md, _)| md);
+        (res, json_path.with_file_name("metadata.json").is_file())
+    }
+
+    let (ok, stored) = features(&source).await;
+    assert_eq!(
+        ok.unwrap(),
+        "# demo 0.1.0\n\n## Features\n\n- `default`: std\n- `std`"
+    );
+    assert!(stored);
+
+    let (not_found, stored) = features(&source).await;
+    assert_eq!(
+        not_found.unwrap_err(),
+        "crate `demo` was not found on crates.io"
+    );
+    assert!(!stored);
+
+    let (too_large, stored) = features(&source).await;
+    let too_large = too_large.unwrap_err();
+    assert!(
+        too_large.ends_with("exceeded 33554432 bytes"),
+        "{too_large}"
+    );
+    assert!(!stored);
+
+    assert_eq!(server.join().unwrap(), ["GET /de/mo/demo HTTP/1.1"; 3]);
+}
