@@ -538,7 +538,7 @@ fn mcp_stdio_crate_overview_works_offline_for_docs_rs_only_cache() {
         "got:\n{text}"
     );
     assert!(
-        text.contains("## Dependency Tree\n\n*Unavailable"),
+        text.contains("offline `cargo metadata` could not resolve the dependencies"),
         "got:\n{text}"
     );
     assert_eq!(resp["result"]["structuredContent"]["tree"], Value::Null);
@@ -1024,12 +1024,12 @@ async fn workspace_members_get_their_own_overview_metadata() {
     )
     .unwrap();
     let source = DocsRsClient::new().unwrap();
-    let features = |member: &str| {
+    let features = |crate_name: &str, member: &str| {
         crate_overview_structured(
             &cache,
             &source,
             CrateOverviewParams {
-                crate_name: member.to_owned(),
+                crate_name: crate_name.to_owned(),
                 version: None,
                 sections: Some(vec![OverviewSection::Features]),
                 max_depth: None,
@@ -1046,8 +1046,11 @@ async fn workspace_members_get_their_own_overview_metadata() {
         )
     };
 
-    let (_, a) = features("ws-a").await.unwrap();
-    let (_, b) = features("ws-b").await.unwrap();
+    // The member names the package, even when `crate` names another one.
+    let (_, mismatched) = features("ws-a", "ws-b").await.unwrap();
+    let (_, a) = features("ws-a", "ws-a").await.unwrap();
+    let (_, b) = features("ws-b", "ws-b").await.unwrap();
+    assert_eq!(mismatched.features.as_deref(), Some("- `ws_b`"));
     assert_eq!(a.features.as_deref(), Some("- `ws_a`"));
     assert_eq!(b.features.as_deref(), Some("- `ws_b`"));
 }

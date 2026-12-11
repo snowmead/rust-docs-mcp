@@ -553,7 +553,15 @@ async fn load_metadata(
     target: &mcp::CrateTarget,
     want_tree: bool,
 ) -> Result<CrateMetadata, String> {
-    let (name, version) = (&target.name, &target.version);
+    // Metadata stored for a member describes that member's package, whatever `crate` says.
+    let member: Option<CrateName> = target
+        .member
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(err)?;
+    let name = member.as_ref().unwrap_or(&target.name);
+    let version = &target.version;
     let is_registry = matches!(
         target.slot,
         CacheSlot::Registry {
@@ -813,9 +821,12 @@ fn extract_cargo_metadata(
     let selected = meta
         .packages
         .iter()
-        .filter(|p| p.name == name)
-        .max_by_key(|p| (p.version == ver, ws.contains(p.id.as_str())))
-        .ok_or_else(|| format!("package `{crate_name}` not found in `cargo metadata`"))?;
+        // Only a workspace package, so a dependency's name cannot fill the cache entry.
+        .filter(|p| p.name == name && ws.contains(p.id.as_str()))
+        .max_by_key(|p| p.version == ver)
+        .ok_or_else(|| {
+            format!("package `{crate_name}` is not a workspace member in `cargo metadata`")
+        })?;
 
     let pkgs: HashMap<&str, &CargoPackage> =
         meta.packages.iter().map(|p| (p.id.as_str(), p)).collect();
@@ -1059,6 +1070,9 @@ mod tests {
         let name: CrateName = "app".parse().unwrap();
         let ver = CrateVersion::new("0.1.0".parse().unwrap());
         let meta = extract_cargo_metadata(json, &name, &ver).unwrap();
+        // A dependency is no workspace member, so its name cannot select it.
+        let leaf: CrateName = "leaf".parse().unwrap();
+        assert!(extract_cargo_metadata(json, &leaf, &ver).is_err());
 
         assert!(meta.deps.contains("- `a` `^0.1` -> `0.1.0`"));
         assert!(meta.deps.contains("- `dev-cycle` `^0.1` -> `0.1.0` [dev]"));
