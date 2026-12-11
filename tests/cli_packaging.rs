@@ -1253,7 +1253,7 @@ async fn release_downloads_refuse_http_urls_by_default() {
     #[cfg(unix)]
     {
         let script = fs::read_to_string(install_sh_path()).unwrap();
-        assert!(script.contains("--proto '=https' --tlsv1.2"));
+        assert!(script.contains("=https") && script.contains("--tlsv1.2"));
         for url in ["http://example.com/releases", "http://127.0.0.1:1/releases"] {
             let out = Command::new("bash")
                 .arg(install_sh_path())
@@ -1268,6 +1268,261 @@ async fn release_downloads_refuse_http_urls_by_default() {
                 "stderr for {url}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+    }
+}
+
+#[derive(Clone)]
+enum MockHttpResponse {
+    Ok(Vec<u8>),
+    Redirect(String),
+    Status(u16),
+    Truncated { declared_len: usize, body: Vec<u8> },
+}
+
+struct LocalHttpServer {
+    base_url: String,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LocalHttpServer {
+    fn start(routes: HashMap<String, MockHttpResponse>) -> Self {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let reqs_clone = Arc::clone(&requests);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&shutdown);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                        let mut reader = BufReader::new(&stream);
+                        let mut request_line = String::new();
+                        if reader.read_line(&mut request_line).is_err() {
+                            continue;
+                        }
+                        let mut header_line = String::new();
+                        loop {
+                            header_line.clear();
+                            match reader.read_line(&mut header_line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) if header_line == "\r\n" || header_line == "\n" => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        let path = request_line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_owned();
+                        reqs_clone.lock().unwrap().push(path.clone());
+                        let resp = routes
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or(MockHttpResponse::Status(404));
+                        match resp {
+                            MockHttpResponse::Ok(body) => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(&body);
+                            }
+                            MockHttpResponse::Redirect(loc) => {
+                                let head = format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                            }
+                            MockHttpResponse::Status(code) => {
+                                let head = format!(
+                                    "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                            }
+                            MockHttpResponse::Truncated { declared_len, body } => {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(head.as_bytes());
+                                let _ = stream.write_all(&body);
+                            }
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            requests,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LocalHttpServer {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[tokio::test]
+async fn release_download_resolves_tag_once_and_handles_redirects_and_http_errors() {
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let payload = b"#!/bin/sh\necho v2.0.0\n".to_vec();
+    let sum = sha256_hex(&payload);
+    let sums_body = format!("{sum}  {asset}\n").into_bytes();
+
+    // 1. Happy path: /releases/latest 302s to /releases/tag/v2.0.0?utm=1, and both downloads
+    //    302 to query-string CDN URLs.
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/releases/latest".to_owned(),
+        MockHttpResponse::Redirect("/releases/tag/v2.0.0?utm=1".to_owned()),
+    );
+    routes.insert(
+        "/releases/download/v2.0.0/SHA256SUMS.txt".to_owned(),
+        MockHttpResponse::Redirect("/cdn/blob-sums?sig=abc123".to_owned()),
+    );
+    routes.insert(
+        format!("/releases/download/v2.0.0/{asset}"),
+        MockHttpResponse::Redirect("/cdn/blob-bin?sig=xyz789".to_owned()),
+    );
+    routes.insert(
+        "/cdn/blob-sums?sig=abc123".to_owned(),
+        MockHttpResponse::Ok(sums_body.clone()),
+    );
+    routes.insert(
+        "/cdn/blob-bin?sig=xyz789".to_owned(),
+        MockHttpResponse::Ok(payload.clone()),
+    );
+    let server = LocalHttpServer::start(routes);
+    let releases_url = format!("{}/releases", server.base_url);
+
+    let tmp = TempDir::new().unwrap();
+    let cli_target = tmp.path().join("cli-bin");
+    let (got_asset, got_sha) = cli::run_update_with_transport(
+        None,
+        Some(&releases_url),
+        &cli_target,
+        cli::TransportSecurity::AllowInsecureHttpForTests,
+    )
+    .await
+    .unwrap();
+    assert_eq!(got_asset, asset);
+    assert_eq!(got_sha, sum);
+    assert_eq!(fs::read(&cli_target).unwrap(), payload);
+
+    let reqs = server.requests();
+    assert_eq!(
+        reqs.iter().filter(|r| r.as_str() == "/releases/latest").count(),
+        1
+    );
+    assert!(reqs.contains(&"/releases/download/v2.0.0/SHA256SUMS.txt".to_owned()));
+    assert!(reqs.contains(&format!("/releases/download/v2.0.0/{asset}")));
+
+    #[cfg(unix)]
+    {
+        let sh_dir = tmp.path().join("sh-bin");
+        let out = Command::new("bash")
+            .arg(install_sh_path())
+            .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
+            .args(["--install-dir"])
+            .arg(&sh_dir)
+            .args(["--release-url", &releases_url])
+            .args(["--claude-settings"])
+            .arg(tmp.path().join("missing.json"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "install.sh failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(sh_dir.join("rust-docs-mcp")).unwrap(), payload);
+    }
+
+    // 2. HTTP 404, HTTP 500, and truncated body all fail cleanly for both CLI and install.sh.
+    let mut err_routes = HashMap::new();
+    err_routes.insert(
+        "/err500/SHA256SUMS.txt".to_owned(),
+        MockHttpResponse::Status(500),
+    );
+    err_routes.insert(
+        "/trunc/SHA256SUMS.txt".to_owned(),
+        MockHttpResponse::Ok(sums_body),
+    );
+    err_routes.insert(
+        format!("/trunc/{asset}"),
+        MockHttpResponse::Truncated {
+            declared_len: 1024,
+            body: b"short".to_vec(),
+        },
+    );
+    let err_server = LocalHttpServer::start(err_routes);
+
+    for (path, label) in [("/missing", "404"), ("/err500", "500"), ("/trunc", "truncated")] {
+        let url = format!("{}{path}", err_server.base_url);
+        let target = tmp.path().join(format!("err-{label}"));
+        let res = cli::run_update_with_transport(
+            None,
+            Some(&url),
+            &target,
+            cli::TransportSecurity::AllowInsecureHttpForTests,
+        )
+        .await;
+        assert!(res.is_err(), "CLI update should fail on {label}");
+        assert!(!target.exists(), "CLI target must not be written on {label}");
+
+        #[cfg(unix)]
+        if label != "404" {
+            let sh_dir = tmp.path().join(format!("sh-err-{label}"));
+            let out = Command::new("bash")
+                .arg(install_sh_path())
+                .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
+                .args(["--install-dir"])
+                .arg(&sh_dir)
+                .args(["--release-url", &url])
+                .args(["--claude-settings"])
+                .arg(tmp.path().join("missing.json"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "install.sh must fail on {label}");
+            assert!(!sh_dir.join("rust-docs-mcp").exists());
         }
     }
 }

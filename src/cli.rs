@@ -25,8 +25,7 @@ use thiserror::Error;
 use tracing_subscriber::EnvFilter;
 
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-const RELEASES_LATEST: &str = "https://github.com/snowmead/rust-docs-mcp/releases/latest/download";
-const RELEASES_TAG: &str = "https://github.com/snowmead/rust-docs-mcp/releases/download";
+const RELEASES_ROOT: &str = "https://github.com/snowmead/rust-docs-mcp/releases";
 const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -96,6 +95,12 @@ pub enum CliError {
     #[error("refusing non-HTTPS release URL `{url}`; only https:// is permitted")]
     InsecureReleaseUrl {
         /// Rejected release URL.
+        url: String,
+    },
+    /// Release redirect response did not include a valid tag `Location`.
+    #[error("could not resolve release tag from `{url}`")]
+    MissingReleaseRedirect {
+        /// Request URL whose redirect lacked a tag.
         url: String,
     },
     /// Filesystem I/O failure while replacing the binary.
@@ -386,26 +391,88 @@ pub async fn run_update_with_transport(
         });
     }
     let asset = release_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
-    let base = match (release_url, version) {
-        (Some(url), _) => url.trim_end_matches('/').to_owned(),
-        (None, Some(tag)) => format!("{RELEASES_TAG}/{}", tag.trim_start_matches('/')),
-        (None, None) => RELEASES_LATEST.to_owned(),
-    };
-    let client = reqwest::Client::builder()
+    let https_only = transport == TransportSecurity::HttpsOnly;
+    let no_redirect_client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
-        .https_only(transport == TransportSecurity::HttpsOnly)
+        .https_only(https_only)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(UPDATE_TIMEOUT)
         .build()?;
-    let (sums, resolved) = fetch_bytes(&client, &format!("{base}/{CHECKSUMS_FILE}")).await?;
-    let asset_base = resolved
-        .strip_suffix(&format!("/{CHECKSUMS_FILE}"))
-        .unwrap_or(&base);
-    let (binary, _) = fetch_bytes(&client, &format!("{asset_base}/{asset}")).await?;
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .https_only(https_only)
+        .timeout(UPDATE_TIMEOUT)
+        .build()?;
+    let (base, _resolved_tag) =
+        resolve_release_base(&no_redirect_client, release_url, version).await?;
+    let sums = fetch_bytes(&client, &format!("{base}/{CHECKSUMS_FILE}")).await?;
+    let binary = fetch_bytes(&client, &format!("{base}/{asset}")).await?;
     let sha = install_verified_binary(&String::from_utf8_lossy(&sums), asset, &binary, target)?;
     Ok((asset, sha))
 }
 
-async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, String), CliError> {
+async fn resolve_release_base(
+    no_redirect_client: &reqwest::Client,
+    release_url: Option<&str>,
+    version: Option<&str>,
+) -> Result<(String, Option<String>), CliError> {
+    let root = match release_url {
+        None => RELEASES_ROOT,
+        Some(url) => {
+            let trimmed = url.trim_end_matches('/');
+            if trimmed.ends_with("/releases") {
+                trimmed
+            } else if let Some(prefix) = trimmed.strip_suffix("/latest")
+                && prefix.ends_with("/releases")
+            {
+                prefix
+            } else {
+                return Ok((trimmed.to_owned(), version.map(str::to_owned)));
+            }
+        }
+    };
+    let tag = match version {
+        Some(tag) => tag.to_owned(),
+        None => resolve_latest_tag(no_redirect_client, &format!("{root}/latest")).await?,
+    };
+    Ok((format!("{root}/download/{tag}"), Some(tag)))
+}
+
+async fn resolve_latest_tag(
+    no_redirect_client: &reqwest::Client,
+    latest_url: &str,
+) -> Result<String, CliError> {
+    let resp = no_redirect_client.get(latest_url).send().await?;
+    let status = resp.status();
+    if !status.is_redirection() {
+        return Err(CliError::HttpStatus {
+            url: latest_url.to_owned(),
+            status,
+        });
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| CliError::MissingReleaseRedirect {
+            url: latest_url.to_owned(),
+        })?;
+    let path_only = location
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let tag = path_only
+        .rsplit_once("/tag/")
+        .map(|(_, t)| t)
+        .ok_or_else(|| CliError::MissingReleaseRedirect {
+            url: latest_url.to_owned(),
+        })?;
+    validate_release_tag(tag)?;
+    Ok(tag.to_owned())
+}
+
+async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, CliError> {
     let resp = client.get(url).send().await?;
     let (status, final_url) = (resp.status(), resp.url().to_string());
     if !status.is_success() {
@@ -414,7 +481,7 @@ async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, St
             status,
         });
     }
-    Ok((resp.bytes().await?.to_vec(), final_url))
+    Ok(resp.bytes().await?.to_vec())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

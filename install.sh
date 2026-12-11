@@ -96,13 +96,106 @@ validate_release_url() {
     esac
 }
 
+curl_proto_args() {
+    local url="$1"
+    if [[ "${RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP:-0}" == "1" ]] && [[ "${url}" == http://127.0.0.1:* || "${url}" == http://localhost:* ]]; then
+        printf '%s\n' "--proto" "=http,https"
+    else
+        printf '%s\n' "--proto" "=https" "--tlsv1.2"
+    fi
+}
+
+# Resolves a /releases/latest URL without following redirects, returning the tag.
+# Returns: 0 on success (prints tag), 2 if 404/no release, 1 on other errors.
+resolve_latest_tag() {
+    local latest_url="$1"
+    local -a proto_args=()
+    while IFS= read -r arg; do
+        proto_args+=("${arg}")
+    done < <(curl_proto_args "${latest_url}")
+
+    local headers status location
+    headers="$(mktemp "${TEMP_DIR}/latest-headers.XXXXXX")"
+    if ! status="$(curl "${proto_args[@]}" -sS -D "${headers}" -o /dev/null -w '%{http_code}' "${latest_url}")"; then
+        return 1
+    fi
+    if [[ "${status}" == "404" ]]; then
+        return 2
+    fi
+    case "${status}" in
+        301|302|303|307|308) ;;
+        *)
+            warn "Expected redirect from ${latest_url}, got HTTP ${status}"
+            return 1
+            ;;
+    esac
+    location="$(awk '{
+        line = $0
+        sub(/\r$/, "", line)
+        if (tolower(line) ~ /^location:[[:space:]]*/) {
+            sub(/^[^:]*:[[:space:]]*/, "", line)
+            print line
+            exit
+        }
+    }' "${headers}")"
+    location="${location%%\?*}"
+    location="${location%%#*}"
+    location="${location%/}"
+    if [[ "${location}" != */tag/* ]]; then
+        return 2
+    fi
+    local tag="${location##*/tag/}"
+    validate_version_tag "${tag}"
+    printf '%s' "${tag}"
+    return 0
+}
+
 release_base_url() {
     if [[ -n "${RELEASE_URL}" ]]; then
-        printf '%s' "${RELEASE_URL%/}"
+        local trimmed="${RELEASE_URL%/}"
+        if [[ "${trimmed}" == */releases ]]; then
+            if [[ "${VERSION}" == "latest" ]]; then
+                printf '%s/latest/download' "${trimmed}"
+            else
+                printf '%s/download/%s' "${trimmed}" "${VERSION}"
+            fi
+        else
+            printf '%s' "${trimmed}"
+        fi
     elif [[ "${VERSION}" == "latest" ]]; then
         printf 'https://github.com/%s/releases/latest/download' "${REPO_SLUG}"
     else
         printf 'https://github.com/%s/releases/download/%s' "${REPO_SLUG}" "${VERSION}"
+    fi
+}
+
+# Resolves the single download base URL (resolving /releases/latest once without redirect follow).
+# Returns 0 (prints base URL), 2 if no release exists, 1 on error.
+resolve_download_base() {
+    local root=""
+    if [[ -z "${RELEASE_URL}" ]]; then
+        root="https://github.com/${REPO_SLUG}/releases"
+    else
+        local trimmed="${RELEASE_URL%/}"
+        if [[ "${trimmed}" == */releases ]]; then
+            root="${trimmed}"
+        elif [[ "${trimmed}" == */releases/latest ]]; then
+            root="${trimmed%/latest}"
+        else
+            printf '%s' "${trimmed}"
+            return 0
+        fi
+    fi
+
+    if [[ "${VERSION}" == "latest" ]]; then
+        local tag rc=0
+        tag="$(resolve_latest_tag "${root}/latest")" || rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+            return "${rc}"
+        fi
+        printf '%s/download/%s' "${root}" "${tag}"
+    else
+        printf '%s/download/%s' "${root}" "${VERSION}"
     fi
 }
 
@@ -153,19 +246,16 @@ fetch_url() {
         return 0
     fi
 
-    local -a proto_args=(--proto '=https' --tlsv1.2)
-    if [[ "${RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP:-0}" == "1" ]] && [[ "${url}" == http://127.0.0.1:* || "${url}" == http://localhost:* ]]; then
-        proto_args=(--proto '=http,https')
-    fi
+    local -a proto_args=()
+    while IFS= read -r arg; do
+        proto_args+=("${arg}")
+    done < <(curl_proto_args "${url}")
 
-    local meta http_code effective_url
-    if ! meta="$(curl "${proto_args[@]}" -sSL -w '%{http_code} %{url_effective}' -o "${dest}" "${url}")"; then
+    local http_code
+    if ! http_code="$(curl "${proto_args[@]}" -sSL -w '%{http_code}' -o "${dest}" "${url}")"; then
         return 1
     fi
-    http_code="${meta%% *}"
-    effective_url="${meta#* }"
     if [[ "${http_code}" == "200" ]]; then
-        printf '%s' "${effective_url}"
         return 0
     elif [[ "${http_code}" == "404" ]]; then
         return 2
@@ -184,23 +274,18 @@ download_verified_release() {
     local sums_file="${TEMP_DIR}/SHA256SUMS.txt"
     local bin_file="${TEMP_DIR}/${asset}"
     local sums_url="${base_url}/SHA256SUMS.txt"
-    local effective_sums rc=0
+    local rc=0
 
-    effective_sums="$(fetch_url "${sums_url}" "${sums_file}")" || rc=$?
+    fetch_url "${sums_url}" "${sums_file}" || rc=$?
     if [[ "${rc}" -eq 2 ]]; then
         return 2
     elif [[ "${rc}" -ne 0 ]]; then
         error "Failed to download ${sums_url}"
     fi
 
-    local asset_base="${base_url}"
-    if [[ "${effective_sums}" == */SHA256SUMS.txt ]]; then
-        asset_base="${effective_sums%/SHA256SUMS.txt}"
-    fi
-
-    local asset_url="${asset_base}/${asset}"
+    local asset_url="${base_url}/${asset}"
     rc=0
-    fetch_url "${asset_url}" "${bin_file}" >/dev/null || rc=$?
+    fetch_url "${asset_url}" "${bin_file}" || rc=$?
     if [[ "${rc}" -eq 2 ]]; then
         return 2
     elif [[ "${rc}" -ne 0 ]]; then
@@ -610,8 +695,11 @@ main() {
                 error "curl is required to download release binaries"
             fi
             TEMP_DIR="$(mktemp -d)"
-            local rc=0
-            download_verified_release "${asset}" "${base_url}" || rc=$?
+            local resolved_base="" rc=0
+            resolved_base="$(resolve_download_base)" || rc=$?
+            if [[ "${rc}" -eq 0 ]]; then
+                download_verified_release "${asset}" "${resolved_base}" || rc=$?
+            fi
             if [[ "${rc}" -eq 0 ]]; then
                 install_binary_file "${TEMP_DIR}/${asset}"
                 info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (prebuilt ${asset})"
