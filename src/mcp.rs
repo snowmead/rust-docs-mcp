@@ -103,15 +103,7 @@ impl McpServer {
     }
 
     /// Get a compact crate overview with its module tree (`structure`), `features`, direct `deps`, and local dependency `tree`.
-    #[tool(
-        title = "Get Rust Crate Overview",
-        annotations(
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = true
-        )
-    )]
+    #[tool]
     pub async fn crate_overview(
         &self,
         Parameters(params): Parameters<crate::overview::CrateOverviewParams>,
