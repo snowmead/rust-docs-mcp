@@ -355,6 +355,8 @@ async fn live_docs_rs_get_item_serde_deserialize() {
             items: None,
             include: None,
             context_lines: None,
+            source: None,
+            member: None,
         })
         .await
         .unwrap();
@@ -372,6 +374,8 @@ async fn live_docs_rs_get_item_serde_deserialize() {
             items: None,
             include: Some(vec![IncludeSection::Signature]),
             context_lines: None,
+            source: None,
+            member: None,
         })
         .await
         .unwrap_err();

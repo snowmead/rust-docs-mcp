@@ -91,6 +91,11 @@ impl DocsRsClient {
         Ok(Self { client })
     }
 
+    /// Returns the underlying configured HTTP client for registry archive downloads.
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
     /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
     ///
     /// # Errors
@@ -111,6 +116,28 @@ impl DocsRsClient {
             .await?;
         let body = String::from_utf8_lossy(&bytes);
         resolve_from_index_lines(&body, spec, name)
+    }
+
+    /// Fetches the SHA-256 hex checksum for `(name, version)` from the crates.io sparse index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if the sparse-index request fails or the version is missing.
+    pub(crate) async fn fetch_crate_checksum(
+        &self,
+        name: &CrateName,
+        version: &CrateVersion,
+    ) -> Result<String, SourceError> {
+        let url = format!("{INDEX_BASE_URL}/{}", name.sparse_index_path());
+        let bytes = self
+            .get_bytes(url, |status| {
+                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
+                    crate_name: name.clone(),
+                })
+            })
+            .await?;
+        let body = String::from_utf8_lossy(&bytes);
+        parse_checksum_from_index(&body, name, version)
     }
 
     /// Downloads raw (possibly zstd-compressed) rustdoc JSON bytes for `(name, version)`.
@@ -169,6 +196,26 @@ struct SparseIndexEntry {
     vers: String,
     #[serde(default)]
     yanked: bool,
+    #[serde(default)]
+    cksum: Option<String>,
+}
+
+pub(crate) fn parse_checksum_from_index(
+    body: &str,
+    crate_name: &CrateName,
+    version: &CrateVersion,
+) -> Result<String, SourceError> {
+    let target = version.to_string();
+    body.lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
+        .find(|entry| entry.vers == target)
+        .and_then(|entry| entry.cksum)
+        .filter(|c| !c.trim().is_empty())
+        .ok_or_else(|| SourceError::VersionNotFound {
+            crate_name: crate_name.clone(),
+            spec: VersionSpec::Exact(version.as_semver().clone()),
+        })
 }
 
 /// Resolves `spec` against newline-delimited crates.io sparse index JSON records.
@@ -243,5 +290,22 @@ mod tests {
         let index = r#"{"vers":"0.1.0-rc.1","yanked":false}"#;
         let resolved = resolve_from_index_lines(index, &VersionSpec::Latest, &name).unwrap();
         assert_eq!(resolved.to_string(), "0.1.0-rc.1");
+    }
+
+    #[test]
+    fn parses_checksum_from_sparse_index_lines() {
+        let name: CrateName = "serde".parse().unwrap();
+        let ver = CrateVersion::new("1.0.219".parse().unwrap());
+        let expected = "a".repeat(64);
+        let index = format!(
+            "{{\"vers\":\"1.0.218\",\"cksum\":\"{}\",\"yanked\":false}}\n{{\"vers\":\"1.0.219\",\"cksum\":\"{expected}\",\"yanked\":false}}\n",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            parse_checksum_from_index(&index, &name, &ver).unwrap(),
+            expected
+        );
+        let missing = CrateVersion::new("9.9.9".parse().unwrap());
+        assert!(parse_checksum_from_index(&index, &name, &missing).is_err());
     }
 }

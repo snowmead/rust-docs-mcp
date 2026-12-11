@@ -334,6 +334,8 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
             ]),
             max_depth: Some(2),
             focus: None,
+            source: None,
+            member: None,
         },
     )
     .await
@@ -364,6 +366,14 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
         ),
         "got:\n{full}"
     );
+    assert!(
+        !json_path
+            .parent()
+            .unwrap()
+            .join("source/Cargo.lock")
+            .exists(),
+        "crate_overview must never write Cargo.lock into the source tree"
+    );
 
     // Empty sections returns header only.
     let header_only = crate_overview(
@@ -375,6 +385,8 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
             sections: Some(vec![]),
             max_depth: None,
             focus: None,
+            source: None,
+            member: None,
         },
     )
     .await
@@ -393,6 +405,8 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
                 sections: Some(vec![OverviewSection::Structure, OverviewSection::Deps]),
                 max_depth: None,
                 focus: None,
+                source: None,
+                member: None,
             },
         )
         .await
@@ -550,6 +564,8 @@ async fn live_docs_rs_crate_overview_clap() {
             ]),
             max_depth: Some(2),
             focus: None,
+            source: None,
+            member: None,
         },
     )
     .await
@@ -572,6 +588,8 @@ async fn live_docs_rs_crate_overview_clap() {
             sections: Some(vec![OverviewSection::Structure]),
             max_depth: Some(1),
             focus: Some("clap::_derive".to_owned()),
+            source: None,
+            member: None,
         },
     )
     .await

@@ -331,6 +331,8 @@ async fn get_item_source_inclusion_and_target_validation() {
             items: None,
             include: Some(vec![IncludeSection::Signature, IncludeSection::Source]),
             context_lines: Some(2),
+            source: None,
+            member: None,
         })
         .await
         .unwrap();
@@ -352,6 +354,8 @@ async fn get_item_source_inclusion_and_target_validation() {
             items: Some(vec!["semver::Op".to_owned()]),
             include: None,
             context_lines: None,
+            source: None,
+            member: None,
         })
         .await
         .unwrap_err();
@@ -365,6 +369,8 @@ async fn get_item_source_inclusion_and_target_validation() {
             items: Some(Vec::new()),
             include: None,
             context_lines: None,
+            source: None,
+            member: None,
         })
         .await
         .unwrap_err();

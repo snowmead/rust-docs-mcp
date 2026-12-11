@@ -7,6 +7,7 @@ use core::mem::DropGuard;
 use etcetera::HomeDirError;
 use etcetera::base_strategy::{BaseStrategy as _, choose_native_strategy};
 use semver::Version;
+use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Default number of parsed crates kept hot in memory.
 pub const DEFAULT_LRU_CAPACITY: NonZeroUsize =
@@ -51,6 +52,38 @@ pub enum CacheError {
     /// Cached or fetched rustdoc JSON failed to decode or parse.
     #[error(transparent)]
     Rustdoc(#[from] RustdocError),
+    /// A member or variant path segment failed single-component validation.
+    #[error("invalid {kind} `{value}`: must be a single normal path component")]
+    InvalidPathSegment {
+        /// Segment role (`"member"` or `"variant"`).
+        kind: &'static str,
+        /// Rejected raw input.
+        value: String,
+    },
+}
+
+/// Returns `true` if `raw` is exactly one [`std::path::Component::Normal`] segment.
+pub(crate) fn is_single_normal_component(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains(['\0', '/', '\\']) {
+        return false;
+    }
+    let mut comps = Path::new(raw).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Validates a workspace member name as a single normal path component.
+///
+/// # Errors
+///
+/// Returns [`CacheError::InvalidPathSegment`] if `raw` is empty, absolute, or contains traversal.
+pub(crate) fn validate_member_name(raw: &str) -> Result<&str, CacheError> {
+    if !is_single_normal_component(raw) {
+        return Err(CacheError::InvalidPathSegment {
+            kind: "member",
+            value: raw.to_owned(),
+        });
+    }
+    Ok(raw)
 }
 
 /// Returns the default versioned cache directory (`<native_cache>/rust-docs-mcp/v1`).
@@ -67,10 +100,65 @@ pub fn default_cache_dir() -> Result<PathBuf, CacheError> {
         .join(CACHE_SCHEMA_DIR))
 }
 
+/// On-disk cache namespace separating crates.io registry, Git, and local Path entries.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CacheSlot {
+    /// Crates.io registry entry at `crates/<name>/<version>/`.
+    Registry {
+        /// Validated crate name.
+        name: CrateName,
+        /// Concrete registry version.
+        version: CrateVersion,
+    },
+    /// Git repository entry at `git/<url-hash>/<commit>/`.
+    Git {
+        /// Short SHA-256 hex digest of the repository URL.
+        url_hash: String,
+        /// Short commit hash.
+        commit: String,
+    },
+    /// Local filesystem entry at `path/<canonical-path-hash>/`.
+    Path {
+        /// Short SHA-256 hex digest of the canonical source path.
+        path_hash: String,
+    },
+}
+
+impl CacheSlot {
+    /// Builds a [`Self::Registry`] slot.
+    pub fn registry(name: CrateName, version: CrateVersion) -> Self {
+        Self::Registry { name, version }
+    }
+
+    /// Builds a [`Self::Git`] slot from a validated repository URL and commit hash.
+    pub fn git(url: &str, commit: String) -> Self {
+        Self::Git {
+            url_hash: short_sha256_hex(url.as_bytes(), 16),
+            commit,
+        }
+    }
+
+    /// Builds a [`Self::Path`] slot from a canonical local directory path.
+    pub fn path(canonical_path: &Path) -> Self {
+        Self::Path {
+            path_hash: short_sha256_hex(canonical_path.as_os_str().as_encoded_bytes(), 16),
+        }
+    }
+
+    fn lock_tag(&self) -> String {
+        match self {
+            Self::Registry { name, version } => format!("r\0{}\0{version}", name.as_str()),
+            Self::Git { url_hash, commit } => format!("g\0{url_hash}\0{commit}"),
+            Self::Path { path_hash } => format!("p\0{path_hash}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
-    crate_name: CrateName,
-    version: CrateVersion,
+    slot: CacheSlot,
+    member: Option<String>,
+    variant: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -120,11 +208,31 @@ impl LruCache {
     }
 }
 
+/// Exclusive in-process and cross-process file lock for a [`CacheSlot`].
+pub(crate) struct SlotLock {
+    file_lock: Option<File>,
+    guard: Option<OwnedMutexGuard<()>>,
+    slot: CacheSlot,
+    locks: Arc<StdMutex<HashMap<CacheSlot, Weak<Mutex<()>>>>>,
+}
+
+impl Drop for SlotLock {
+    fn drop(&mut self) {
+        drop(self.file_lock.take());
+        drop(self.guard.take());
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.slot).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.slot);
+        }
+    }
+}
+
 /// Disk-backed and memory-cached store of parsed rustdoc [`Crate`] documents.
 pub struct DocsCache {
     root: PathBuf,
     lru: Mutex<LruCache>,
     locks: StdMutex<HashMap<CacheKey, Weak<Mutex<()>>>>,
+    slot_locks: Arc<StdMutex<HashMap<CacheSlot, Weak<Mutex<()>>>>>,
     versions: StdMutex<HashMap<VersionCacheKey, CachedVersion>>,
 }
 
@@ -135,6 +243,7 @@ impl DocsCache {
             root,
             lru: Mutex::new(LruCache::new(lru_capacity)),
             locks: StdMutex::new(HashMap::new()),
+            slot_locks: Arc::new(StdMutex::new(HashMap::new())),
             versions: StdMutex::new(HashMap::new()),
         }
     }
@@ -144,13 +253,63 @@ impl DocsCache {
         &self.root
     }
 
-    /// Returns the on-disk path for a crate version's `docs.json`.
+    /// Returns the on-disk directory for a cached crate version in the registry namespace.
+    pub fn crate_dir(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
+        self.slot_dir(&CacheSlot::registry(name.clone(), version.clone()))
+    }
+
+    /// Returns the on-disk directory for any [`CacheSlot`].
+    pub fn slot_dir(&self, slot: &CacheSlot) -> PathBuf {
+        match slot {
+            CacheSlot::Registry { name, version } => self
+                .root
+                .join("crates")
+                .join(name.as_str())
+                .join(version.to_string()),
+            CacheSlot::Git { url_hash, commit } => {
+                self.root.join("git").join(url_hash).join(commit)
+            }
+            CacheSlot::Path { path_hash } => self.root.join("path").join(path_hash),
+        }
+    }
+
+    /// Returns the on-disk path for a registry crate version's default `docs.json`.
     pub fn crate_json_path(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
-        self.root
-            .join("crates")
-            .join(name.as_str())
-            .join(version.to_string())
-            .join("docs.json")
+        self.variant_json_path(name, version, None, None)
+    }
+
+    /// Returns the on-disk path for a registry crate version's `docs.json` for a given
+    /// optional workspace member and feature variant fingerprint.
+    pub fn variant_json_path(
+        &self,
+        name: &CrateName,
+        version: &CrateVersion,
+        member: Option<&str>,
+        variant: Option<&str>,
+    ) -> PathBuf {
+        self.slot_variant_json_path(
+            &CacheSlot::registry(name.clone(), version.clone()),
+            member,
+            variant,
+        )
+    }
+
+    /// Returns the on-disk path for a [`CacheSlot`]'s `docs.json` for an optional
+    /// workspace member and feature variant fingerprint.
+    pub fn slot_variant_json_path(
+        &self,
+        slot: &CacheSlot,
+        member: Option<&str>,
+        variant: Option<&str>,
+    ) -> PathBuf {
+        let mut dir = self.slot_dir(slot);
+        if let Some(member) = member {
+            dir = dir.join("members").join(member);
+        }
+        if let Some(variant) = variant {
+            dir = dir.join("variants").join(variant);
+        }
+        dir.join("docs.json")
     }
 
     /// Resolves `(name, spec)` from the in-memory TTL cache or on-disk cached
@@ -210,17 +369,101 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<u8>, E>>,
     {
-        let key = CacheKey {
-            crate_name: name.clone(),
-            version: version.clone(),
-        };
+        self.get_or_load_variant(name, version, None, None, false, fetch)
+            .await
+    }
 
-        if let Some(hit) = self.lru.lock().await.get(&key) {
+    /// Returns a cached [`Crate`] for `(slot, member, variant)` without fetching.
+    pub(crate) async fn get_cached_slot(
+        &self,
+        slot: &CacheSlot,
+        member: Option<&str>,
+        variant: Option<&str>,
+    ) -> Option<Arc<Crate>> {
+        if member.is_some_and(|m| !is_single_normal_component(m))
+            || variant.is_some_and(|v| !is_single_normal_component(v))
+        {
+            return None;
+        }
+        let key = CacheKey {
+            slot: slot.clone(),
+            member: member.map(str::to_owned),
+            variant: variant.map(str::to_owned),
+        };
+        self.read_cached_or_lru(&key, &self.slot_variant_json_path(slot, member, variant))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Variant- and member-aware version of [`Self::get_or_load`] for the registry namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `fetch`, cache I/O, or rustdoc JSON parsing.
+    pub async fn get_or_load_variant<E, F, Fut>(
+        &self,
+        name: &CrateName,
+        version: &CrateVersion,
+        member: Option<&str>,
+        variant: Option<&str>,
+        force: bool,
+        fetch: F,
+    ) -> Result<Arc<Crate>, E>
+    where
+        E: From<CacheError>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, E>>,
+    {
+        self.get_or_load_slot(
+            &CacheSlot::registry(name.clone(), version.clone()),
+            member,
+            variant,
+            force,
+            fetch,
+        )
+        .await
+    }
+
+    /// Slot-, member-, and variant-aware version of [`Self::get_or_load`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `fetch`, cache I/O, or rustdoc JSON parsing.
+    pub async fn get_or_load_slot<E, F, Fut>(
+        &self,
+        slot: &CacheSlot,
+        member: Option<&str>,
+        variant: Option<&str>,
+        force: bool,
+        fetch: F,
+    ) -> Result<Arc<Crate>, E>
+    where
+        E: From<CacheError>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, E>>,
+    {
+        if let Some(m) = member {
+            validate_member_name(m)?;
+        }
+        if let Some(v) = variant
+            && !is_single_normal_component(v)
+        {
+            return Err(CacheError::InvalidPathSegment {
+                kind: "variant",
+                value: v.to_owned(),
+            }
+            .into());
+        }
+        let key = CacheKey {
+            slot: slot.clone(),
+            member: member.map(str::to_owned),
+            variant: variant.map(str::to_owned),
+        };
+        if !force && let Some(hit) = self.lru.lock().await.get(&key) {
             return Ok(hit);
         }
-
-        // Drop order: `_in_proc_guard`, then `crate_lock`, then `_cleanup`.
-        // When the last holder drops `crate_lock`, `_cleanup` removes the dead map entry.
+        // Drop order: `_in_proc_guard`, `crate_lock`, `_cleanup`.
         let _cleanup = DropGuard::new(key.clone(), |k| {
             let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             if map.get(&k).is_some_and(|weak| weak.strong_count() == 0) {
@@ -229,33 +472,110 @@ impl DocsCache {
         });
         let crate_lock = self.crate_mutex(&key);
         let _in_proc_guard = crate_lock.lock().await;
-
-        if let Some(hit) = self.lru.lock().await.get(&key) {
+        let json_path = self.slot_variant_json_path(slot, member, variant);
+        if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
             return Ok(hit);
         }
-
-        let json_path = self.crate_json_path(name, version);
-        let parsed = match read_cached_crate(json_path.clone()).await? {
-            Some(parsed) => parsed,
-            None => {
-                let lock_path =
-                    self.root
-                        .join("locks")
-                        .join(format!("{}-{}.lock", name.as_str(), version));
-                let _file_lock = acquire_file_lock(lock_path).await?;
-                // Another process may have populated the cache while we waited for the lock.
-                match read_cached_crate(json_path.clone()).await? {
-                    Some(parsed) => parsed,
-                    None => {
-                        let raw_bytes = fetch().await?;
-                        decode_parse_and_store(json_path, raw_bytes).await?
-                    }
-                }
-            }
-        };
+        let _file_lock = acquire_file_lock(self.lock_path(&key)).await?;
+        if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
+            return Ok(hit);
+        }
+        let parsed = decode_parse_and_store(json_path, fetch().await?).await?;
         let krate = Arc::new(parsed);
         self.lru.lock().await.insert(key, Arc::clone(&krate));
         Ok(krate)
+    }
+
+    async fn read_cached_or_lru(
+        &self,
+        key: &CacheKey,
+        json_path: &Path,
+    ) -> Result<Option<Arc<Crate>>, CacheError> {
+        if let Some(hit) = self.lru.lock().await.get(key) {
+            return Ok(Some(hit));
+        }
+        let Some(parsed) = read_cached_crate(json_path.to_path_buf()).await? else {
+            return Ok(None);
+        };
+        let krate = Arc::new(parsed);
+        self.lru
+            .lock()
+            .await
+            .insert(key.clone(), Arc::clone(&krate));
+        Ok(Some(krate))
+    }
+
+    /// Evicts in-memory parsed crates and version resolutions for a registry crate.
+    pub async fn evict(&self, name: &CrateName, version: Option<&CrateVersion>) {
+        self.lru
+            .lock()
+            .await
+            .entries
+            .retain(|entry| match &entry.key.slot {
+                CacheSlot::Registry {
+                    name: entry_name,
+                    version: entry_ver,
+                } => entry_name != name || version.is_some_and(|ver| entry_ver != ver),
+                CacheSlot::Git {
+                    url_hash: _,
+                    commit: _,
+                }
+                | CacheSlot::Path { path_hash: _ } => true,
+            });
+        self.versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| key.crate_name != *name);
+    }
+
+    /// Evicts all in-memory parsed crates belonging to `slot`.
+    pub async fn evict_slot(&self, slot: &CacheSlot) {
+        self.lru
+            .lock()
+            .await
+            .entries
+            .retain(|entry| entry.key.slot != *slot);
+    }
+
+    /// Acquires the exclusive in-process and cross-process file lock for `slot`.
+    ///
+    /// Used to serialize source staging, local builds, and cache removals for a slot.
+    pub(crate) async fn lock_slot(&self, slot: &CacheSlot) -> Result<SlotLock, CacheError> {
+        let mutex = {
+            let mut map = self.slot_locks.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = map.get(slot).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                map.insert(slot.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let guard = mutex.lock_owned().await;
+        let lock_path = self.root.join("locks").join(format!(
+            "slot-{}.lock",
+            short_sha256_hex(slot.lock_tag().as_bytes(), 16)
+        ));
+        let file_lock = acquire_file_lock(lock_path).await?;
+        Ok(SlotLock {
+            file_lock: Some(file_lock),
+            guard: Some(guard),
+            slot: slot.clone(),
+            locks: Arc::clone(&self.slot_locks),
+        })
+    }
+
+    fn lock_path(&self, key: &CacheKey) -> PathBuf {
+        let raw = format!(
+            "{}\0{}\0{}",
+            key.slot.lock_tag(),
+            key.member.as_deref().unwrap_or(""),
+            key.variant.as_deref().unwrap_or("")
+        );
+        self.root
+            .join("locks")
+            .join(format!("{}.lock", short_sha256_hex(raw.as_bytes(), 16)))
     }
 
     fn crate_mutex(&self, key: &CacheKey) -> Arc<Mutex<()>> {
@@ -289,8 +609,9 @@ impl DocsCache {
         if let VersionSpec::Exact(ver) = spec {
             let exact = CrateVersion::new(ver.clone());
             let key = CacheKey {
-                crate_name: name.clone(),
-                version: exact.clone(),
+                slot: CacheSlot::registry(name.clone(), exact.clone()),
+                member: None,
+                variant: None,
             };
             if self.lru.lock().await.get(&key).is_some() {
                 return Ok(Some(exact));
@@ -336,7 +657,17 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CacheError> {
     Ok(())
 }
 
-fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
+pub(crate) fn short_sha256_hex(bytes: &[u8], byte_len: usize) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(byte_len * 2);
+    for b in &digest[..byte_len.min(digest.len())] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+pub(crate) fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
     move |source| CacheError::Io {
         path: path.to_path_buf(),
         source,

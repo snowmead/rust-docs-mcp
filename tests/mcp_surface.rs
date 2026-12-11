@@ -353,14 +353,14 @@ fn resources_list_templates_and_source_reads_with_security_checks() {
     let cache_text = cache_res["result"]["contents"][0]["text"].as_str().unwrap();
     let parsed: CacheStatus = serde_json::from_str(cache_text).unwrap();
     assert_eq!(
-        parsed,
-        CacheStatus {
-            crates: vec![CachedCrate {
-                name: "semver".to_owned(),
-                versions: vec!["1.0.28".to_owned()],
-            }],
-        }
+        parsed.crates,
+        vec![CachedCrate {
+            name: "semver".to_owned(),
+            versions: vec!["1.0.28".to_owned()],
+        }]
     );
+    assert_eq!(parsed.entries.len(), 1);
+    assert!(parsed.total_bytes > 0);
 
     // Read percent-encoded item URI.
     let item_res = client.request(&json!({
@@ -591,6 +591,8 @@ fn annotations_and_structured_output_registry_covers_all_six_tools() {
             name: "semver".to_owned(),
             versions: vec!["1.0.28".to_owned()],
         }],
+        entries: Vec::new(),
+        total_bytes: 0,
     };
     let resp = StructuredResult {
         text: status.to_compact_text(),
