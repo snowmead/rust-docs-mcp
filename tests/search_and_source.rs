@@ -802,17 +802,20 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
     use sha2::{Digest as _, Sha256};
     use tar::{Builder, EntryType, Header};
 
-    // A valid `.crate` tar.gz whose `src/lib.rs` covers `Version`'s span (158..164).
-    let mut lines: Vec<String> = (1..=180).map(|n| format!("// line {n}")).collect();
-    lines[157] = "pub struct Version { /* FETCHED_CRATE_ARCHIVE */".to_owned();
-    lines[163] = "}".to_owned();
+    // Source text whose `src/lib.rs` covers `Version`'s span (158..164).
+    let lib_rs = |marker: &str| {
+        let mut lines: Vec<String> = (1..=180).map(|n| format!("// line {n}")).collect();
+        lines[157] = format!("pub struct Version {{ /* {marker} */");
+        lines[163] = "}".to_owned();
+        lines.join("\n")
+    };
     let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     for (path, body) in [
         (
             "pkg-0.1.0/Cargo.toml",
             "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n".to_owned(),
         ),
-        ("pkg-0.1.0/src/lib.rs", lines.join("\n")),
+        ("pkg-0.1.0/src/lib.rs", lib_rs("FETCHED_CRATE_ARCHIVE")),
     ] {
         let mut h = Header::new_gnu();
         h.set_entry_type(EntryType::Regular);
@@ -829,16 +832,19 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
     let zero_cksum = "0".repeat(64);
     let served_zero_cksum = zero_cksum.clone();
 
-    // `src-ok` serves a matching archive, `src-bad` a checksum mismatch, `src-down` HTTP 500.
+    // `src-ok` and `src-local` serve a matching archive, `src-bad` a checksum mismatch, and
+    // `src-down` HTTP 500.
     let server = MockHttp::start(move |path| {
         let index = |sum: &str| {
             let line = format!(r#"{{"name":"pkg","vers":"0.1.0","cksum":"{sum}","yanked":false}}"#);
             response("200 OK", line.as_bytes())
         };
         match path.rsplit('/').next().unwrap_or_default() {
-            "src-ok" | "src-down" => index(&cksum),
+            "src-ok" | "src-local" | "src-down" => index(&cksum),
             "src-bad" => index(&served_zero_cksum),
-            "src-ok-0.1.0.crate" | "src-bad-0.1.0.crate" => response("200 OK", &archive),
+            "src-ok-0.1.0.crate" | "src-local-0.1.0.crate" | "src-bad-0.1.0.crate" => {
+                response("200 OK", &archive)
+            }
             _ => response("500 Internal Server Error", b""),
         }
     });
@@ -858,6 +864,11 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
     let ok_manifest = source_manifest("src-ok");
     let bad_manifest = source_manifest("src-bad");
     let down_manifest = source_manifest("src-down");
+    // `src-local` already has a cached source root, without a manifest.
+    let local_lib = source_manifest("src-local")
+        .with_file_name("src")
+        .join("lib.rs");
+    write_atomic(&local_lib, lib_rs("CACHED_SOURCE").as_bytes()).unwrap();
 
     let docs_rs = DocsRsClient::with_endpoints(Endpoints {
         index: server.url(),
@@ -885,6 +896,9 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
     let ok_md = get_source("src-ok").await.unwrap();
     assert!(ok_md.contains("FETCHED_CRATE_ARCHIVE"), "got:\n{ok_md}");
     assert!(ok_manifest.is_file());
+
+    let local_md = get_source("src-local").await.unwrap();
+    assert!(local_md.contains("CACHED_SOURCE"), "got:\n{local_md}");
 
     // A failed fetch keeps the signature and says why the source is missing.
     for (crate_name, manifest, cause) in [

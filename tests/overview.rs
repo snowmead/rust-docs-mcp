@@ -866,7 +866,7 @@ fn tree_runs_cargo_metadata_after_cached_sparse_index_metadata() {
 }
 
 #[tokio::test]
-async fn tree_fetches_missing_registry_source_and_retries_a_failed_fetch() {
+async fn tree_fetches_registry_source_only_when_missing_and_retries_failures() {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use sha2::{Digest as _, Sha256};
@@ -908,6 +908,8 @@ async fn tree_fetches_missing_registry_source_and_retries_a_failed_fetch() {
         index_line("tree-fetch", &fetch_archive),
         index_line("tree-flaky", &flaky_archive),
     );
+    let local_archive = archive("tree-local");
+    let local_index = index_line("tree-local", &local_archive);
     // `tree-flaky` answers HTTP 500 for its archive until the test flips this flag.
     let flaky_up = Arc::new(AtomicBool::new(false));
     let up = Arc::clone(&flaky_up);
@@ -915,7 +917,9 @@ async fn tree_fetches_missing_registry_source_and_retries_a_failed_fetch() {
         move |path| match path.rsplit('/').next().unwrap_or_default() {
             "tree-fetch" => response("200 OK", fetch_index.as_bytes()),
             "tree-flaky" => response("200 OK", flaky_index.as_bytes()),
+            "tree-local" => response("200 OK", local_index.as_bytes()),
             "tree-fetch-0.1.0.crate" => response("200 OK", &fetch_archive),
+            "tree-local-0.1.0.crate" => response("200 OK", &local_archive),
             "tree-flaky-0.1.0.crate" if up.load(Ordering::SeqCst) => {
                 response("200 OK", &flaky_archive)
             }
@@ -927,6 +931,27 @@ async fn tree_fetches_missing_registry_source_and_retries_a_failed_fetch() {
     let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
     seed_registry_docs(&cache, "tree-fetch");
     let flaky_dir = seed_registry_docs(&cache, "tree-flaky");
+    // `tree-local` records a local manifest in `source.json`, so it needs no archive.
+    let local_src = TempDir::new().unwrap();
+    fs::create_dir_all(local_src.path().join("src")).unwrap();
+    fs::write(
+        local_src.path().join("Cargo.toml"),
+        "[package]\nname = \"tree-local\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(local_src.path().join("src/lib.rs"), "").unwrap();
+    let local_dir = seed_registry_docs(&cache, "tree-local");
+    let local_meta = json!({
+        "crate_name": "tree-local",
+        "version": "0.1.0",
+        "origin": { "kind": "docs_rs" },
+        "source_path": local_src.path(),
+    });
+    write_atomic(
+        &local_dir.join("source.json"),
+        local_meta.to_string().as_bytes(),
+    )
+    .unwrap();
     let docs_rs = DocsRsClient::with_endpoints(Endpoints {
         index: server.url(),
         docs: server.url(),
@@ -954,6 +979,13 @@ async fn tree_fetches_missing_registry_source_and_retries_a_failed_fetch() {
 
     let (_, fetched) = tree("tree-fetch").await.unwrap();
     assert_eq!(fetched.tree.as_deref(), Some("tree-fetch 0.1.0"));
+
+    let (_, local) = tree("tree-local").await.unwrap();
+    assert_eq!(local.tree.as_deref(), Some("tree-local 0.1.0"));
+    assert!(
+        !local_dir.join("source").exists(),
+        "a recorded manifest must not trigger an archive download"
+    );
 
     let (md, failed) = tree("tree-flaky").await.unwrap();
     assert_eq!(failed.tree, None);

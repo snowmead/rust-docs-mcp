@@ -1057,8 +1057,8 @@ fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), SourceLoadE
     Ok(())
 }
 
-/// Downloads a registry crate's `.crate` archive into its slot's `source/` unless the cache
-/// or `$CARGO_HOME` already holds the unpacked source.
+/// Downloads a registry crate's `.crate` archive into its slot's `source/` unless a source
+/// root that the reader uses already exists in the cache or `$CARGO_HOME`.
 ///
 /// # Errors
 ///
@@ -1070,14 +1070,11 @@ pub(crate) async fn fetch_registry_source_if_missing(
     version: &CrateVersion,
 ) -> Result<(), SourceLoadError> {
     let slot = CacheSlot::registry(name.clone(), version.clone());
-    let cached_manifest = cache.slot_dir(&slot).join("source").join("Cargo.toml");
-    let (n, v) = (name.clone(), version.clone());
+    let roots = crate::source::candidate_source_roots(cache.root(), name, version);
     // Check before locking so reads never wait behind a long build of the same slot.
-    let present = tokio::task::spawn_blocking(move || {
-        cached_manifest.is_file() || find_cargo_registry_source(&n, &v).is_some()
-    })
-    .await
-    .map_err(CacheError::from)?;
+    let present = tokio::task::spawn_blocking(move || roots.iter().any(|root| root.is_dir()))
+        .await
+        .map_err(CacheError::from)?;
     if present {
         return Ok(());
     }

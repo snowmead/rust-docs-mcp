@@ -580,10 +580,12 @@ async fn fetch_source_for_tree(
         return Ok(None);
     };
     let dir = cache.slot_dir(slot);
-    let pending =
-        tokio::task::spawn_blocking(move || local_tree_pending(read_disk_metadata(&dir).as_ref()))
-            .await
-            .map_err(err)?;
+    let pending = tokio::task::spawn_blocking(move || {
+        local_tree_pending(read_disk_metadata(&dir).as_ref())
+            && local_manifest_in(&dir, None).is_none()
+    })
+    .await
+    .map_err(err)?;
     if !pending {
         return Ok(None);
     }
