@@ -2,9 +2,12 @@
 //! `focus`, features, direct deps, local multi-target `cargo metadata` trees, and
 //! MCP stdio registration.
 
+mod common;
+
+use common::mock_http::{MockHttp, response};
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::cache_tools::SourceParam;
-use rust_docs_mcp::docs_rs::DocsRsClient;
+use rust_docs_mcp::docs_rs::{DocsRsClient, Endpoints};
 use rust_docs_mcp::domain::{CrateName, CrateVersion, ItemPath};
 use rust_docs_mcp::mcp::{GetItemParams, McpServer};
 use rust_docs_mcp::overview::{
@@ -438,16 +441,18 @@ fn mcp_stdio_crate_overview_works_offline_for_docs_rs_only_cache() {
     let version = CrateVersion::new("1.0.28".parse().unwrap());
     let json_path = cache.crate_json_path(&name, &version);
     write_atomic(&json_path, &rustdoc::decode_bytes(SEMVER_V61).unwrap()).unwrap();
-    // Seed cached docs.rs-only metadata (tree: null).
+    // Seed docs.rs-only metadata whose local `cargo metadata` run already failed.
     write_atomic(
         &json_path.parent().unwrap().join("metadata.json"),
-        br#"{"features":"- `default`: std\n- `serde`: dep:serde\n- `std`","deps":"- `serde` `^1.0.194` [optional, no-default-features]","tree":null}"#,
+        br#"{"features":"- `default`: std\n- `serde`: dep:serde\n- `std`","deps":"- `serde` `^1.0.194` [optional, no-default-features]","tree":null,"local_metadata":"unavailable"}"#,
     )
     .unwrap();
+    let empty_cargo_home = TempDir::new().unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
         .arg("--cache-dir")
         .arg(cache_dir.path())
+        .env("CARGO_HOME", empty_cargo_home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -769,4 +774,195 @@ async fn registry_slot_with_source_json_renders_dependency_tree_offline() {
         !reg_src.path().join("Cargo.lock").exists(),
         "must never write Cargo.lock into external registry source dir"
     );
+}
+
+/// Seeds registry docs for `name` 0.1.0 and returns its slot directory.
+fn seed_registry_docs(cache: &DocsCache, name: &str) -> std::path::PathBuf {
+    let name: CrateName = name.parse().unwrap();
+    let json_path = cache.crate_json_path(&name, &CrateVersion::new("0.1.0".parse().unwrap()));
+    write_atomic(&json_path, nested_fixture_json()).unwrap();
+    json_path.parent().unwrap().to_path_buf()
+}
+
+fn call_overview(cache_dir: &Path, cargo_home: &Path, params: &Value) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir)
+        .env("CARGO_HOME", cargo_home)
+        .args(["call", "crate_overview", "--params"])
+        .arg(params.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn tree_runs_cargo_metadata_after_cached_sparse_index_metadata() {
+    let cache_dir = TempDir::new().unwrap();
+    let cargo_home = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let registry_src = cargo_home
+        .path()
+        .join("registry/src/index.crates.io-6f17d22bba15001f");
+    // `tree-ok` resolves offline; `tree-fail` has a dev-dependency that cannot.
+    for (name, extra) in [
+        ("tree-ok", ""),
+        (
+            "tree-fail",
+            "[dev-dependencies]\nunresolvable-offline-dep-xyz = \"99.9.9\"\n",
+        ),
+    ] {
+        let src = registry_src.join(format!("{name}-0.1.0"));
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::write(
+            src.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{extra}"
+            ),
+        )
+        .unwrap();
+        fs::write(src.join("src/lib.rs"), "").unwrap();
+        // Sparse-index metadata from a `features` call, written before any tree request.
+        write_atomic(
+            &seed_registry_docs(&cache, name).join("metadata.json"),
+            br#"{"features":"- `default`","deps":"*None.*","tree":null}"#,
+        )
+        .unwrap();
+    }
+    let params = |name: &str, section: &str| json!({ "crate": name, "version": "0.1.0", "sections": [section] });
+
+    let features = call_overview(
+        cache_dir.path(),
+        cargo_home.path(),
+        &params("tree-ok", "features"),
+    );
+    assert!(features.contains("- `default`"), "got:\n{features}");
+    let tree = call_overview(
+        cache_dir.path(),
+        cargo_home.path(),
+        &params("tree-ok", "tree"),
+    );
+    assert!(tree.contains("```text\ntree-ok 0.1.0\n```"), "got:\n{tree}");
+
+    let failed = call_overview(
+        cache_dir.path(),
+        cargo_home.path(),
+        &params("tree-fail", "tree"),
+    );
+    assert!(failed.contains("Unavailable"), "got:\n{failed}");
+    let fail_dir = cache.crate_dir(
+        &"tree-fail".parse().unwrap(),
+        &CrateVersion::new("0.1.0".parse().unwrap()),
+    );
+    let stored: Value =
+        serde_json::from_slice(&fs::read(fail_dir.join("metadata.json")).unwrap()).unwrap();
+    assert_eq!(stored["local_metadata"], "unavailable");
+    assert_eq!(stored["features"], "- `default`");
+}
+
+#[tokio::test]
+async fn tree_fetches_missing_registry_source_and_retries_a_failed_fetch() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use sha2::{Digest as _, Sha256};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tar::{Builder, EntryType, Header};
+
+    let archive = |name: &str| {
+        let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        for (path, body) in [
+            (
+                "Cargo.toml",
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            ),
+            ("src/lib.rs", String::new()),
+        ] {
+            let mut h = Header::new_gnu();
+            h.set_entry_type(EntryType::Regular);
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder
+                .append_data(&mut h, format!("{name}-0.1.0/{path}"), body.as_bytes())
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    };
+    let index_line = |name: &str, bytes: &[u8]| {
+        let sum: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!(
+            r#"{{"name":"{name}","vers":"0.1.0","cksum":"{sum}","deps":[],"features":{{"default":[]}},"yanked":false}}"#
+        )
+    };
+    let (fetch_archive, flaky_archive) = (archive("tree-fetch"), archive("tree-flaky"));
+    let (fetch_index, flaky_index) = (
+        index_line("tree-fetch", &fetch_archive),
+        index_line("tree-flaky", &flaky_archive),
+    );
+    // `tree-flaky` answers HTTP 500 for its archive until the test flips this flag.
+    let flaky_up = Arc::new(AtomicBool::new(false));
+    let up = Arc::clone(&flaky_up);
+    let server = MockHttp::start(
+        move |path| match path.rsplit('/').next().unwrap_or_default() {
+            "tree-fetch" => response("200 OK", fetch_index.as_bytes()),
+            "tree-flaky" => response("200 OK", flaky_index.as_bytes()),
+            "tree-fetch-0.1.0.crate" => response("200 OK", &fetch_archive),
+            "tree-flaky-0.1.0.crate" if up.load(Ordering::SeqCst) => {
+                response("200 OK", &flaky_archive)
+            }
+            _ => response("500 Internal Server Error", b""),
+        },
+    );
+
+    let cache_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    seed_registry_docs(&cache, "tree-fetch");
+    let flaky_dir = seed_registry_docs(&cache, "tree-flaky");
+    let docs_rs = DocsRsClient::with_endpoints(Endpoints {
+        index: server.url(),
+        docs: server.url(),
+        archive: server.url(),
+    })
+    .unwrap();
+    let tree = |name: &str| {
+        crate_overview_structured(
+            &cache,
+            &docs_rs,
+            CrateOverviewParams {
+                crate_name: name.to_owned(),
+                version: Some("0.1.0".to_owned()),
+                sections: Some(vec![OverviewSection::Tree]),
+                max_depth: None,
+                focus: None,
+                source: None,
+                member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+
+    let (_, fetched) = tree("tree-fetch").await.unwrap();
+    assert_eq!(fetched.tree.as_deref(), Some("tree-fetch 0.1.0"));
+
+    let (md, failed) = tree("tree-flaky").await.unwrap();
+    assert_eq!(failed.tree, None);
+    assert!(md.contains("HTTP 500"), "got:\n{md}");
+    let stored: Value =
+        serde_json::from_slice(&fs::read(flaky_dir.join("metadata.json")).unwrap()).unwrap();
+    assert_eq!(stored["local_metadata"], "not_tried");
+
+    flaky_up.store(true, Ordering::SeqCst);
+    let (_, retried) = tree("tree-flaky").await.unwrap();
+    assert_eq!(retried.tree.as_deref(), Some("tree-flaky 0.1.0"));
 }

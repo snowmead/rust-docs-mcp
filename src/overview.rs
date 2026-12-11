@@ -8,8 +8,7 @@ use crate::domain::{CrateName, CrateVersion, ItemPath};
 use crate::mcp;
 use crate::query;
 use crate::rustdoc::{Crate, Item, ItemId, ItemKind, Lenient, Visibility};
-use crate::sources::{self, CrateMetadata as SourceCrateMeta};
-use reqwest::StatusCode;
+use crate::sources::{self, CrateMetadata as SourceCrateMeta, SourceLoadError};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -19,9 +18,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::sync::OnceCell;
-
-static HTTP_CLIENT: OnceCell<reqwest::Client> = OnceCell::const_new();
 
 /// Sections that [`crate_overview`] can include in its Markdown output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -59,13 +55,13 @@ pub struct CrateOverviewParams {
     /// Optional workspace member name when inspecting a multi-crate Git or Path workspace.
     #[serde(default)]
     pub member: Option<String>,
-    /// Explicit Cargo features matching a `cache_crate` feature build.
+    /// Explicit Cargo features selecting the cached `cache_crate` feature build that `structure` reads. `tree` always resolves Cargo's default features.
     #[serde(default)]
     pub features: Option<Vec<String>>,
-    /// Disable default features (`--no-default-features`), matching a `cache_crate` build.
+    /// Disable default features (`--no-default-features`) to select a cached feature build for `structure`.
     #[serde(default)]
     pub no_default_features: Option<bool>,
-    /// Enable all features (`--all-features`), matching a `cache_crate` build.
+    /// Enable all features (`--all-features`) to select a cached feature build for `structure`.
     #[serde(default)]
     pub all_features: Option<bool>,
 }
@@ -174,23 +170,14 @@ pub async fn crate_overview_structured(
         .any(|s| !matches!(s, OverviewSection::Structure))
     {
         let want_tree = sections.contains(&OverviewSection::Tree);
-        if want_tree && let CacheSlot::Registry { name, version } = &target.slot {
-            let dir = cache.slot_dir(&target.slot);
-            let n = name.clone();
-            let v = version.clone();
-            let need_source = tokio::task::spawn_blocking(move || {
-                !dir.join("metadata.json").is_file()
-                    && local_manifest_in(&dir, Some((&n, &v))).is_none()
-            })
-            .await
-            .map_err(err)?;
-            if need_source {
-                let _ =
-                    sources::fetch_registry_source_if_missing(cache, source, name, version).await;
-            }
-        }
+        let tree_fetch_err = if want_tree {
+            fetch_source_for_tree(cache, source, &target.slot).await?
+        } else {
+            None
+        };
         let meta = load_metadata(
             cache,
+            source,
             &target.slot,
             &target.name,
             &target.version,
@@ -206,10 +193,13 @@ pub async fn crate_overview_structured(
             deps_out = Some(meta.deps);
         }
         if sections.contains(&OverviewSection::Tree) {
-            let body = meta.tree.as_deref().map_or_else(
-                || "*Unavailable for docs.rs-only crates without local source; use `deps` for direct dependencies.*".to_owned(),
-                |t| format!("```text\n{t}\n```"),
-            );
+            let body = match (meta.tree.as_deref(), tree_fetch_err) {
+                (Some(t), _) => format!("```text\n{t}\n```"),
+                (None, Some(e)) => format!(
+                    "*Unavailable: failed to fetch the source archive ({e}); use `deps` for direct dependencies.*"
+                ),
+                (None, None) => "*Unavailable for docs.rs-only crates without local source; use `deps` for direct dependencies.*".to_owned(),
+            };
             let _ = writeln!(out, "\n## Dependency Tree\n\n{body}");
             tree_out = meta.tree;
         }
@@ -267,14 +257,18 @@ struct StructureCtx<'a> {
     out: String,
 }
 
+/// Whether local `cargo metadata` is ruled out for a registry crate's `metadata.json`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum LocalMetadataState {
+    /// No local run has failed yet; also the default for files written before this field.
     #[default]
     NotTried,
+    /// Local `cargo metadata` failed, so the sparse-index metadata is final.
     Unavailable,
 }
 
+/// `metadata.json` read or built from a local manifest, or why it is missing.
 enum DiskMetadata {
     Ready(CrateMetadata),
     Missing { local_state: LocalMetadataState },
@@ -540,26 +534,13 @@ impl<'a> StructureCtx<'a> {
     }
 }
 
-const SPARSE_INDEX_BASE_URL: &str = "https://index.crates.io";
-
 async fn load_metadata(
     cache: &DocsCache,
+    docs_rs: &DocsRsClient,
     slot: &CacheSlot,
     name: &CrateName,
     version: &CrateVersion,
     want_tree: bool,
-) -> Result<CrateMetadata, String> {
-    load_metadata_with_index_base(cache, slot, name, version, want_tree, SPARSE_INDEX_BASE_URL)
-        .await
-}
-
-async fn load_metadata_with_index_base(
-    cache: &DocsCache,
-    slot: &CacheSlot,
-    name: &CrateName,
-    version: &CrateVersion,
-    want_tree: bool,
-    index_base_url: &str,
 ) -> Result<CrateMetadata, String> {
     let is_registry = matches!(
         slot,
@@ -569,8 +550,6 @@ async fn load_metadata_with_index_base(
         }
     );
     let crate_dir = cache.slot_dir(slot);
-    let meta_path = crate_dir.join("metadata.json");
-
     let local_state =
         match load_disk_metadata(&crate_dir, name, version, is_registry, want_tree).await? {
             DiskMetadata::Ready(meta) => return Ok(meta),
@@ -581,38 +560,57 @@ async fn load_metadata_with_index_base(
             "local source metadata unavailable for `{name}` {version}"
         ));
     }
-
-    let client = HTTP_CLIENT
-        .get_or_try_init(|| async {
-            reqwest::Client::builder()
-                .user_agent(concat!(
-                    env!("CARGO_PKG_NAME"),
-                    "/",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(60))
-                .build()
-        })
-        .await
-        .map_err(err)?;
-    let url = format!("{index_base_url}/{}", name.sparse_index_path());
-    let resp = client.get(&url).send().await.map_err(err)?;
-    let body = match resp.status() {
-        StatusCode::NOT_FOUND => return Err(format!("crate `{name}` was not found on crates.io")),
-        s if s.is_success() => {
-            String::from_utf8_lossy(&resp.bytes().await.map_err(err)?).into_owned()
-        }
-        s => return Err(format!("HTTP request to `{url}` returned status {s}")),
-    };
+    let body = docs_rs.sparse_index(name).await.map_err(err)?;
     let mut meta = parse_sparse_index_metadata(&body, name, version)?;
     meta.local_metadata = local_state;
-    let bytes = serde_json::to_vec(&meta).map_err(err)?;
-    tokio::task::spawn_blocking(move || cache::write_atomic(&meta_path, &bytes))
+    write_disk_metadata(&crate_dir, &meta).await?;
+    Ok(meta)
+}
+
+/// Fetches a registry crate's source archive while its dependency tree is still pending.
+///
+/// Returns the fetch error for the Tree section. Nothing records the failure, so the next
+/// tree request retries the fetch.
+async fn fetch_source_for_tree(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    slot: &CacheSlot,
+) -> Result<Option<SourceLoadError>, String> {
+    let CacheSlot::Registry { name, version } = slot else {
+        return Ok(None);
+    };
+    let dir = cache.slot_dir(slot);
+    let pending =
+        tokio::task::spawn_blocking(move || local_tree_pending(read_disk_metadata(&dir).as_ref()))
+            .await
+            .map_err(err)?;
+    if !pending {
+        return Ok(None);
+    }
+    Ok(
+        sources::fetch_registry_source_if_missing(cache, docs_rs, name, version)
+            .await
+            .err(),
+    )
+}
+
+/// Returns `true` until a local `cargo metadata` run has built or ruled out the tree.
+fn local_tree_pending(cached: Option<&CrateMetadata>) -> bool {
+    cached.is_none_or(|c| c.tree.is_none() && c.local_metadata == LocalMetadataState::NotTried)
+}
+
+fn read_disk_metadata(dir: &Path) -> Option<CrateMetadata> {
+    let bytes = fs::read(dir.join("metadata.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn write_disk_metadata(dir: &Path, meta: &CrateMetadata) -> Result<(), String> {
+    let bytes = serde_json::to_vec(meta).map_err(err)?;
+    let path = dir.join("metadata.json");
+    tokio::task::spawn_blocking(move || cache::write_atomic(&path, &bytes))
         .await
         .map_err(err)?
-        .map_err(err)?;
-    Ok(meta)
+        .map_err(err)
 }
 
 fn local_manifest_in(
@@ -642,38 +640,60 @@ async fn load_disk_metadata(
     want_tree: bool,
 ) -> Result<DiskMetadata, String> {
     let dir = crate_dir.to_path_buf();
-    let reg_probe = (is_registry && want_tree).then(|| (name.clone(), version.clone()));
+    let registry = is_registry.then(|| (name.clone(), version.clone()));
     let (cached, manifest) =
         tokio::task::spawn_blocking(move || -> (Option<CrateMetadata>, Option<PathBuf>) {
-            let cached = fs::read(dir.join("metadata.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<CrateMetadata>(&b).ok());
-            // Only probe `$CARGO_HOME` when no cached docs.rs-only `metadata.json` already exists.
-            let probe = cached
-                .is_none()
-                .then_some(reg_probe.as_ref())
-                .flatten()
-                .map(|(n, v)| (n, v));
+            let cached = read_disk_metadata(&dir);
+            // Probe `$CARGO_HOME` only for a requested tree that no local run has settled.
+            let probe = if want_tree && local_tree_pending(cached.as_ref()) {
+                registry.as_ref().map(|(n, v)| (n, v))
+            } else {
+                None
+            };
             let manifest = local_manifest_in(&dir, probe);
             (cached, manifest)
         })
         .await
         .map_err(err)?;
 
-    let has_local = manifest.is_some();
-    if let Some(cached) = cached
-        && (!has_local
-            || cached.tree.is_some()
-            || cached.local_metadata == LocalMetadataState::Unavailable)
-    {
-        return Ok(DiskMetadata::Ready(cached));
-    }
-    let Some(manifest) = manifest else {
-        return Ok(DiskMetadata::Missing {
-            local_state: LocalMetadataState::NotTried,
-        });
+    let manifest = match manifest {
+        Some(manifest) if local_tree_pending(cached.as_ref()) => manifest,
+        Some(_) | None => {
+            return Ok(cached.map_or(
+                DiskMetadata::Missing {
+                    local_state: LocalMetadataState::NotTried,
+                },
+                DiskMetadata::Ready,
+            ));
+        }
     };
+    match run_cargo_metadata(manifest, name, version).await {
+        Ok(meta) => {
+            write_disk_metadata(crate_dir, &meta).await?;
+            Ok(DiskMetadata::Ready(meta))
+        }
+        Err(e) if !is_registry => Err(e),
+        // Registry dependencies may not resolve offline. Record that, so later calls reuse the
+        // sparse-index metadata instead of rerunning `cargo metadata`.
+        Err(_) => match cached {
+            Some(mut cached) => {
+                cached.local_metadata = LocalMetadataState::Unavailable;
+                write_disk_metadata(crate_dir, &cached).await?;
+                Ok(DiskMetadata::Ready(cached))
+            }
+            None => Ok(DiskMetadata::Missing {
+                local_state: LocalMetadataState::Unavailable,
+            }),
+        },
+    }
+}
 
+/// Runs offline `cargo metadata` for `manifest` and extracts the crate's metadata.
+async fn run_cargo_metadata(
+    manifest: PathBuf,
+    name: &CrateName,
+    version: &CrateVersion,
+) -> Result<CrateMetadata, String> {
     // Never write a `Cargo.lock` into the source tree: use `--locked` when a lockfile already
     // exists, or run `cargo metadata` against a temporary copy of the source tree otherwise.
     let manifest_dir = manifest
@@ -684,26 +704,15 @@ async fn load_disk_metadata(
     let (_tmp_copy, run_manifest) = if has_lockfile {
         (None, manifest)
     } else {
-        let src_dir = manifest_dir.clone();
-        let copy_res = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, String> {
+        let tmp = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, String> {
             let tmp = tempfile::tempdir().map_err(err)?;
-            copy_source_for_metadata(&src_dir, &src_dir, tmp.path()).map_err(err)?;
+            copy_source_for_metadata(&manifest_dir, &manifest_dir, tmp.path()).map_err(err)?;
             Ok(tmp)
         })
         .await
-        .map_err(err)?;
-        match copy_res {
-            Ok(tmp) => {
-                let path = tmp.path().join("Cargo.toml");
-                (Some(tmp), path)
-            }
-            Err(_) if is_registry => {
-                return Ok(DiskMetadata::Missing {
-                    local_state: LocalMetadataState::Unavailable,
-                });
-            }
-            Err(e) => return Err(e),
-        }
+        .map_err(err)??;
+        let path = tmp.path().join("Cargo.toml");
+        (Some(tmp), path)
     };
 
     let mut cmd = Command::new("cargo");
@@ -715,43 +724,17 @@ async fn load_disk_metadata(
         .arg(&run_manifest)
         .env("CARGO_TERM_COLOR", "never");
     sources::sanitize_cargo_env(&mut cmd);
-    let out = match sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata").await {
-        Ok(out) => out,
-        Err(_) if is_registry => {
-            return Ok(DiskMetadata::Missing {
-                local_state: LocalMetadataState::Unavailable,
-            });
-        }
-        Err(e) => return Err(err(e)),
-    };
+    let out = sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata")
+        .await
+        .map_err(err)?;
     if !out.status.success() {
-        if is_registry {
-            return Ok(DiskMetadata::Missing {
-                local_state: LocalMetadataState::Unavailable,
-            });
-        }
         return Err(format!(
             "`cargo metadata` failed (exit {:?}): {}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let meta = match extract_cargo_metadata(&out.stdout, name, version) {
-        Ok(meta) => meta,
-        Err(_) if is_registry => {
-            return Ok(DiskMetadata::Missing {
-                local_state: LocalMetadataState::Unavailable,
-            });
-        }
-        Err(e) => return Err(e),
-    };
-    let bytes = serde_json::to_vec(&meta).map_err(err)?;
-    let meta_path = crate_dir.join("metadata.json");
-    tokio::task::spawn_blocking(move || cache::write_atomic(&meta_path, &bytes))
-        .await
-        .map_err(err)?
-        .map_err(err)?;
-    Ok(DiskMetadata::Ready(meta))
+    extract_cargo_metadata(&out.stdout, name, version)
 }
 
 fn copy_source_for_metadata(root: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -1102,7 +1085,13 @@ app 0.1.0
         fs::write(slot_dir.join("source.json"), src_meta.to_string()).unwrap();
 
         let base = format!("http://{addr}");
-        let meta = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
+        let client = DocsRsClient::with_endpoints(crate::docs_rs::Endpoints {
+            index: base.clone(),
+            docs: base.clone(),
+            archive: base,
+        })
+        .unwrap();
+        let meta = load_metadata(&cache, &client, &slot, &name, &ver, false)
             .await
             .expect("registry slot with source.json must fall back to sparse index");
         assert!(
@@ -1127,7 +1116,7 @@ app 0.1.0
         .unwrap();
         fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
 
-        let meta2 = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
+        let meta2 = load_metadata(&cache, &client, &slot, &name, &ver, false)
             .await
             .expect("unresolvable extracted registry source must fall back to sparse index");
         assert!(meta2.features.contains("- `default`: std"));
@@ -1174,14 +1163,20 @@ app 0.1.0
         fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
 
         let base = format!("http://{addr}");
-        let first = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
+        let client = DocsRsClient::with_endpoints(crate::docs_rs::Endpoints {
+            index: base.clone(),
+            docs: base.clone(),
+            archive: base,
+        })
+        .unwrap();
+        let first = load_metadata(&cache, &client, &slot, &name, &ver, false)
             .await
             .expect("first call falls back to sparse index");
         assert!(first.features.contains("- `default`: std"));
         server.join().unwrap();
 
         // Second call must hit cached metadata.json without re-running cargo metadata or fetching.
-        let second = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
+        let second = load_metadata(&cache, &client, &slot, &name, &ver, false)
             .await
             .expect("second call must reuse cached fallback metadata without network");
         assert_eq!(second.features, first.features);

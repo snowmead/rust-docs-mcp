@@ -155,8 +155,9 @@ details, or source.
 
 Use this request with `search_items_preview` to search a selected feature set.
 `list_cached_crates` and `list_crate_versions` report each variant's requested
-features, effective features, and toolchain. Dependency metadata uses the same
-successful feature selection as the docs, including automatic fallback.
+features, effective features, and toolchain. In `crate_overview`, feature
+options select the docs that `structure` reads; `tree` resolves Cargo's default
+features.
 
 Search and listing include public `use` declarations and renamed imports.
 `get_item_details` returns the import signature and a `reexport` object containing
