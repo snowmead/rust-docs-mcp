@@ -2,7 +2,8 @@
 //! and safe cached/registry source reading.
 
 use rmcp::handler::server::wrapper::Parameters;
-use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
+use rust_docs_mcp::cache::{CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
+use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion};
 use rust_docs_mcp::mcp::{GetItemParams, MAX_BATCH_ITEMS, McpServer, ToolError};
@@ -644,4 +645,120 @@ async fn live_docs_rs_search_items_auto_caches_on_first_use() {
         .unwrap();
     assert!(out.text.contains("itoa::Buffer"), "got:\n{}", out.text);
     assert!(out.data.hits.iter().any(|h| h.path == "itoa::Buffer"));
+}
+
+#[tokio::test]
+async fn get_item_include_source_uses_git_and_path_slot_roots() {
+    let cache_dir = TempDir::new().unwrap();
+    let local_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
+
+    let make_src = |marker: &str| {
+        let mut lines: Vec<String> = (1..=180).map(|n| format!("// line {n}")).collect();
+        lines[157] = format!("pub struct Version {{ /* {marker} */");
+        lines[163] = "}".to_owned();
+        lines.join("\n")
+    };
+
+    // Decoy registry copy with the same crate name + version must NOT be served for path/git.
+    let name: CrateName = "semver".parse().unwrap();
+    let version = CrateVersion::new("1.0.28".parse().unwrap());
+    let reg_src = cache
+        .crate_json_path(&name, &version)
+        .with_file_name("source")
+        .join("src/lib.rs");
+    write_atomic(&reg_src, make_src("WRONG_REGISTRY_SOURCE").as_bytes()).unwrap();
+
+    // 1. Seed Path slot pointing to `local_dir`.
+    let canon_local = fs::canonicalize(local_dir.path()).unwrap();
+    write_atomic(
+        &canon_local.join("src/lib.rs"),
+        make_src("PATH_SOURCE_MARKER").as_bytes(),
+    )
+    .unwrap();
+    let path_slot = CacheSlot::path(&canon_local);
+    let path_slot_dir = cache.slot_dir(&path_slot);
+    write_atomic(&path_slot_dir.join("docs.json"), &json_bytes).unwrap();
+    write_atomic(
+        &path_slot_dir.join("source.json"),
+        serde_json::json!({
+            "crate_name": "semver",
+            "version": "1.0.28",
+            "origin": { "kind": "local_path", "path": canon_local },
+            "source_path": canon_local,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    // 2. Seed Git slot with its own `source/src/lib.rs`.
+    let git_url = "https://github.com/example/semver.git";
+    let git_slot = CacheSlot::git(git_url, "abcdef012345".to_owned());
+    let git_slot_dir = cache.slot_dir(&git_slot);
+    write_atomic(&git_slot_dir.join("docs.json"), &json_bytes).unwrap();
+    write_atomic(
+        &git_slot_dir.join("source/src/lib.rs"),
+        make_src("GIT_SOURCE_MARKER").as_bytes(),
+    )
+    .unwrap();
+    write_atomic(
+        &git_slot_dir.join("source.json"),
+        serde_json::json!({
+            "crate_name": "semver",
+            "version": "1.0.28",
+            "origin": { "kind": "git", "url": git_url, "reference": "rev:abcdef012345", "commit": "abcdef012345" },
+            "source_path": git_slot_dir.join("source"),
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let server = McpServer::new(cache, DocsRsClient::new().unwrap());
+
+    let path_md = server
+        .lookup_item(GetItemParams {
+            crate_name: "semver".to_owned(),
+            version: None,
+            path: Some("75".to_owned()),
+            items: None,
+            include: Some(vec![IncludeSection::Source]),
+            context_lines: Some(0),
+            source: Some(SourceParam::Path {
+                path: canon_local.display().to_string(),
+                crate_name: None,
+            }),
+            member: None,
+        })
+        .await
+        .unwrap();
+    assert!(path_md.contains("PATH_SOURCE_MARKER"), "got:\n{path_md}");
+    assert!(
+        !path_md.contains("WRONG_REGISTRY_SOURCE"),
+        "got:\n{path_md}"
+    );
+
+    let git_md = server
+        .lookup_item(GetItemParams {
+            crate_name: "semver".to_owned(),
+            version: None,
+            path: Some("75".to_owned()),
+            items: None,
+            include: Some(vec![IncludeSection::Source]),
+            context_lines: Some(0),
+            source: Some(SourceParam::Git {
+                url: git_url.to_owned(),
+                branch: None,
+                tag: None,
+                rev: Some("abcdef012345".to_owned()),
+                crate_name: None,
+            }),
+            member: None,
+        })
+        .await
+        .unwrap();
+    assert!(git_md.contains("GIT_SOURCE_MARKER"), "got:\n{git_md}");
+    assert!(!git_md.contains("WRONG_REGISTRY_SOURCE"), "got:\n{git_md}");
 }

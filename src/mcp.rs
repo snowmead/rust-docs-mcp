@@ -1,6 +1,6 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
-use crate::cache::{CacheError, DEFAULT_LRU_CAPACITY, DocsCache};
+use crate::cache::{CacheError, CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache};
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
@@ -225,6 +225,7 @@ impl McpServer {
 struct LoadedCrate {
     name: CrateName,
     version: CrateVersion,
+    slot: CacheSlot,
     krate: Arc<Crate>,
 }
 
@@ -376,13 +377,13 @@ impl McpServer {
             .context_lines
             .unwrap_or(DEFAULT_CONTEXT_LINES)
             .min(MAX_CONTEXT_LINES);
-        let cache_root = self.cache.root().to_path_buf();
+        let cache = Arc::clone(&self.cache);
 
         tokio::task::spawn_blocking(move || {
             render_targets_blocking(
                 loaded,
                 search_index.as_deref(),
-                &cache_root,
+                &cache,
                 raw_targets,
                 parsed_targets,
                 &sections,
@@ -404,7 +405,7 @@ impl McpServer {
             crate::cache::validate_member_name(m)?;
         }
         let explicit = source.map(cache_tools::parse_source_param).transpose()?;
-        let (name, version, krate) = match explicit {
+        let (name, version, slot, krate) = match explicit {
             Some(
                 ref src @ (Source::Git {
                     url: _,
@@ -424,7 +425,7 @@ impl McpServer {
                             "cached docs not found for `{name}` in requested source; call `cache_crate` first"
                         ))
                     })?;
-                (name, ver, krate)
+                (name, ver, slot, krate)
             }
             Some(Source::Registry {
                 name: reg_name,
@@ -440,7 +441,8 @@ impl McpServer {
                             .map_err(ToolError::from)
                     })
                     .await?;
-                (reg_name, ver, krate)
+                let slot = CacheSlot::registry(reg_name.clone(), ver.clone());
+                (reg_name, ver, slot, krate)
             }
             None => {
                 let spec: VersionSpec = raw_version.map_or(Ok(VersionSpec::Latest), str::parse)?;
@@ -454,12 +456,14 @@ impl McpServer {
                             .map_err(ToolError::from)
                     })
                     .await?;
-                (name, ver, krate)
+                let slot = CacheSlot::registry(name.clone(), ver.clone());
+                (name, ver, slot, krate)
             }
         };
         Ok(LoadedCrate {
             name,
             version,
+            slot,
             krate,
         })
     }
@@ -468,7 +472,7 @@ impl McpServer {
 fn render_targets_blocking(
     loaded: LoadedCrate,
     search_index: Option<&search::SearchIndex>,
-    cache_root: &std::path::Path,
+    cache: &DocsCache,
     raw_targets: Vec<String>,
     parsed_targets: Vec<Result<ItemSelector, DomainError>>,
     sections: &[IncludeSection],
@@ -477,7 +481,7 @@ fn render_targets_blocking(
     let want_source = sections.contains(&IncludeSection::Source);
     let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
     let mut reader = want_source.then(|| {
-        let roots = source::candidate_source_roots(cache_root, &loaded.name, &loaded.version);
+        let roots = source::slot_source_roots(cache, &loaded.slot);
         SourceReader::new(roots, loaded.name.clone(), loaded.version.clone())
     });
     let id_paths = search_index.map(search::SearchIndex::id_paths);

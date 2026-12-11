@@ -1,5 +1,6 @@
 //! Safe source-file lookup and context-line snippet extraction for rustdoc spans.
 
+use crate::cache::{CacheSlot, DocsCache};
 use crate::domain::{CrateName, CrateVersion};
 use crate::rustdoc::Span;
 use crate::sources;
@@ -70,6 +71,36 @@ pub fn candidate_source_roots(
     ];
     roots.extend(sources::cargo_registry_source_dirs(crate_name, version));
     roots
+}
+
+/// Returns candidate source roots for any cached [`CacheSlot`]: registry slots check
+/// cached `source/` then `$CARGO_HOME`; Git slots check their cached `source/`; Path
+/// slots check their recorded local `source_path` and optional cached `source/`.
+pub(crate) fn slot_source_roots(cache: &DocsCache, slot: &CacheSlot) -> Vec<PathBuf> {
+    match slot {
+        CacheSlot::Registry { name, version } => {
+            candidate_source_roots(cache.root(), name, version)
+        }
+        CacheSlot::Git {
+            url_hash: _,
+            commit: _,
+        } => vec![cache.slot_dir(slot).join("source")],
+        CacheSlot::Path { path_hash: _ } => {
+            let slot_dir = cache.slot_dir(slot);
+            let mut roots = Vec::new();
+            if let Some(src) =
+                sources::read_json::<sources::CrateMetadata>(&slot_dir.join("source.json"))
+                    .and_then(|m| m.source_path)
+            {
+                roots.push(src);
+            }
+            let cached_src = slot_dir.join("source");
+            if cached_src.is_dir() {
+                roots.push(cached_src);
+            }
+            roots
+        }
+    }
 }
 
 /// Locates the crate's source root: cached `source/` first, then Cargo's registry in place.
