@@ -7,7 +7,7 @@ use crate::docs_rs::DocsRsClient;
 use crate::domain::{CrateName, CrateVersion, ItemPath};
 use crate::mcp;
 use crate::query;
-use crate::rustdoc::{Crate, Item, ItemId, ItemKind, Lenient, Visibility};
+use crate::rustdoc::{Crate, Item, ItemId, ItemKind};
 use crate::sources::{self, CrateMetadata as SourceCrateMeta};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -392,14 +392,7 @@ impl DepKind {
 impl<'a> StructureCtx<'a> {
     fn write_node(&mut self, item: &'a Item, label_override: Option<&str>, depth: usize) {
         let indent = "  ".repeat(depth);
-        let vis = match &item.visibility {
-            Lenient::Known(Visibility::Public) => Cow::Borrowed("pub "),
-            Lenient::Known(Visibility::Crate) => Cow::Borrowed("pub(crate) "),
-            Lenient::Known(Visibility::Restricted { path }) => {
-                Cow::Owned(format!("pub(in {path}) "))
-            }
-            Lenient::Known(Visibility::Default) | Lenient::Unknown => Cow::Borrowed(""),
-        };
+        let vis = query::format_visibility(&item.visibility);
         let label = label_override.or(item.name.as_deref()).unwrap_or("_");
         let at_limit = self.max_depth.is_some_and(|limit| depth >= limit);
 

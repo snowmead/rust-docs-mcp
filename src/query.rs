@@ -419,9 +419,6 @@ fn canonical_path_for_id(
     item: &Item,
     id_paths: Option<&HashMap<ItemId, String>>,
 ) -> String {
-    if let Some(public_path) = id_paths.and_then(|paths| paths.get(&item.id)) {
-        return public_path.clone();
-    }
     if let Some(summary) = krate.paths.get(&item.id)
         && !summary.path.is_empty()
     {
@@ -895,7 +892,7 @@ fn format_fn_param(param: &FnParam) -> String {
     format!("{}: {}", param.name, format_type(&param.ty))
 }
 
-fn format_visibility(vis: &Lenient<Visibility>) -> String {
+pub(crate) fn format_visibility(vis: &Lenient<Visibility>) -> String {
     match vis {
         Lenient::Known(Visibility::Public) => "pub ".to_owned(),
         Lenient::Known(Visibility::Crate) => "pub(crate) ".to_owned(),
