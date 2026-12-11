@@ -1,20 +1,27 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
 use crate::cache::{CacheError, DocsCache};
+use crate::cache_tools::{
+    self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
+};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, ItemPath, VersionSpec};
 use crate::query::{self, IncludeSection, QueryError};
+use crate::sources::{self, Source, SourceLoadError};
 use crate::surface;
 use rmcp::ErrorData;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
-    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    CompleteRequestParams, CompleteResult, GetTaskParams, GetTaskResult, Implementation,
+    ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+    UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
+use rmcp::task_manager::TaskManager;
 use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -46,13 +53,16 @@ pub enum ToolError {
     /// Item lookup failed inside the parsed crate.
     #[error(transparent)]
     Query(#[from] QueryError),
+    /// Explicit Git or Path source lookup failed.
+    #[error(transparent)]
+    SourceLoad(#[from] SourceLoadError),
 }
 
 /// Wire parameters for the `get_item` tool (shared by MCP and CLI `call`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct GetItemParams {
-    /// Crate name on crates.io (for example `"serde"`).
+    /// Crate name (for example `"serde"`).
     #[serde(rename = "crate")]
     pub crate_name: String,
     /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`).
@@ -61,6 +71,12 @@ pub struct GetItemParams {
     pub path: String,
     /// Sections to include (`"signature"`, `"docs"`, `"methods"`). Defaults to all three.
     pub include: Option<Vec<IncludeSection>>,
+    /// Optional explicit source (`registry`, `git`, or `path`) to address cached Git or Path entries.
+    #[serde(default)]
+    pub source: Option<SourceParam>,
+    /// Optional workspace member name when reading a multi-crate Git or Path workspace.
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 /// MCP `ServerHandler` exposing the `rust-docs-mcp` tools.
@@ -68,6 +84,7 @@ pub struct GetItemParams {
 pub struct McpServer {
     cache: Arc<DocsCache>,
     source: DocsRsClient,
+    tasks: TaskManager,
     tool_router: ToolRouter<Self>,
 }
 
@@ -80,6 +97,7 @@ impl McpServer {
         Self {
             cache: Arc::new(cache),
             source,
+            tasks: TaskManager::new(),
             tool_router,
         }
     }
@@ -109,6 +127,50 @@ impl McpServer {
         Parameters(params): Parameters<crate::overview::CrateOverviewParams>,
     ) -> Result<String, String> {
         crate::overview::crate_overview(&self.cache, &self.source, params).await
+    }
+
+    /// Cache rustdoc JSON for a crates.io crate, Git repository, or local path (with optional workspace members and Cargo features). Explicit features, Git, and path sources build locally with nightly `cargo rustdoc`, which runs the crate's build code.
+    #[tool]
+    pub async fn cache_crate(
+        &self,
+        Parameters(params): Parameters<CacheCrateParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        cache_tools::handle_cache_crate(
+            Arc::clone(&self.cache),
+            self.source.clone(),
+            &self.tasks,
+            params,
+            context,
+        )
+        .await
+    }
+
+    /// Remove a cached crate version (or all versions of a crate) from disk and memory.
+    #[tool]
+    pub async fn remove_crate(
+        &self,
+        Parameters(params): Parameters<RemoveCrateParams>,
+    ) -> Result<String, String> {
+        cache_tools::remove_crate(&self.cache, params)
+            .await
+            .map_err(|err| cache_tools::format_error_chain(&err))
+    }
+
+    /// Inspect cached crates, versions, feature variants, workspace members, and disk sizes.
+    #[tool]
+    pub async fn cache_status(
+        &self,
+        Parameters(params): Parameters<CacheStatusParams>,
+    ) -> Result<surface::StructuredResult<surface::CacheStatus>, String> {
+        let data = cache_tools::cache_status(&self.cache, params)
+            .await
+            .map_err(|err| cache_tools::format_error_chain(&err))?;
+        Ok(surface::StructuredResult {
+            text: data.to_compact_text(),
+            data,
+            links: Vec::new(),
+        })
     }
 }
 
@@ -156,22 +218,75 @@ impl McpServer {
         params: GetItemParams,
     ) -> Result<RenderedItem, ToolError> {
         let crate_name: CrateName = params.crate_name.parse()?;
-        let version: VersionSpec = match params.version.as_deref() {
-            Some(raw) => raw.parse()?,
-            None => VersionSpec::Latest,
-        };
         let path: ItemPath = params.path.parse()?;
-        let resolved_version = self.resolve_version(&crate_name, &version).await?;
+        if let Some(m) = params.member.as_deref() {
+            crate::cache::validate_member_name(m)?;
+        }
+        let explicit = params
+            .source
+            .map(cache_tools::parse_source_param)
+            .transpose()?;
 
-        let krate = self
-            .cache
-            .get_or_load(&crate_name, &resolved_version, || async {
-                self.source
-                    .fetch_rustdoc_json(&crate_name, &resolved_version)
+        let (resolved_version, krate) = match explicit {
+            Some(
+                ref src @ (Source::Git {
+                    url: _,
+                    reference: _,
+                    name: _,
+                }
+                | Source::Path { path: _, name: _ }),
+            ) => {
+                let (slot, member, ver) = sources::resolve_cached_source(
+                    &self.cache,
+                    src,
+                    &crate_name,
+                    params.member.as_deref(),
+                )?;
+                let krate = self
+                    .cache
+                    .get_cached_slot(&slot, member.as_deref(), None)
                     .await
-                    .map_err(ToolError::from)
-            })
-            .await?;
+                    .ok_or_else(|| {
+                        SourceLoadError::Invalid(format!(
+                            "cached docs not found for `{crate_name}` in requested source; call `cache_crate` first"
+                        ))
+                    })?;
+                (ver, krate)
+            }
+            Some(Source::Registry {
+                name: reg_name,
+                version: reg_spec,
+            }) => {
+                let ver = self.resolve_version(&reg_name, &reg_spec).await?;
+                let krate = self
+                    .cache
+                    .get_or_load(&reg_name, &ver, || async {
+                        self.source
+                            .fetch_rustdoc_json(&reg_name, &ver)
+                            .await
+                            .map_err(ToolError::from)
+                    })
+                    .await?;
+                (ver, krate)
+            }
+            None => {
+                let version: VersionSpec = match params.version.as_deref() {
+                    Some(raw) => raw.parse()?,
+                    None => VersionSpec::Latest,
+                };
+                let ver = self.resolve_version(&crate_name, &version).await?;
+                let krate = self
+                    .cache
+                    .get_or_load(&crate_name, &ver, || async {
+                        self.source
+                            .fetch_rustdoc_json(&crate_name, &ver)
+                            .await
+                            .map_err(ToolError::from)
+                    })
+                    .await?;
+                (ver, krate)
+            }
+        };
 
         let resolved_item = query::resolve_item(&krate, &crate_name, &resolved_version, &path)?;
         let default_sections = IncludeSection::default_set();
@@ -202,6 +317,7 @@ impl ServerHandler for McpServer {
                 .enable_tools()
                 .enable_resources()
                 .enable_completions()
+                .enable_tasks()
                 .build(),
         )
         .with_server_info(implementation)
@@ -254,6 +370,33 @@ impl ServerHandler for McpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<CompleteResult, ErrorData> {
         surface::complete(&self.cache, request).await
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        self.tasks
+            .get_task(&request.task_id)
+            .map(GetTaskResult::new)
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks.cancel_task(&request.task_id)
     }
 }
 
