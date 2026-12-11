@@ -7,7 +7,7 @@ use crate::rustdoc::{
     Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, FunctionHeader,
     FunctionSignature, GenericArg, GenericArgs, GenericBound, GenericParam, GenericParamKind,
     Generics, Item, ItemId, ItemKind, LOCAL_CRATE_ID, Lenient, MacroKind, Module, Path,
-    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, VariantKind, Visibility,
+    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, Use, VariantKind, Visibility,
     WherePredicate,
 };
 use rmcp::schemars;
@@ -102,7 +102,7 @@ pub enum QueryError {
 /// Paths in other crates that a failed lookup may have run into through a re-export.
 ///
 /// Rustdoc JSON does not inline another crate's items, so a failed path lookup names the
-/// re-exports that could hold the item; with none, it points at `search_items`.
+/// re-exports that may hold the item, and it always points at `search_items`.
 #[derive(Debug, Default)]
 pub struct Reexports {
     sources: Vec<String>,
@@ -118,11 +118,20 @@ impl Reexports {
         let Some(mut current) = krate.index.get(&krate.root) else {
             return Self::default();
         };
+        // Rustdoc lists another crate's item in `paths` under that crate's id. A target in
+        // neither `index` nor `paths` is a stripped local item, not another crate.
+        let external = |import: &Use| {
+            import
+                .id
+                .and_then(|id| krate.paths.get(&id))
+                .is_some_and(|summary| summary.crate_id != LOCAL_CRATE_ID)
+        };
         for seg in segments.iter().skip(1) {
-            // `find_module_child` yields a `use` item only when its target is in another crate.
+            // `find_module_child` yields a `use` item when its target is not in `index`.
             if let ItemKind::Use(import) = &current.inner {
+                let sources = external(import).then(|| import.source.clone());
                 return Self {
-                    sources: vec![import.source.clone()],
+                    sources: sources.into_iter().collect(),
                 };
             }
             let ItemKind::Module(module) = &current.inner else {
@@ -140,7 +149,7 @@ impl Reexports {
                 .filter_map(|item| {
                     if let ItemKind::Use(import) = &item.inner
                         && import.is_glob
-                        && import.id.is_none_or(|id| !krate.index.contains_key(&id))
+                        && external(import)
                     {
                         Some(import.source.clone())
                     } else {
@@ -160,10 +169,22 @@ impl fmt::Display for Reexports {
             return f.write_str("; use `search_items` to find its path");
         }
         let globs: Vec<String> = self.sources.iter().map(|s| format!("`{s}::*`")).collect();
+        let globs = globs.join(", ");
+        let std_only = self
+            .sources
+            .iter()
+            .all(|s| matches!(s.split("::").next(), Some("std" | "core" | "alloc")));
+        if std_only {
+            return write!(
+                f,
+                "; this path re-exports {globs} from the standard library, \
+                 which this server does not serve"
+            );
+        }
         write!(
             f,
-            "; this path re-exports {} from another crate: look the item up there",
-            globs.join(", ")
+            "; this path re-exports {globs} from another crate, where the item may be \
+             documented; otherwise use `search_items` to find its path"
         )
     }
 }
