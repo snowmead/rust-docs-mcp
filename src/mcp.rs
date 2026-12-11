@@ -1,6 +1,7 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
 use crate::cache::{CacheError, DocsCache};
+use crate::cache_tools::{self, CacheCrateParams, CacheStatusParams, RemoveCrateParams};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, ItemPath, VersionSpec};
 use crate::query::{self, IncludeSection, QueryError};
@@ -10,11 +11,14 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams, CompleteResult,
-    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    CompleteRequestParams, CompleteResult, GetTaskParams, GetTaskResult, Implementation,
+    ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+    UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
+use rmcp::task_manager::TaskManager;
 use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -68,6 +72,7 @@ pub struct GetItemParams {
 pub struct McpServer {
     cache: Arc<DocsCache>,
     source: DocsRsClient,
+    tasks: TaskManager,
     tool_router: ToolRouter<Self>,
 }
 
@@ -80,6 +85,7 @@ impl McpServer {
         Self {
             cache: Arc::new(cache),
             source,
+            tasks: TaskManager::new(),
             tool_router,
         }
     }
@@ -109,6 +115,45 @@ impl McpServer {
         Parameters(params): Parameters<crate::overview::CrateOverviewParams>,
     ) -> Result<String, String> {
         crate::overview::crate_overview(&self.cache, &self.source, params).await
+    }
+
+    /// Cache rustdoc JSON for a crates.io crate, Git repository, or local path (with optional workspace members and Cargo features).
+    #[tool]
+    pub async fn cache_crate(
+        &self,
+        Parameters(params): Parameters<CacheCrateParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        cache_tools::handle_cache_crate(
+            Arc::clone(&self.cache),
+            self.source.clone(),
+            &self.tasks,
+            params,
+            context,
+        )
+        .await
+    }
+
+    /// Remove a cached crate version (or all versions of a crate) from disk and memory.
+    #[tool]
+    pub async fn remove_crate(
+        &self,
+        Parameters(params): Parameters<RemoveCrateParams>,
+    ) -> Result<String, String> {
+        cache_tools::remove_crate(&self.cache, params)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    /// Inspect cached crates, versions, feature variants, workspace members, and disk sizes.
+    #[tool]
+    pub async fn cache_status(
+        &self,
+        Parameters(params): Parameters<CacheStatusParams>,
+    ) -> Result<String, String> {
+        cache_tools::cache_status(&self.cache, params)
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 
@@ -202,6 +247,7 @@ impl ServerHandler for McpServer {
                 .enable_tools()
                 .enable_resources()
                 .enable_completions()
+                .enable_tasks()
                 .build(),
         )
         .with_server_info(implementation)
@@ -254,6 +300,33 @@ impl ServerHandler for McpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<CompleteResult, ErrorData> {
         surface::complete(&self.cache, request).await
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        self.tasks
+            .get_task(&request.task_id)
+            .map(GetTaskResult::new)
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks.cancel_task(&request.task_id)
     }
 }
 

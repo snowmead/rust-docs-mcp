@@ -1,0 +1,887 @@
+//! Offline integration tests for `Source { Registry, Git, Path }`, safe `.crate`
+//! extraction, Cargo registry in-place lookup, feature variants, workspace members,
+//! `cache_crate` (progress, cancellation, conditional MCP Tasks), `remove_crate`,
+//! and `cache_status`, plus `#[ignore]` live network checks.
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache};
+use rust_docs_mcp::cache_tools::{
+    CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam, cache_status,
+    parse_cache_request, remove_crate,
+};
+use rust_docs_mcp::docs_rs::DocsRsClient;
+use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
+use rust_docs_mcp::rustdoc;
+use rust_docs_mcp::sources::{
+    self, FeatureOptions, GitRef, GitUrl, LoadOptions, Source, SourceLoadError, SourceOrigin,
+    extract_crate_tar_gz, find_cargo_registry_source_in,
+};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::BufReader;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tar::{Builder, EntryType, Header};
+use tempfile::TempDir;
+
+fn build_tar_gz(write_entries: impl FnOnce(&mut Builder<GzEncoder<Vec<u8>>>)) -> Vec<u8> {
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = Builder::new(encoder);
+    write_entries(&mut builder);
+    let encoder = builder.into_inner().unwrap();
+    encoder.finish().unwrap()
+}
+
+fn append_file(builder: &mut Builder<GzEncoder<Vec<u8>>>, path: &str, data: &[u8], mode: u32) {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::Regular);
+    header.set_size(data.len() as u64);
+    header.set_mode(mode);
+    header.set_cksum();
+    builder.append_data(&mut header, path, data).unwrap();
+}
+
+fn write_feature_fixture(root: &Path, name: &str) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["default_feat"]
+default_feat = []
+axum = []
+actix = []
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+#[cfg(all(feature = "axum", feature = "actix"))]
+compile_error!("axum and actix are mutually exclusive");
+
+#[cfg(feature = "default_feat")]
+pub fn default_handler() {}
+
+#[cfg(feature = "axum")]
+pub fn axum_handler() {}
+
+#[cfg(feature = "actix")]
+pub fn actix_handler() {}
+"#,
+    )
+    .unwrap();
+}
+
+fn write_workspace_fixture(root: &Path) {
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/alpha", "crates/beta", "crates/cli"]
+resolver = "2"
+"#,
+    )
+    .unwrap();
+    for (dir, name, is_lib) in [
+        ("crates/alpha", "ws-alpha", true),
+        ("crates/beta", "ws-beta", true),
+        ("crates/cli", "ws-cli", false),
+    ] {
+        let p = root.join(dir);
+        fs::create_dir_all(p.join("src")).unwrap();
+        fs::write(
+            p.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.2.0\"\nedition = \"2024\"\n"),
+        )
+        .unwrap();
+        if is_lib {
+            fs::write(
+                p.join("src/lib.rs"),
+                format!("pub fn {}_fn() {{}}\n", name.replace('-', "_")),
+            )
+            .unwrap();
+        } else {
+            fs::write(p.join("src/main.rs"), "fn main() {}\n").unwrap();
+        }
+    }
+}
+
+fn write_slow_build_fixture(root: &Path) {
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"slow-cancel\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(15)); }\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn never_reached() {}\n").unwrap();
+}
+
+fn send_json(stdin: &mut impl std::io::Write, msg: &Value) {
+    writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
+    stdin.flush().unwrap();
+}
+
+fn read_json_line(reader: &mut impl std::io::BufRead) -> Value {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0, "unexpected EOF from MCP server");
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}"))
+}
+
+#[test]
+fn tar_extraction_accepts_valid_crate_and_strips_permissions() {
+    let dir = TempDir::new().unwrap();
+    let archive = build_tar_gz(|b| {
+        append_file(
+            b,
+            "demo-0.1.0/Cargo.toml",
+            b"[package]\nname=\"demo\"\n",
+            0o644,
+        );
+        append_file(b, "demo-0.1.0/src/lib.rs", b"pub fn ok() {}\n", 0o4777);
+    });
+    let dest = dir.path().join("source");
+    extract_crate_tar_gz(&archive, &dest, 1024 * 1024).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(dest.join("src/lib.rs")).unwrap(),
+        "pub fn ok() {}\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(dest.join("src/lib.rs"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o4000, 0, "setuid bit must not be preserved");
+    }
+    let siblings: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(siblings, vec!["source"]);
+}
+
+#[test]
+fn tar_extraction_rejects_symlinks_traversal_and_multi_root() {
+    // 1. Symlink entry.
+    let symlink_archive = build_tar_gz(|b| {
+        append_file(b, "demo-0.1.0/Cargo.toml", b"ok", 0o644);
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Symlink);
+        h.set_size(0);
+        h.set_cksum();
+        b.append_link(&mut h, "demo-0.1.0/evil", "/etc/passwd")
+            .unwrap();
+    });
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("out");
+    let err = extract_crate_tar_gz(&symlink_archive, &dest, 1024 * 1024).unwrap_err();
+    assert!(matches!(
+        err,
+        SourceLoadError::UnsafeArchive { path: _, reason: _ }
+    ));
+    assert!(
+        !dest.exists(),
+        "failed extraction must not publish destination"
+    );
+
+    // 2. Hardlink entry.
+    let hardlink_archive = build_tar_gz(|b| {
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Link);
+        h.set_size(0);
+        h.set_cksum();
+        b.append_link(&mut h, "demo-0.1.0/hard", "demo-0.1.0/Cargo.toml")
+            .unwrap();
+    });
+    let err = extract_crate_tar_gz(&hardlink_archive, &dest, 1024 * 1024).unwrap_err();
+    assert!(matches!(
+        err,
+        SourceLoadError::UnsafeArchive { path: _, reason: _ }
+    ));
+
+    // 3. ParentDir traversal (`..`) written via raw header bytes.
+    let traversal_archive = build_tar_gz(|b| {
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(3);
+        let raw_path = b"demo-0.1.0/../../escape.txt";
+        h.as_gnu_mut().unwrap().name[..raw_path.len()].copy_from_slice(raw_path);
+        h.set_cksum();
+        b.append(&h, &b"bad"[..]).unwrap();
+    });
+    let err = extract_crate_tar_gz(&traversal_archive, &dest, 1024 * 1024).unwrap_err();
+    assert!(matches!(
+        err,
+        SourceLoadError::UnsafeArchive { path: _, reason: _ }
+    ));
+
+    // 4. Multiple top-level directories.
+    let multi_root = build_tar_gz(|b| {
+        append_file(b, "demo-0.1.0/Cargo.toml", b"a", 0o644);
+        append_file(b, "other-0.1.0/evil.rs", b"b", 0o644);
+    });
+    let err = extract_crate_tar_gz(&multi_root, &dest, 1024 * 1024).unwrap_err();
+    assert!(matches!(
+        err,
+        SourceLoadError::UnsafeArchive { path: _, reason: _ }
+    ));
+    assert!(!dest.exists());
+}
+
+#[test]
+fn tar_extraction_enforces_size_cap_atomically() {
+    let dir = TempDir::new().unwrap();
+    let payload = vec![b'x'; 2048];
+    let archive = build_tar_gz(|b| {
+        append_file(b, "demo-0.1.0/big.txt", &payload, 0o644);
+    });
+    let dest = dir.path().join("source");
+    let err = extract_crate_tar_gz(&archive, &dest, 1024).unwrap_err();
+    assert!(matches!(err, SourceLoadError::ArchiveTooLarge(1024)));
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn cargo_registry_lookup_finds_crate_in_place() {
+    let cargo_home = TempDir::new().unwrap();
+    let crate_dir = cargo_home
+        .path()
+        .join("registry/src/index.crates.io-6f17d22bba15001f/demo-0.1.0");
+    fs::create_dir_all(&crate_dir).unwrap();
+    fs::write(crate_dir.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+
+    let name: CrateName = "demo".parse().unwrap();
+    let ver = CrateVersion::new("0.1.0".parse().unwrap());
+    assert_eq!(
+        find_cargo_registry_source_in(cargo_home.path(), &name, &ver).as_deref(),
+        Some(crate_dir.as_path())
+    );
+    let missing = CrateVersion::new("9.9.9".parse().unwrap());
+    assert!(find_cargo_registry_source_in(cargo_home.path(), &name, &missing).is_none());
+}
+
+#[tokio::test]
+async fn path_source_auto_feature_fallback_and_separate_variants_and_status() {
+    let src_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(src_dir.path(), "feat-demo");
+
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+    let source = Source::Path {
+        path: src_dir.path().to_path_buf(),
+        name: None,
+    };
+
+    // 1. Auto fallback: `--all-features` fails due to compile_error!, falls back to default.
+    let auto_loaded = sources::load(&cache, &docs_rs, &source, &LoadOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(auto_loaded.crate_name.as_str(), "feat-demo");
+    assert_eq!(auto_loaded.version.to_string(), "0.1.0");
+    assert!(!auto_loaded.from_cache);
+    assert_eq!(
+        auto_loaded.entries[0].effective_features,
+        FeatureOptions::Selected {
+            features: Vec::new(),
+            no_default_features: false,
+        }
+    );
+    let auto_crate =
+        rustdoc::parse_bytes(&fs::read(&auto_loaded.entries[0].json_path).unwrap()).unwrap();
+    let auto_names: Vec<_> = auto_crate
+        .index
+        .values()
+        .filter_map(|i| i.name.as_deref())
+        .collect();
+    assert!(auto_names.contains(&"default_handler"));
+    assert!(!auto_names.contains(&"axum_handler"));
+
+    // 2. Explicit `axum` and `actix` variants stay separate in cache.
+    let axum_opts = LoadOptions {
+        features: FeatureOptions::new(Some(vec!["axum".into()]), None, None).unwrap(),
+        members: None,
+        force: false,
+    };
+    let axum_loaded = sources::load(&cache, &docs_rs, &source, &axum_opts, None)
+        .await
+        .unwrap();
+    let axum_crate =
+        rustdoc::parse_bytes(&fs::read(&axum_loaded.entries[0].json_path).unwrap()).unwrap();
+    let axum_names: Vec<_> = axum_crate
+        .index
+        .values()
+        .filter_map(|i| i.name.as_deref())
+        .collect();
+    assert!(axum_names.contains(&"axum_handler"));
+    assert!(!axum_names.contains(&"default_handler"));
+
+    let actix_opts = LoadOptions {
+        features: FeatureOptions::new(Some(vec!["actix".into()]), None, None).unwrap(),
+        members: None,
+        force: false,
+    };
+    let actix_loaded = sources::load(&cache, &docs_rs, &source, &actix_opts, None)
+        .await
+        .unwrap();
+    assert_ne!(
+        axum_loaded.entries[0].json_path,
+        actix_loaded.entries[0].json_path
+    );
+
+    // Warm hit reuses cache without rebuilding.
+    let warm = sources::load(&cache, &docs_rs, &source, &axum_opts, None)
+        .await
+        .unwrap();
+    assert!(warm.from_cache);
+
+    // 3. `cache_status` reports all 3 variants + filter works.
+    let status = cache_status(&cache, CacheStatusParams { crates: None })
+        .await
+        .unwrap();
+    assert!(status.contains("feat-demo 0.1.0"), "got:\n{status}");
+    assert!(
+        status.contains("auto (effective: default)"),
+        "got:\n{status}"
+    );
+    assert!(status.contains("variant `axum`"), "got:\n{status}");
+    assert!(status.contains("variant `actix`"), "got:\n{status}");
+
+    let filtered = cache_status(
+        &cache,
+        CacheStatusParams {
+            crates: Some(vec!["other".into()]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(filtered, "Cache is empty.");
+
+    // 4. `remove_crate` deletes and is idempotent.
+    let removed = remove_crate(
+        &cache,
+        RemoveCrateParams {
+            crate_name: "feat-demo".into(),
+            version: Some("0.1.0".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(removed.starts_with("Removed feat-demo 0.1.0"));
+    let again = remove_crate(
+        &cache,
+        RemoveCrateParams {
+            crate_name: "feat-demo".into(),
+            version: Some("0.1.0".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(again.starts_with("Not cached:"));
+}
+
+#[tokio::test]
+async fn path_workspace_caches_members_and_reports_unknown_member() {
+    let ws_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_workspace_fixture(ws_dir.path());
+
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+    let source = Source::Path {
+        path: ws_dir.path().to_path_buf(),
+        name: Some("my-ws".parse().unwrap()),
+    };
+
+    // Unknown member error lists available members.
+    let err = sources::load(
+        &cache,
+        &docs_rs,
+        &source,
+        &LoadOptions {
+            features: FeatureOptions::Auto,
+            members: Some(vec!["nope".into()]),
+            force: false,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("ws-alpha"), "got: {err}");
+    assert!(err.to_string().contains("ws-beta"), "got: {err}");
+
+    // Cache one member by relative directory path.
+    let one = sources::load(
+        &cache,
+        &docs_rs,
+        &source,
+        &LoadOptions {
+            features: FeatureOptions::Auto,
+            members: Some(vec!["crates/alpha".into()]),
+            force: false,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(one.entries.len(), 1);
+    assert_eq!(one.entries[0].member.as_deref(), Some("ws-alpha"));
+
+    // Cache all library members (skips binary-only `ws-cli`, reuses `ws-alpha`).
+    let all = sources::load(&cache, &docs_rs, &source, &LoadOptions::default(), None)
+        .await
+        .unwrap();
+    let members: Vec<_> = all
+        .entries
+        .iter()
+        .filter_map(|e| e.member.as_deref())
+        .collect();
+    assert_eq!(members, vec!["ws-alpha", "ws-beta"]);
+
+    let status = cache_status(&cache, CacheStatusParams { crates: None })
+        .await
+        .unwrap();
+    assert!(status.contains("member `ws-alpha`"), "got:\n{status}");
+    assert!(status.contains("member `ws-beta`"), "got:\n{status}");
+}
+
+#[tokio::test]
+async fn git_source_clones_branch_and_tag_offline_and_builds_docs() {
+    let repo_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(repo_dir.path(), "git-demo");
+
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(repo_dir.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+    run(&["tag", "v0.1.0"]);
+    run(&["checkout", "-b", "dev"]);
+    fs::write(
+        repo_dir.path().join("src/lib.rs"),
+        "pub fn dev_only_fn() {}\n",
+    )
+    .unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "dev branch"]);
+
+    let url = GitUrl::parse(&format!("file://{}", repo_dir.path().display())).unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+
+    let dev = sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Git {
+            url: url.clone(),
+            reference: GitRef::Branch("dev".into()),
+            name: None,
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(dev.version.to_string().starts_with("0.1.0+git."));
+    assert!(matches!(
+        dev.origin,
+        SourceOrigin::Git {
+            url: _,
+            reference: _,
+            commit: _
+        }
+    ));
+    let dev_krate = rustdoc::parse_bytes(&fs::read(&dev.entries[0].json_path).unwrap()).unwrap();
+    assert!(
+        dev_krate
+            .index
+            .values()
+            .any(|i| i.name.as_deref() == Some("dev_only_fn"))
+    );
+
+    let tagged = sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Git {
+            url,
+            reference: GitRef::Tag("v0.1.0".into()),
+            name: None,
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(dev.version, tagged.version);
+    let tag_krate = rustdoc::parse_bytes(&fs::read(&tagged.entries[0].json_path).unwrap()).unwrap();
+    assert!(
+        tag_krate
+            .index
+            .values()
+            .any(|i| i.name.as_deref() == Some("default_handler"))
+    );
+}
+
+#[test]
+fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
+    let src_dir = TempDir::new().unwrap();
+    let slow_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(src_dir.path(), "stdio-demo");
+    write_slow_build_fixture(slow_dir.path());
+
+    // --- Part A: Client WITHOUT tasks capability (blocking + progress notifications) ---
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "no-tasks-client", "version": "1.0" }
+            }
+        }),
+    );
+    let _init = read_json_line(&mut stdout);
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+
+    // Verify tool list & annotations & no polling tool.
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    );
+    let list = read_json_line(&mut stdout);
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|t| t["name"] != "cache_operations"));
+    let rm = tools.iter().find(|t| t["name"] == "remove_crate").unwrap();
+    assert_eq!(rm["annotations"]["destructiveHint"], true);
+    let st = tools.iter().find(|t| t["name"] == "cache_status").unwrap();
+    assert_eq!(st["annotations"]["readOnlyHint"], true);
+
+    // Call cache_crate with progressToken -> must emit notifications/progress then Complete result.
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "_meta": { "progressToken": "tok-1" },
+                "arguments": {
+                    "source": { "type": "path", "path": src_dir.path().to_str().unwrap() }
+                }
+            }
+        }),
+    );
+    let mut progress_steps = Vec::new();
+    let final_resp = loop {
+        let msg = read_json_line(&mut stdout);
+        if msg["method"] == "notifications/progress" {
+            assert_eq!(msg["params"]["progressToken"], "tok-1");
+            progress_steps.push(msg["params"]["progress"].as_f64().unwrap() as u32);
+        } else {
+            break msg;
+        }
+    };
+    assert_eq!(final_resp["id"], 3);
+    assert!(
+        final_resp["result"]["taskId"].is_null(),
+        "must NOT return task without client capability"
+    );
+    assert_ne!(final_resp["result"]["isError"], true);
+    assert!(
+        progress_steps.contains(&1) && progress_steps.contains(&2) && progress_steps.contains(&3),
+        "got steps: {progress_steps:?}"
+    );
+
+    // Call cache_status and remove_crate over stdio.
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "cache_status", "arguments": {} } }),
+    );
+    let status_resp = read_json_line(&mut stdout);
+    assert!(
+        status_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("stdio-demo")
+    );
+
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "remove_crate", "arguments": { "crate": "stdio-demo" } } }),
+    );
+    let rm_resp = read_json_line(&mut stdout);
+    assert!(
+        rm_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Removed stdio-demo")
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // --- Part B: Client WITH tasks capability (MCP Task + tasks/get + tasks/cancel) ---
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {
+                    "extensions": { "io.modelcontextprotocol/tasks": {} }
+                },
+                "clientInfo": { "name": "tasks-client", "version": "1.0" }
+            }
+        }),
+    );
+    let _init = read_json_line(&mut stdout);
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+
+    // Invalid params must fail synchronously (not spawn a task).
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": {
+                    "source": { "type": "registry", "crate": "serde" },
+                    "all_features": true,
+                    "features": ["derive"]
+                }
+            }
+        }),
+    );
+    let bad = read_json_line(&mut stdout);
+    assert_eq!(bad["result"]["isError"], true);
+    assert!(bad["result"]["taskId"].is_null());
+
+    // Valid call returns a Task immediately; poll `tasks/get` to completion.
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": {
+                    "source": { "type": "path", "path": src_dir.path().to_str().unwrap() }
+                }
+            }
+        }),
+    );
+    let created = read_json_line(&mut stdout);
+    let task_id = created["result"]["taskId"]
+        .as_str()
+        .expect("expected taskId")
+        .to_owned();
+    assert_eq!(created["result"]["status"], "working");
+
+    let mut req_id = 10;
+    let completed = loop {
+        req_id += 1;
+        send_json(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "id": req_id, "method": "tasks/get", "params": { "taskId": task_id } }),
+        );
+        let resp = read_json_line(&mut stdout);
+        if resp["result"]["status"] != "working" {
+            break resp;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(completed["result"]["status"], "completed");
+    assert!(
+        completed["result"]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Cached: stdio-demo")
+    );
+
+    // Spawn slow build task and cancel it via `tasks/cancel` — must settle cancelled fast!
+    let start = Instant::now();
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": {
+                    "source": { "type": "path", "path": slow_dir.path().to_str().unwrap() }
+                }
+            }
+        }),
+    );
+    let slow_created = read_json_line(&mut stdout);
+    let slow_id = slow_created["result"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::thread::sleep(Duration::from_millis(150));
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 101, "method": "tasks/cancel", "params": { "taskId": slow_id } }),
+    );
+    let _ack = read_json_line(&mut stdout);
+
+    let cancelled = loop {
+        req_id += 1;
+        send_json(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "id": req_id, "method": "tasks/get", "params": { "taskId": slow_id } }),
+        );
+        let resp = read_json_line(&mut stdout);
+        if resp["result"]["status"] != "working" {
+            break resp;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(cancelled["result"]["status"], "cancelled");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "cancellation should abort slow 15s build promptly, took {:?}",
+        start.elapsed()
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn parse_cache_request_rejects_invalid_tagged_sources() {
+    let bad = CacheCrateParams {
+        source: SourceParam::Path {
+            path: "   ".into(),
+            crate_name: None,
+        },
+        members: None,
+        features: None,
+        no_default_features: None,
+        all_features: None,
+        force: false,
+    };
+    assert!(parse_cache_request(bad).is_err());
+
+    let ok = CacheCrateParams {
+        source: SourceParam::Registry {
+            crate_name: "serde".into(),
+            version: Some("^1.0".into()),
+        },
+        members: None,
+        features: Some(vec!["derive".into()]),
+        no_default_features: None,
+        all_features: None,
+        force: false,
+    };
+    let (src, opts) = parse_cache_request(ok).unwrap();
+    assert_eq!(
+        src,
+        Source::Registry {
+            name: "serde".parse().unwrap(),
+            version: VersionSpec::Req("^1.0".parse().unwrap()),
+        }
+    );
+    assert_eq!(
+        opts.features,
+        FeatureOptions::Selected {
+            features: vec!["derive".into()],
+            no_default_features: true
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires network access to crates.io and docs.rs"]
+async fn live_registry_falls_back_to_local_build_for_pre_2025_release() {
+    let cache_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+    let loaded = sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Registry {
+            name: "cfg-if".parse().unwrap(),
+            version: "1.0.0".parse().unwrap(),
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!matches!(loaded.origin, SourceOrigin::DocsRs));
+    assert!(loaded.entries[0].json_path.is_file());
+}

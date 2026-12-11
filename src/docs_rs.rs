@@ -91,6 +91,11 @@ impl DocsRsClient {
         Ok(Self { client })
     }
 
+    /// Returns the underlying configured HTTP client for registry archive downloads.
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
     /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
     ///
     /// # Errors

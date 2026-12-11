@@ -1,0 +1,1608 @@
+//! Unified crate source loading (`Registry`, `Git`, `Path`), safe `.crate` extraction,
+//! `git` CLI cloning, local nightly `cargo rustdoc` builds, and feature variants.
+
+use crate::cache::{CacheError, DocsCache, short_sha256_hex, write_atomic};
+use crate::docs_rs::{DocsRsClient, SourceError};
+use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
+use core::mem::DropGuard;
+use flate2::read::GzDecoder;
+use semver::{BuildMetadata, Version};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::HashSet;
+use std::env;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
+use tar::{Archive, EntryType};
+use thiserror::Error;
+use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Compressed `.crate` download cap (128 MiB).
+pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Decompressed `.crate` extraction cap (512 MiB).
+pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+
+const TOOLCHAIN_ENV_VAR: &str = "RUST_DOCS_MCP_TOOLCHAIN";
+const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+const RUSTDOC_TIMEOUT: Duration = Duration::from_secs(900);
+const LIB_KINDS: &[&str] = &["lib", "proc-macro", "rlib", "dylib", "cdylib", "staticlib"];
+
+/// Validated crate source matched in [`load`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// Crates.io crate (docs.rs JSON first, local nightly fallback).
+    Registry {
+        /// Validated crate name.
+        name: CrateName,
+        /// Version selector.
+        version: VersionSpec,
+    },
+    /// Git repository cloned shallowly via `git --depth 1`.
+    Git {
+        /// Validated repository URL.
+        url: GitUrl,
+        /// Optional branch, tag, or commit revision.
+        reference: GitRef,
+        /// Optional crate name override.
+        name: Option<CrateName>,
+    },
+    /// Local crate or Cargo workspace on disk.
+    Path {
+        /// Directory or `Cargo.toml` path.
+        path: PathBuf,
+        /// Optional crate name override.
+        name: Option<CrateName>,
+    },
+}
+
+/// Validated Git repository URL safe to pass to `git`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitUrl {
+    value: String,
+}
+
+impl GitUrl {
+    /// Validates a Git repository URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceLoadError::Invalid`] if empty, unsafe, or missing a scheme.
+    pub fn parse(raw: &str) -> Result<Self, SourceLoadError> {
+        let t = raw.trim();
+        let ok = ["https://", "http://", "ssh://", "git://", "file://"]
+            .iter()
+            .any(|p| t.starts_with(p))
+            || (t.contains(':') && !t.starts_with(':'));
+        if !safe_git_arg(t) || !ok {
+            return Err(SourceLoadError::Invalid(format!("invalid git URL `{raw}`")));
+        }
+        Ok(Self {
+            value: t.to_owned(),
+        })
+    }
+
+    /// Returns the URL slice.
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+}
+
+/// Optional Git ref selector (at most one of branch, tag, or rev).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitRef {
+    /// Default HEAD branch.
+    Default,
+    /// Named branch.
+    Branch(String),
+    /// Named tag.
+    Tag(String),
+    /// Specific commit hash or refspec.
+    Rev(String),
+}
+
+impl GitRef {
+    /// Validates optional branch/tag/rev inputs (at most one may be set).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceLoadError::Invalid`] on conflicting or unsafe ref names.
+    pub fn from_parts(
+        branch: Option<String>,
+        tag: Option<String>,
+        rev: Option<String>,
+    ) -> Result<Self, SourceLoadError> {
+        let check = |raw: String| -> Result<String, SourceLoadError> {
+            let t = raw.trim();
+            if !safe_git_arg(t) || t.contains("..") {
+                return Err(SourceLoadError::Invalid(format!("invalid git ref `{raw}`")));
+            }
+            Ok(t.to_owned())
+        };
+        match (branch, tag, rev) {
+            (None, None, None) => Ok(Self::Default),
+            (Some(b), None, None) => Ok(Self::Branch(check(b)?)),
+            (None, Some(t), None) => Ok(Self::Tag(check(t)?)),
+            (None, None, Some(r)) => Ok(Self::Rev(check(r)?)),
+            _ => Err(SourceLoadError::Invalid(
+                "specify at most one of `branch`, `tag`, or `rev`".into(),
+            )),
+        }
+    }
+
+    /// Human-readable ref label.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Default => "HEAD".into(),
+            Self::Branch(b) => format!("branch:{b}"),
+            Self::Tag(t) => format!("tag:{t}"),
+            Self::Rev(r) => format!("rev:{r}"),
+        }
+    }
+}
+
+fn safe_git_arg(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Normalized Cargo feature selection participating in cache variant keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum FeatureOptions {
+    /// Automatic fallback: `--all-features`, then default, then `--no-default-features`.
+    #[default]
+    Auto,
+    /// Enable all features (`--all-features`).
+    All,
+    /// Explicit feature list with explicit default-feature toggle.
+    Selected {
+        /// Sorted, deduplicated feature names.
+        features: Vec<String>,
+        /// Whether `--no-default-features` is passed.
+        no_default_features: bool,
+    },
+}
+
+impl FeatureOptions {
+    /// Validates and normalizes caller feature flags (`contract.md` §1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceLoadError::Invalid`] on conflicting flags or invalid feature names.
+    pub fn new(
+        features: Option<Vec<String>>,
+        no_default_features: Option<bool>,
+        all_features: Option<bool>,
+    ) -> Result<Self, SourceLoadError> {
+        if all_features == Some(true) {
+            if features.is_some() || no_default_features == Some(true) {
+                return Err(SourceLoadError::Invalid(
+                    "`all_features = true` cannot combine with `features` or `no_default_features = true`".into(),
+                ));
+            }
+            return Ok(Self::All);
+        }
+        if features.is_none() && no_default_features.is_none() && all_features.is_none() {
+            return Ok(Self::Auto);
+        }
+        let disable_defaults = no_default_features.unwrap_or(features.is_some());
+        let mut parsed: Vec<String> = features
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|s| {
+                s.split([',', ' '])
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if parsed
+            .iter()
+            .any(|f| f.starts_with('-') || f.chars().any(char::is_control))
+        {
+            return Err(SourceLoadError::Invalid("invalid feature name".into()));
+        }
+        parsed.sort();
+        parsed.dedup();
+        Ok(Self::Selected {
+            features: parsed,
+            no_default_features: disable_defaults,
+        })
+    }
+
+    /// Ordered strategies tried during local rustdoc builds.
+    pub fn strategies(&self) -> Vec<Self> {
+        match self {
+            Self::Auto => vec![
+                Self::All,
+                Self::Selected {
+                    features: Vec::new(),
+                    no_default_features: false,
+                },
+                Self::Selected {
+                    features: Vec::new(),
+                    no_default_features: true,
+                },
+            ],
+            Self::All
+            | Self::Selected {
+                features: _,
+                no_default_features: _,
+            } => vec![self.clone()],
+        }
+    }
+
+    fn cargo_args(&self) -> Vec<String> {
+        match self {
+            Self::Auto => Vec::new(),
+            Self::All => vec!["--all-features".into()],
+            Self::Selected {
+                features,
+                no_default_features,
+            } => {
+                let mut args = Vec::new();
+                if *no_default_features {
+                    args.push("--no-default-features".into());
+                }
+                if !features.is_empty() {
+                    args.extend(["--features".into(), features.join(",")]);
+                }
+                args
+            }
+        }
+    }
+
+    /// Cache variant directory key (`None` for the canonical [`Self::Auto`] slot).
+    pub fn variant_key(&self) -> Option<String> {
+        match self {
+            Self::Auto => None,
+            Self::All
+            | Self::Selected {
+                features: _,
+                no_default_features: _,
+            } => {
+                let raw = serde_json::to_vec(self).unwrap_or_default();
+                Some(format!("v1-{}", short_sha256_hex(&raw, 8)))
+            }
+        }
+    }
+}
+
+impl fmt::Display for FeatureOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::All => f.write_str("all-features"),
+            Self::Selected {
+                features,
+                no_default_features,
+            } => match (features.is_empty(), *no_default_features) {
+                (true, false) => f.write_str("default"),
+                (true, true) => f.write_str("no-default-features"),
+                (false, false) => write!(f, "default+{}", features.join(",")),
+                (false, true) => write!(f, "{}", features.join(",")),
+            },
+        }
+    }
+}
+
+/// Loading stage reported via MCP progress notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadPhase {
+    /// Step 1/3: downloading JSON/archive, cloning Git repo, or inspecting local files.
+    Downloading = 1,
+    /// Step 2/3: running local nightly `cargo rustdoc`.
+    BuildingDocs = 2,
+    /// Step 3/3: parsing and persisting rustdoc JSON into the cache.
+    Indexing = 3,
+}
+
+/// Channel carrying `(phase, message)` progress notifications.
+pub type ProgressSender = UnboundedSender<(LoadPhase, String)>;
+
+/// Options controlling [`load`].
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Requested Cargo feature variant.
+    pub features: FeatureOptions,
+    /// Optional workspace member filter.
+    pub members: Option<Vec<String>>,
+    /// Bypass cached entries and re-fetch/rebuild.
+    pub force: bool,
+}
+
+/// Source provenance persisted in `source.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceOrigin {
+    /// Prebuilt docs.rs rustdoc JSON.
+    DocsRs,
+    /// Local Cargo registry directory read in place.
+    CargoRegistry {
+        /// Path inside `$CARGO_HOME/registry/src`.
+        path: PathBuf,
+    },
+    /// `.crate` archive extracted safely into the cache.
+    CrateArchive,
+    /// Shallow Git clone.
+    Git {
+        /// Repository URL.
+        url: String,
+        /// Requested ref label.
+        reference: String,
+        /// Short commit hash.
+        commit: String,
+    },
+    /// Local path read in place.
+    LocalPath {
+        /// Canonical crate or workspace root path.
+        path: PathBuf,
+    },
+}
+
+impl fmt::Display for SourceOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DocsRs => f.write_str("docs.rs"),
+            Self::CargoRegistry { path: _ } => f.write_str("cargo-registry"),
+            Self::CrateArchive => f.write_str("crate-archive"),
+            Self::Git {
+                url: _,
+                reference,
+                commit,
+            } => write!(f, "git ({reference} @ {commit})"),
+            Self::LocalPath { path } => write!(f, "path ({})", path.display()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CrateMetadata {
+    pub origin: SourceOrigin,
+    pub source_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VariantMetadata {
+    pub requested: FeatureOptions,
+    pub effective: FeatureOptions,
+    pub toolchain: Option<String>,
+}
+
+/// Result of loading a crate or workspace via [`load`].
+#[derive(Debug, Clone)]
+pub struct LoadedCrate {
+    /// Cached crate or workspace name.
+    pub crate_name: CrateName,
+    /// Resolved version.
+    pub version: CrateVersion,
+    /// Source provenance.
+    pub origin: SourceOrigin,
+    /// Source directory on disk when available.
+    pub source_path: Option<PathBuf>,
+    /// Cached root or workspace member entries.
+    pub entries: Vec<LoadedEntry>,
+    /// `true` if every requested entry came from cache without fetching or building.
+    pub from_cache: bool,
+}
+
+/// One cached variant entry returned inside [`LoadedCrate`].
+#[derive(Debug, Clone)]
+pub struct LoadedEntry {
+    /// Workspace member name (`None` for single-package crates).
+    pub member: Option<String>,
+    /// Effective Cargo features built.
+    pub effective_features: FeatureOptions,
+    /// Nightly toolchain used (`None` for docs.rs prebuilt JSON).
+    pub toolchain: Option<String>,
+    /// Rustdoc JSON format version.
+    pub format_version: u32,
+    /// Path to persisted `docs.json`.
+    pub json_path: PathBuf,
+}
+
+/// Errors returned while loading crates from any [`Source`].
+#[derive(Debug, Error)]
+pub enum SourceLoadError {
+    /// Invalid domain identifier.
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+    /// crates.io or docs.rs error.
+    #[error(transparent)]
+    DocsRs(#[from] SourceError),
+    /// Cache error.
+    #[error(transparent)]
+    Cache(#[from] CacheError),
+    /// HTTP transport failure downloading a `.crate` archive.
+    #[error("HTTP request failed: {0}")]
+    Http(#[from] reqwest::Error),
+    /// JSON metadata error.
+    #[error("JSON metadata error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Invalid caller input or missing manifest/member/artifact.
+    #[error("{0}")]
+    Invalid(String),
+    /// `.crate` archive exceeded compressed or decompressed byte cap.
+    #[error("crate archive exceeded safety limit of {0} bytes")]
+    ArchiveTooLarge(u64),
+    /// `.crate` archive contained a symlink, traversal component, or disallowed entry type.
+    #[error("rejected unsafe archive entry `{path}`: {reason}")]
+    UnsafeArchive {
+        /// Offending archive entry path.
+        path: PathBuf,
+        /// Rejection reason.
+        reason: String,
+    },
+    /// External command (`git`, `cargo`) failed or timed out.
+    #[error("{0}")]
+    Command(String),
+    /// No nightly toolchain available for local rustdoc builds.
+    #[error(
+        "no nightly Rust toolchain found (install with `rustup toolchain install nightly` or set `RUST_DOCS_MCP_TOOLCHAIN`)"
+    )]
+    NoNightly,
+    /// Target crate has no library target.
+    #[error("crate `{0}` has no library target (binary-only crates cannot produce rustdoc JSON)")]
+    BinaryOnly(String),
+    /// Filesystem I/O error.
+    #[error("I/O error at `{path}`: {source}")]
+    Io {
+        /// Path involved.
+        path: PathBuf,
+        /// OS error.
+        #[source]
+        source: io::Error,
+    },
+}
+
+impl SourceLoadError {
+    pub(crate) fn io(path: &Path) -> impl FnOnce(io::Error) -> Self + '_ {
+        move |source| Self::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+    fn unsafe_entry(path: impl Into<PathBuf>, reason: impl Into<String>) -> Self {
+        Self::UnsafeArchive {
+            path: path.into(),
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Loads and caches rustdoc JSON from any [`Source`] (`Registry`, `Git`, or `Path`).
+///
+/// # Errors
+///
+/// Returns [`SourceLoadError`] if fetching, safe extraction, local compilation, or caching fails.
+pub async fn load(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    source: &Source,
+    options: &LoadOptions,
+    progress: Option<&ProgressSender>,
+) -> Result<LoadedCrate, SourceLoadError> {
+    let emit = |phase: LoadPhase, msg: String| {
+        if let Some(tx) = progress {
+            let _ = tx.send((phase, msg));
+        }
+    };
+
+    match source {
+        Source::Registry {
+            name,
+            version: spec,
+        } => {
+            let ver = if options.force {
+                docs_rs.resolve_version(name, spec).await?
+            } else {
+                cache
+                    .resolve_version(name, spec, || async {
+                        docs_rs
+                            .resolve_version(name, spec)
+                            .await
+                            .map_err(SourceLoadError::from)
+                    })
+                    .await?
+            };
+            if let Some(entry) = warm_entry(cache, name, &ver, None, options).await {
+                let meta =
+                    read_json::<CrateMetadata>(&cache.crate_dir(name, &ver).join("source.json"));
+                return Ok(LoadedCrate {
+                    crate_name: name.clone(),
+                    version: ver,
+                    origin: meta
+                        .as_ref()
+                        .map_or(SourceOrigin::DocsRs, |m| m.origin.clone()),
+                    source_path: meta.and_then(|m| m.source_path),
+                    entries: vec![entry],
+                    from_cache: true,
+                });
+            }
+            if options.features == FeatureOptions::Auto {
+                emit(
+                    LoadPhase::Downloading,
+                    format!("Downloading docs.rs JSON for {name} {ver}"),
+                );
+                match docs_rs.fetch_rustdoc_json(name, &ver).await {
+                    Ok(raw) => {
+                        emit(
+                            LoadPhase::Indexing,
+                            format!("Indexing docs.rs JSON for {name} {ver}"),
+                        );
+                        let entry = store_entry(
+                            cache,
+                            name,
+                            &ver,
+                            None,
+                            options,
+                            raw,
+                            FeatureOptions::Auto,
+                            None,
+                        )
+                        .await?;
+                        let src = find_cargo_registry_source(name, &ver);
+                        write_meta(cache, name, &ver, &SourceOrigin::DocsRs, src.as_ref())?;
+                        return Ok(LoadedCrate {
+                            crate_name: name.clone(),
+                            version: ver,
+                            origin: SourceOrigin::DocsRs,
+                            source_path: src,
+                            entries: vec![entry],
+                            from_cache: false,
+                        });
+                    }
+                    Err(SourceError::DocsRsUnavailable {
+                        crate_name: _,
+                        version: _,
+                    }) => {}
+                    Err(err) => return Err(SourceLoadError::DocsRs(err)),
+                }
+            }
+            emit(
+                LoadPhase::Downloading,
+                format!("Locating source for {name} {ver}"),
+            );
+            let (origin, persistent, build_dir, _tmp) = if let Some(reg) =
+                find_cargo_registry_source(name, &ver)
+            {
+                let tmp = tempfile::tempdir().map_err(SourceLoadError::io(&env::temp_dir()))?;
+                copy_dir(&reg, tmp.path())?;
+                let bp = tmp.path().to_path_buf();
+                (
+                    SourceOrigin::CargoRegistry { path: reg.clone() },
+                    reg,
+                    bp,
+                    Some(tmp),
+                )
+            } else {
+                let cached = cache.crate_dir(name, &ver).join("source");
+                if options.force || !cached.join("Cargo.toml").is_file() {
+                    let bytes = download_crate_archive(docs_rs.http_client(), name, &ver).await?;
+                    let dest = cached.clone();
+                    tokio::task::spawn_blocking(move || {
+                        extract_crate_tar_gz(&bytes, &dest, MAX_EXTRACTED_BYTES)
+                    })
+                    .await
+                    .map_err(CacheError::from)??;
+                }
+                (SourceOrigin::CrateArchive, cached.clone(), cached, None)
+            };
+            let ws = inspect_manifest(&build_dir).await?;
+            build_workspace(
+                cache,
+                name,
+                &ver,
+                origin,
+                Some(persistent),
+                &ws,
+                options,
+                progress,
+            )
+            .await
+        }
+        Source::Git {
+            url,
+            reference,
+            name: name_override,
+        } => {
+            emit(
+                LoadPhase::Downloading,
+                format!("Cloning {} ({})", url.as_str(), reference.label()),
+            );
+            let token = ["GITHUB_TOKEN", "GIT_TOKEN"]
+                .into_iter()
+                .find_map(|v| env::var(v).ok().filter(|s| !s.trim().is_empty()));
+            let (staged, commit) = clone_git_staging(
+                url,
+                reference,
+                &cache.root().join("staging"),
+                token.as_deref(),
+            )
+            .await?;
+            let mut ws = match inspect_manifest(&staged).await {
+                Ok(ws) => ws,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&staged);
+                    return Err(err);
+                }
+            };
+            let name = resolve_crate_name(name_override.as_ref(), &ws, url.as_str())?;
+            let base = ws
+                .root_package
+                .as_ref()
+                .map_or_else(|| Version::new(0, 0, 0), CargoPackage::semver);
+            let ver = CrateVersion::new(with_build(base, &format!("git.{commit}")));
+            let src_dir = cache.crate_dir(&name, &ver).join("source");
+            if options.force || !src_dir.join("Cargo.toml").is_file() {
+                commit_staged_dir(staged, &src_dir)?;
+            } else {
+                let _ = fs::remove_dir_all(&staged);
+            }
+            ws.workspace_root = fs::canonicalize(&src_dir).unwrap_or_else(|_| src_dir.clone());
+            let origin = SourceOrigin::Git {
+                url: url.as_str().into(),
+                reference: reference.label(),
+                commit,
+            };
+            build_workspace(
+                cache,
+                &name,
+                &ver,
+                origin,
+                Some(src_dir),
+                &ws,
+                options,
+                progress,
+            )
+            .await
+        }
+        Source::Path {
+            path,
+            name: name_override,
+        } => {
+            if !path.exists() {
+                return Err(SourceLoadError::Invalid(format!(
+                    "path `{}` does not exist",
+                    path.display()
+                )));
+            }
+            let canon = fs::canonicalize(path).map_err(SourceLoadError::io(path))?;
+            emit(
+                LoadPhase::Downloading,
+                format!("Inspecting local crate at {}", canon.display()),
+            );
+            let ws = inspect_manifest(&canon).await?;
+            let hint = ws
+                .workspace_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("local-crate");
+            let name = resolve_crate_name(name_override.as_ref(), &ws, hint)?;
+            let ver = CrateVersion::new(match &ws.root_package {
+                Some(root) => root.semver(),
+                None => with_build(Version::new(0, 0, 0), "workspace"),
+            });
+            let origin = SourceOrigin::LocalPath {
+                path: ws.workspace_root.clone(),
+            };
+            build_workspace(
+                cache,
+                &name,
+                &ver,
+                origin,
+                Some(ws.workspace_root.clone()),
+                &ws,
+                options,
+                progress,
+            )
+            .await
+        }
+    }
+}
+
+/// Looks up an unpacked crate in `$CARGO_HOME/registry/src` (in place, no copy).
+pub fn find_cargo_registry_source(name: &CrateName, version: &CrateVersion) -> Option<PathBuf> {
+    let home = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| etcetera::home_dir().ok().map(|h| h.join(".cargo")))?;
+    find_cargo_registry_source_in(&home, name, version)
+}
+
+/// Looks up `<cargo_home>/registry/src/<index>/<name>-<version>/Cargo.toml`.
+pub fn find_cargo_registry_source_in(
+    cargo_home: &Path,
+    name: &CrateName,
+    version: &CrateVersion,
+) -> Option<PathBuf> {
+    let target = format!("{name}-{version}");
+    fs::read_dir(cargo_home.join("registry").join("src"))
+        .ok()?
+        .filter_map(Result::ok)
+        .find_map(|e| {
+            let c = e.path().join(&target);
+            (e.file_type().ok()?.is_dir() && c.join("Cargo.toml").is_file()).then_some(c)
+        })
+}
+
+/// Safely extracts a `.crate` (`.tar.gz`) into `dest`: regular files and directories
+/// only, strictly [`Component::Normal`] paths under one root, no preserved permissions,
+/// bounded by `max_bytes`, staged in a sibling temp dir then atomically renamed.
+///
+/// # Errors
+///
+/// Returns [`SourceLoadError`] on unsafe archive entries, size overflow, or I/O failure.
+pub fn extract_crate_tar_gz(
+    tar_gz: &[u8],
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(), SourceLoadError> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(SourceLoadError::io(parent))?;
+    let staging = tempfile::tempdir_in(parent).map_err(SourceLoadError::io(parent))?;
+    let mut archive = Archive::new(GzDecoder::new(tar_gz));
+    let (mut top_dir, mut written) = (None::<PathBuf>, 0u64);
+
+    for entry_res in archive.entries().map_err(SourceLoadError::io(dest))? {
+        let entry = entry_res.map_err(SourceLoadError::io(dest))?;
+        let kind = entry.header().entry_type();
+        let raw = entry
+            .path()
+            .map_err(SourceLoadError::io(dest))?
+            .into_owned();
+        if !matches!(kind, EntryType::Regular | EntryType::Directory) {
+            return Err(SourceLoadError::unsafe_entry(
+                raw,
+                format!("disallowed `{kind:?}`"),
+            ));
+        }
+        let rel = strip_normal_path(&raw, &mut top_dir)?;
+        let out_path = staging.path().join(&rel);
+        if kind == EntryType::Directory {
+            if !rel.as_os_str().is_empty() {
+                fs::create_dir_all(&out_path).map_err(SourceLoadError::io(&out_path))?;
+            }
+            continue;
+        }
+        if rel.as_os_str().is_empty() {
+            return Err(SourceLoadError::unsafe_entry(raw, "file at archive root"));
+        }
+        if let Some(p) = out_path.parent() {
+            fs::create_dir_all(p).map_err(SourceLoadError::io(p))?;
+        }
+        let rem = max_bytes.saturating_sub(written);
+        let mut out = File::create(&out_path).map_err(SourceLoadError::io(&out_path))?;
+        let copied = io::copy(&mut entry.take(rem.saturating_add(1)), &mut out)
+            .map_err(SourceLoadError::io(&out_path))?;
+        if copied > rem {
+            return Err(SourceLoadError::ArchiveTooLarge(max_bytes));
+        }
+        written = written.saturating_add(copied);
+    }
+    commit_staged_dir(staging.keep(), dest)
+}
+
+fn strip_normal_path(raw: &Path, top: &mut Option<PathBuf>) -> Result<PathBuf, SourceLoadError> {
+    let mut parts = Vec::new();
+    for c in raw.components() {
+        match c {
+            Component::Normal(seg) => parts.push(seg),
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(SourceLoadError::unsafe_entry(
+                    raw,
+                    format!("disallowed `{c:?}`"),
+                ));
+            }
+        }
+    }
+    let Some((first, rest)) = parts.split_first() else {
+        return Err(SourceLoadError::unsafe_entry(raw, "empty path"));
+    };
+    let root = PathBuf::from(first);
+    if top.get_or_insert_with(|| root.clone()) != &root {
+        return Err(SourceLoadError::unsafe_entry(raw, "escapes archive root"));
+    }
+    Ok(rest.iter().collect())
+}
+
+async fn download_crate_archive(
+    client: &reqwest::Client,
+    name: &CrateName,
+    version: &CrateVersion,
+) -> Result<Vec<u8>, SourceLoadError> {
+    let url = format!("https://static.crates.io/crates/{name}/{name}-{version}.crate");
+    let mut resp = client.get(&url).send().await?;
+    if !resp.status().is_success() {
+        return Err(SourceLoadError::Invalid(format!(
+            "downloading `{url}` returned HTTP {}",
+            resp.status()
+        )));
+    }
+    if resp.content_length().is_some_and(|n| n > MAX_ARCHIVE_BYTES) {
+        return Err(SourceLoadError::ArchiveTooLarge(MAX_ARCHIVE_BYTES));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > MAX_ARCHIVE_BYTES {
+            return Err(SourceLoadError::ArchiveTooLarge(MAX_ARCHIVE_BYTES));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn clone_git_staging(
+    url: &GitUrl,
+    reference: &GitRef,
+    staging_parent: &Path,
+    token: Option<&str>,
+) -> Result<(PathBuf, String), SourceLoadError> {
+    fs::create_dir_all(staging_parent).map_err(SourceLoadError::io(staging_parent))?;
+    let staging =
+        tempfile::tempdir_in(staging_parent).map_err(SourceLoadError::io(staging_parent))?;
+    let askpass = token
+        .filter(|t| !t.is_empty())
+        .map(create_askpass_script)
+        .transpose()?;
+    let dest = staging.path();
+
+    match reference {
+        GitRef::Default | GitRef::Branch(_) | GitRef::Tag(_) => {
+            let mut args = vec!["clone", "--depth", "1", "--single-branch"];
+            if let GitRef::Branch(name) | GitRef::Tag(name) = reference {
+                args.extend(["--branch", name.as_str()]);
+            }
+            args.extend(["--", url.as_str()]);
+            run_git(&args, Some(dest), None, askpass.as_ref()).await?;
+        }
+        GitRef::Rev(rev) => {
+            run_git(&["init", "--quiet"], Some(dest), None, None).await?;
+            run_git(
+                &["fetch", "--depth", "1", "--", url.as_str(), rev],
+                None,
+                Some(dest),
+                askpass.as_ref(),
+            )
+            .await?;
+            run_git(
+                &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+                None,
+                Some(dest),
+                None,
+            )
+            .await?;
+        }
+    }
+    let commit = run_git(&["rev-parse", "--short=12", "HEAD"], None, Some(dest), None)
+        .await?
+        .trim()
+        .to_owned();
+    if commit.is_empty() {
+        return Err(SourceLoadError::Command(
+            "git rev-parse returned empty hash".into(),
+        ));
+    }
+    Ok((staging.keep(), commit))
+}
+
+struct Askpass {
+    _dir: tempfile::TempDir,
+    script: PathBuf,
+    token: String,
+}
+
+fn create_askpass_script(token: &str) -> Result<Askpass, SourceLoadError> {
+    let dir = tempfile::tempdir().map_err(SourceLoadError::io(&env::temp_dir()))?;
+    let script = dir.path().join("askpass.sh");
+    let body = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"${RUST_DOCS_MCP_GIT_USER:-x-access-token}\" ;;\n  *) printf '%s\\n' \"$RUST_DOCS_MCP_GIT_TOKEN\" ;;\nesac\n";
+    fs::write(&script, body).map_err(SourceLoadError::io(&script))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
+            .map_err(SourceLoadError::io(&script))?;
+    }
+    Ok(Askpass {
+        _dir: dir,
+        script,
+        token: token.to_owned(),
+    })
+}
+
+async fn run_git(
+    args: &[&str],
+    trailing: Option<&Path>,
+    cwd: Option<&Path>,
+    askpass: Option<&Askpass>,
+) -> Result<String, SourceLoadError> {
+    let mut cmd = Command::new("git");
+    cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(p) = trailing {
+        cmd.arg(p);
+    }
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    if let Some(ap) = askpass {
+        cmd.env("GIT_ASKPASS", &ap.script)
+            .env("RUST_DOCS_MCP_GIT_TOKEN", &ap.token);
+    }
+    let out = run_cmd(cmd, GIT_TIMEOUT, "git").await?;
+    if !out.status.success() {
+        return Err(SourceLoadError::Command(format!(
+            "git failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[derive(Debug, Clone)]
+enum Toolchain {
+    Rustup(String),
+    Path,
+}
+
+impl Toolchain {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Rustup(n) => n,
+            Self::Path => "PATH",
+        }
+    }
+    fn cmd(&self, prog: &str) -> Command {
+        match self {
+            Self::Rustup(n) => {
+                let mut c = Command::new("rustup");
+                c.args(["run", n, prog]);
+                c
+            }
+            Self::Path => Command::new(prog),
+        }
+    }
+}
+
+async fn discover_nightly() -> Result<Toolchain, SourceLoadError> {
+    if let Ok(val) = env::var(TOOLCHAIN_ENV_VAR)
+        && !val.trim().is_empty()
+    {
+        let tc = Toolchain::Rustup(val.trim().to_owned());
+        return probe_nightly(&tc).await.then_some(tc).ok_or_else(|| {
+            SourceLoadError::Invalid(format!(
+                "toolchain `{}` is unavailable or not nightly",
+                val.trim()
+            ))
+        });
+    }
+    let mut cmd = Command::new("rustup");
+    cmd.args(["toolchain", "list"]);
+    if let Ok(out) = run_cmd(cmd, Duration::from_secs(15), "rustup").await
+        && out.status.success()
+    {
+        for name in rank_nightly_toolchains(&String::from_utf8_lossy(&out.stdout)) {
+            let tc = Toolchain::Rustup(name);
+            if probe_nightly(&tc).await {
+                return Ok(tc);
+            }
+        }
+    }
+    probe_nightly(&Toolchain::Path)
+        .await
+        .then_some(Toolchain::Path)
+        .ok_or(SourceLoadError::NoNightly)
+}
+
+fn rank_nightly_toolchains(list_output: &str) -> Vec<String> {
+    let mut names: Vec<String> = list_output
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|n| n.starts_with("nightly"))
+        .map(str::to_owned)
+        .collect();
+    names.sort_by(|a, b| {
+        let dated = |s: &str| {
+            s.strip_prefix("nightly-")
+                .is_some_and(|r| r.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        };
+        dated(a).cmp(&dated(b)).then_with(|| b.cmp(a))
+    });
+    names
+}
+
+async fn probe_nightly(tc: &Toolchain) -> bool {
+    let mut cmd = tc.cmd("rustdoc");
+    cmd.arg("--version");
+    run_cmd(cmd, Duration::from_secs(15), "rustdoc")
+        .await
+        .is_ok_and(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            o.status.success() && (s.contains("nightly") || s.contains("-dev"))
+        })
+}
+
+#[derive(Deserialize)]
+struct WorkspaceMeta {
+    workspace_root: PathBuf,
+    workspace_members: Vec<String>,
+    packages: Vec<CargoPackage>,
+    #[serde(skip)]
+    root_package: Option<CargoPackage>,
+}
+
+#[derive(Clone, Deserialize)]
+struct CargoPackage {
+    id: String,
+    name: String,
+    version: String,
+    manifest_path: PathBuf,
+    targets: Vec<CargoTarget>,
+}
+
+#[derive(Clone, Deserialize)]
+struct CargoTarget {
+    name: String,
+    kind: Vec<String>,
+}
+
+impl CargoPackage {
+    fn lib_target(&self) -> Option<&str> {
+        self.targets
+            .iter()
+            .find(|t| t.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str())))
+            .map(|t| t.name.as_str())
+    }
+    fn semver(&self) -> Version {
+        Version::parse(&self.version).unwrap_or_else(|_| Version::new(0, 0, 0))
+    }
+    fn matches(&self, root: &Path, norm: &str) -> bool {
+        self.name == norm
+            || fs::canonicalize(&self.manifest_path)
+                .unwrap_or_else(|_| self.manifest_path.clone())
+                .parent()
+                .and_then(|d| d.strip_prefix(root).ok())
+                .is_some_and(|p| p == Path::new(norm))
+    }
+}
+
+async fn inspect_manifest(source_path: &Path) -> Result<WorkspaceMeta, SourceLoadError> {
+    let manifest = if source_path.is_file() {
+        source_path.to_path_buf()
+    } else {
+        source_path.join("Cargo.toml")
+    };
+    if !manifest.is_file() {
+        return Err(SourceLoadError::Invalid(format!(
+            "Cargo.toml not found at `{}`",
+            manifest.display()
+        )));
+    }
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "metadata",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--manifest-path",
+    ])
+    .arg(&manifest)
+    .env("CARGO_TERM_COLOR", "never");
+    let out = run_cmd(cmd, Duration::from_secs(60), "cargo metadata").await?;
+    if !out.status.success() {
+        return Err(SourceLoadError::Command(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let mut meta: WorkspaceMeta = serde_json::from_slice(&out.stdout)?;
+    let ids: HashSet<String> = meta.workspace_members.iter().cloned().collect();
+    let canon_m = fs::canonicalize(&manifest).unwrap_or(manifest);
+    meta.workspace_root = fs::canonicalize(&meta.workspace_root).unwrap_or(meta.workspace_root);
+    meta.packages.retain(|p| ids.contains(&p.id));
+    meta.packages.sort_by(|a, b| a.name.cmp(&b.name));
+    meta.root_package = meta
+        .packages
+        .iter()
+        .find(|p| {
+            fs::canonicalize(&p.manifest_path).unwrap_or_else(|_| p.manifest_path.clone())
+                == canon_m
+        })
+        .cloned();
+    Ok(meta)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_workspace(
+    cache: &DocsCache,
+    name: &CrateName,
+    ver: &CrateVersion,
+    origin: SourceOrigin,
+    source_path: Option<PathBuf>,
+    ws: &WorkspaceMeta,
+    options: &LoadOptions,
+    progress: Option<&ProgressSender>,
+) -> Result<LoadedCrate, SourceLoadError> {
+    let is_ws = ws.root_package.is_none() || ws.packages.len() > 1;
+    let selected = select_members(ws, is_ws, options.members.as_deref())?;
+    let (mut tc_opt, mut entries, mut from_cache) =
+        (None::<Toolchain>, Vec::with_capacity(selected.len()), true);
+
+    for pkg in &selected {
+        let member = is_ws.then_some(pkg.name.as_str());
+        if let Some(hit) = warm_entry(cache, name, ver, member, options).await {
+            entries.push(hit);
+            continue;
+        }
+        from_cache = false;
+        let tc = match &tc_opt {
+            Some(tc) => tc,
+            None => tc_opt.insert(discover_nightly().await?),
+        };
+        if let Some(tx) = progress {
+            let _ = tx.send((
+                LoadPhase::BuildingDocs,
+                format!(
+                    "Building rustdoc JSON for {} ({})",
+                    pkg.name, options.features
+                ),
+            ));
+        }
+        let (raw, eff) = build_rustdoc_json(tc, &ws.workspace_root, pkg, &options.features).await?;
+        if let Some(tx) = progress {
+            let _ = tx.send((
+                LoadPhase::Indexing,
+                format!("Indexing rustdoc JSON for {}", pkg.name),
+            ));
+        }
+        entries.push(
+            store_entry(
+                cache,
+                name,
+                ver,
+                member,
+                options,
+                raw,
+                eff,
+                Some(tc.as_str().into()),
+            )
+            .await?,
+        );
+    }
+    write_meta(cache, name, ver, &origin, source_path.as_ref())?;
+    Ok(LoadedCrate {
+        crate_name: name.clone(),
+        version: ver.clone(),
+        origin,
+        source_path,
+        entries,
+        from_cache,
+    })
+}
+
+fn select_members(
+    ws: &WorkspaceMeta,
+    is_ws: bool,
+    requested: Option<&[String]>,
+) -> Result<Vec<CargoPackage>, SourceLoadError> {
+    if let Some(names) = requested {
+        let mut out = Vec::new();
+        for req in names {
+            let norm = req.trim().trim_matches('/');
+            let pkg = ws
+                .packages
+                .iter()
+                .find(|p| p.matches(&ws.workspace_root, norm))
+                .ok_or_else(|| {
+                    let avail: Vec<_> = ws.packages.iter().map(|m| m.name.as_str()).collect();
+                    SourceLoadError::Invalid(format!(
+                        "workspace member `{req}` not found (available: {})",
+                        avail.join(", ")
+                    ))
+                })?;
+            if pkg.lib_target().is_none() {
+                return Err(SourceLoadError::BinaryOnly(pkg.name.clone()));
+            }
+            if !out.iter().any(|e: &CargoPackage| e.name == pkg.name) {
+                out.push(pkg.clone());
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(root) = &ws.root_package
+        && !is_ws
+    {
+        return root
+            .lib_target()
+            .map(|_| vec![root.clone()])
+            .ok_or_else(|| SourceLoadError::BinaryOnly(root.name.clone()));
+    }
+    let libs: Vec<_> = ws
+        .packages
+        .iter()
+        .filter(|p| p.lib_target().is_some())
+        .cloned()
+        .collect();
+    (!libs.is_empty()).then_some(libs).ok_or_else(|| {
+        SourceLoadError::Invalid(format!(
+            "workspace `{}` has no library members",
+            ws.workspace_root.display()
+        ))
+    })
+}
+
+async fn build_rustdoc_json(
+    tc: &Toolchain,
+    workspace_root: &Path,
+    pkg: &CargoPackage,
+    features: &FeatureOptions,
+) -> Result<(Vec<u8>, FeatureOptions), SourceLoadError> {
+    let target_dir = tempfile::tempdir().map_err(SourceLoadError::io(&env::temp_dir()))?;
+    let tail = ["--", "--output-format", "json", "-Z", "unstable-options"];
+    let mut failures = Vec::new();
+
+    for strategy in features.strategies() {
+        let mut base = vec!["rustdoc".into(), "-p".into(), pkg.name.clone()];
+        base.extend(strategy.cargo_args());
+        let mut args = base.clone();
+        args.extend(tail.iter().copied().map(str::to_owned));
+        let mut out = run_rustdoc(tc, &args, workspace_root, target_dir.path()).await?;
+        if !out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("extra arguments to `rustdoc` can only be passed to one target")
+        {
+            base.push("--lib".into());
+            base.extend(tail.iter().copied().map(str::to_owned));
+            out = run_rustdoc(tc, &base, workspace_root, target_dir.path()).await?;
+        }
+        if out.status.success() {
+            let lib = pkg.lib_target().unwrap_or(&pkg.name);
+            let doc_dir = target_dir.path().join("doc");
+            let expected = doc_dir.join(format!("{}.json", lib.replace('-', "_")));
+            let json_path = if expected.is_file() {
+                expected
+            } else {
+                fs::read_dir(&doc_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .find(|p| p.extension().and_then(|s| s.to_str()) == Some("json") && p.is_file())
+                    .ok_or_else(|| {
+                        SourceLoadError::Invalid(format!("rustdoc JSON not found for `{lib}`"))
+                    })?
+            };
+            return Ok((
+                fs::read(&json_path).map_err(SourceLoadError::io(&json_path))?,
+                strategy,
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("no library targets found") {
+            return Err(SourceLoadError::BinaryOnly(pkg.name.clone()));
+        }
+        let t = stderr.trim();
+        let cut = t
+            .char_indices()
+            .take_while(|(i, _)| *i < 2000)
+            .last()
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        failures.push(format!("{strategy}: {}", &t[..cut]));
+    }
+    Err(SourceLoadError::Command(format!(
+        "local rustdoc build failed for `{}` with `{}`:\n{}",
+        pkg.name,
+        tc.as_str(),
+        failures.join("\n---\n")
+    )))
+}
+
+async fn run_rustdoc(
+    tc: &Toolchain,
+    args: &[String],
+    cwd: &Path,
+    target_dir: &Path,
+) -> Result<Output, SourceLoadError> {
+    let mut cmd = tc.cmd("cargo");
+    cmd.args(args)
+        .env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_TARGET_DIR", target_dir)
+        .current_dir(cwd);
+    run_cmd(cmd, RUSTDOC_TIMEOUT, "cargo rustdoc").await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_entry(
+    cache: &DocsCache,
+    name: &CrateName,
+    ver: &CrateVersion,
+    member: Option<&str>,
+    options: &LoadOptions,
+    raw: Vec<u8>,
+    effective: FeatureOptions,
+    toolchain: Option<String>,
+) -> Result<LoadedEntry, SourceLoadError> {
+    let vk = options.features.variant_key();
+    let json_path = cache.variant_json_path(name, ver, member, vk.as_deref());
+    let krate = cache
+        .get_or_load_variant::<SourceLoadError, _, _>(
+            name,
+            ver,
+            member,
+            vk.as_deref(),
+            options.force,
+            || async { Ok(raw) },
+        )
+        .await?;
+    let parent = json_path.parent().unwrap_or_else(|| Path::new("."));
+    let vm = VariantMetadata {
+        requested: options.features.clone(),
+        effective: effective.clone(),
+        toolchain: toolchain.clone(),
+    };
+    write_atomic(
+        &parent.join("variant.json"),
+        &serde_json::to_vec_pretty(&vm)?,
+    )?;
+    Ok(LoadedEntry {
+        member: member.map(str::to_owned),
+        effective_features: effective,
+        toolchain,
+        format_version: krate.format_version,
+        json_path,
+    })
+}
+
+async fn warm_entry(
+    cache: &DocsCache,
+    name: &CrateName,
+    ver: &CrateVersion,
+    member: Option<&str>,
+    options: &LoadOptions,
+) -> Option<LoadedEntry> {
+    if options.force {
+        return None;
+    }
+    let vk = options.features.variant_key();
+    let krate = cache
+        .get_cached_variant(name, ver, member, vk.as_deref())
+        .await?;
+    let json_path = cache.variant_json_path(name, ver, member, vk.as_deref());
+    let meta = read_json::<VariantMetadata>(&json_path.parent()?.join("variant.json"));
+    Some(LoadedEntry {
+        member: member.map(str::to_owned),
+        effective_features: meta
+            .as_ref()
+            .map_or_else(|| options.features.clone(), |m| m.effective.clone()),
+        toolchain: meta.and_then(|m| m.toolchain),
+        format_version: krate.format_version,
+        json_path,
+    })
+}
+
+async fn run_cmd(
+    mut cmd: Command,
+    timeout: Duration,
+    program: &'static str,
+) -> Result<Output, SourceLoadError> {
+    cmd.kill_on_drop(true);
+    tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| {
+            SourceLoadError::Command(format!("{program} timed out after {}s", timeout.as_secs()))
+        })?
+        .map_err(|e| SourceLoadError::Command(format!("{program} failed to run: {e}")))
+}
+
+fn commit_staged_dir(staged: PathBuf, dest: &Path) -> Result<(), SourceLoadError> {
+    let guard = DropGuard::new(staged.clone(), |p| {
+        let _ = fs::remove_dir_all(p);
+    });
+    if let Some(p) = dest.parent() {
+        fs::create_dir_all(p).map_err(SourceLoadError::io(p))?;
+    }
+    if dest.exists() {
+        fs::remove_dir_all(dest).map_err(SourceLoadError::io(dest))?;
+    }
+    fs::rename(&staged, dest).map_err(SourceLoadError::io(dest))?;
+    DropGuard::dismiss(guard);
+    Ok(())
+}
+
+fn resolve_crate_name(
+    override_name: Option<&CrateName>,
+    ws: &WorkspaceMeta,
+    hint: &str,
+) -> Result<CrateName, SourceLoadError> {
+    if let Some(name) = override_name {
+        return Ok(name.clone());
+    }
+    if let Some(root) = &ws.root_package {
+        return Ok(root.name.parse()?);
+    }
+    let raw = hint
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("workspace");
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let t = cleaned.trim_matches(['-', '_']);
+    let name = if t.is_empty() {
+        "workspace".into()
+    } else if !t.as_bytes()[0].is_ascii_alphabetic() {
+        format!("crate-{t}")
+    } else {
+        t.to_owned()
+    };
+    Ok(name.parse()?)
+}
+
+fn with_build(mut ver: Version, meta: &str) -> Version {
+    if let Ok(build) = BuildMetadata::new(meta) {
+        ver.build = build;
+    }
+    ver
+}
+
+fn write_meta(
+    cache: &DocsCache,
+    name: &CrateName,
+    ver: &CrateVersion,
+    origin: &SourceOrigin,
+    src: Option<&PathBuf>,
+) -> Result<(), SourceLoadError> {
+    let bytes = serde_json::to_vec_pretty(&CrateMetadata {
+        origin: origin.clone(),
+        source_path: src.cloned(),
+    })?;
+    write_atomic(&cache.crate_dir(name, ver).join("source.json"), &bytes)?;
+    Ok(())
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> Result<(), SourceLoadError> {
+    fs::create_dir_all(dst).map_err(SourceLoadError::io(dst))?;
+    for entry in fs::read_dir(src).map_err(SourceLoadError::io(src))? {
+        let entry = entry.map_err(SourceLoadError::io(src))?;
+        let target = dst.join(entry.file_name());
+        let ft = entry
+            .file_type()
+            .map_err(SourceLoadError::io(&entry.path()))?;
+        if ft.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if ft.is_file() {
+            fs::copy(entry.path(), &target).map_err(SourceLoadError::io(&target))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_url_and_ref_validation() {
+        assert!(GitUrl::parse("https://github.com/org/repo.git").is_ok());
+        assert!(GitUrl::parse("git@github.com:org/repo.git").is_ok());
+        assert!(GitUrl::parse("file:///tmp/repo").is_ok());
+        for bad in ["", "   ", "-u=evil", "https://example.com/a b", "not-a-url"] {
+            assert!(
+                GitUrl::parse(bad).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+
+        assert_eq!(
+            GitRef::from_parts(None, None, None).unwrap(),
+            GitRef::Default
+        );
+        assert_eq!(
+            GitRef::from_parts(Some("main".into()), None, None).unwrap(),
+            GitRef::Branch("main".into())
+        );
+        assert_eq!(
+            GitRef::from_parts(None, Some("v1.0.0".into()), None).unwrap(),
+            GitRef::Tag("v1.0.0".into())
+        );
+        assert!(GitRef::from_parts(Some("main".into()), Some("v1".into()), None).is_err());
+        assert!(GitRef::from_parts(Some("--upload-pack=x".into()), None, None).is_err());
+        assert!(GitRef::from_parts(Some("a..b".into()), None, None).is_err());
+    }
+
+    #[test]
+    fn feature_options_normalization_and_keys() {
+        let auto = FeatureOptions::new(None, None, None).unwrap();
+        assert_eq!(auto, FeatureOptions::Auto);
+        assert_eq!(auto.variant_key(), None);
+        assert_eq!(auto.strategies().len(), 3);
+
+        let explicit =
+            FeatureOptions::new(Some(vec!["b, a".into(), "a".into()]), None, None).unwrap();
+        assert_eq!(
+            explicit,
+            FeatureOptions::Selected {
+                features: vec!["a".into(), "b".into()],
+                no_default_features: true,
+            }
+        );
+        let key_a = explicit.variant_key().unwrap();
+        assert!(key_a.starts_with("v1-"));
+
+        let with_defaults =
+            FeatureOptions::new(Some(vec!["a".into(), "b".into()]), Some(false), None).unwrap();
+        assert_ne!(with_defaults.variant_key().unwrap(), key_a);
+
+        assert!(FeatureOptions::new(Some(vec!["a".into()]), None, Some(true)).is_err());
+        assert!(FeatureOptions::new(None, Some(true), Some(true)).is_err());
+        assert!(FeatureOptions::new(Some(vec!["--evil".into()]), None, None).is_err());
+    }
+
+    #[test]
+    fn rank_nightly_toolchains_prefers_unpinned_then_newest_dated() {
+        let sample = "\
+stable-aarch64-apple-darwin (default)
+nightly-2026-01-01-aarch64-apple-darwin
+nightly-2026-11-25-aarch64-apple-darwin
+nightly-aarch64-apple-darwin
+beta-aarch64-apple-darwin
+";
+        assert_eq!(
+            rank_nightly_toolchains(sample),
+            vec![
+                "nightly-aarch64-apple-darwin",
+                "nightly-2026-11-25-aarch64-apple-darwin",
+                "nightly-2026-01-01-aarch64-apple-darwin",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_script_keeps_token_in_env_not_on_disk() {
+        let secret = "ghp_super_secret_token_12345";
+        let ap = create_askpass_script(secret).unwrap();
+        let disk = fs::read_to_string(&ap.script).unwrap();
+        assert!(
+            !disk.contains(secret),
+            "token must never be written to disk in askpass script"
+        );
+
+        let user_out = std::process::Command::new(&ap.script)
+            .arg("Username for 'https://github.com':")
+            .env("RUST_DOCS_MCP_GIT_TOKEN", secret)
+            .output()
+            .unwrap();
+        assert!(user_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&user_out.stdout).trim(),
+            "x-access-token"
+        );
+
+        let pass_out = std::process::Command::new(&ap.script)
+            .arg("Password for 'https://x-access-token@github.com':")
+            .env("RUST_DOCS_MCP_GIT_TOKEN", secret)
+            .output()
+            .unwrap();
+        assert!(pass_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&pass_out.stdout).trim(), secret);
+    }
+}

@@ -7,6 +7,7 @@ use core::mem::DropGuard;
 use etcetera::HomeDirError;
 use etcetera::base_strategy::{BaseStrategy as _, choose_native_strategy};
 use semver::Version;
+use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
@@ -71,6 +72,8 @@ pub fn default_cache_dir() -> Result<PathBuf, CacheError> {
 struct CacheKey {
     crate_name: CrateName,
     version: CrateVersion,
+    member: Option<String>,
+    variant: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -144,13 +147,36 @@ impl DocsCache {
         &self.root
     }
 
-    /// Returns the on-disk path for a crate version's `docs.json`.
-    pub fn crate_json_path(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
+    /// Returns the on-disk directory for a cached crate version.
+    pub fn crate_dir(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
         self.root
             .join("crates")
             .join(name.as_str())
             .join(version.to_string())
-            .join("docs.json")
+    }
+
+    /// Returns the on-disk path for a crate version's default `docs.json`.
+    pub fn crate_json_path(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
+        self.variant_json_path(name, version, None, None)
+    }
+
+    /// Returns the on-disk path for a crate version's `docs.json` for a given
+    /// optional workspace member and feature variant fingerprint.
+    pub fn variant_json_path(
+        &self,
+        name: &CrateName,
+        version: &CrateVersion,
+        member: Option<&str>,
+        variant: Option<&str>,
+    ) -> PathBuf {
+        let mut dir = self.crate_dir(name, version);
+        if let Some(member) = member {
+            dir = dir.join("members").join(member);
+        }
+        if let Some(variant) = variant {
+            dir = dir.join("variants").join(variant);
+        }
+        dir.join("docs.json")
     }
 
     /// Resolves `(name, spec)` from the in-memory TTL cache or on-disk cached
@@ -210,17 +236,64 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<u8>, E>>,
     {
+        self.get_or_load_variant(name, version, None, None, false, fetch)
+            .await
+    }
+
+    /// Returns a cached [`Crate`] for `(name, version, member, variant)` without fetching.
+    pub(crate) async fn get_cached_variant(
+        &self,
+        name: &CrateName,
+        version: &CrateVersion,
+        member: Option<&str>,
+        variant: Option<&str>,
+    ) -> Option<Arc<Crate>> {
         let key = CacheKey {
             crate_name: name.clone(),
             version: version.clone(),
+            member: member.map(str::to_owned),
+            variant: variant.map(str::to_owned),
         };
-
         if let Some(hit) = self.lru.lock().await.get(&key) {
+            return Some(hit);
+        }
+        let parsed = read_cached_crate(self.variant_json_path(name, version, member, variant))
+            .await
+            .ok()??;
+        let krate = Arc::new(parsed);
+        self.lru.lock().await.insert(key, Arc::clone(&krate));
+        Some(krate)
+    }
+
+    /// Variant- and member-aware version of [`Self::get_or_load`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `fetch`, cache I/O, or rustdoc JSON parsing.
+    pub async fn get_or_load_variant<E, F, Fut>(
+        &self,
+        name: &CrateName,
+        version: &CrateVersion,
+        member: Option<&str>,
+        variant: Option<&str>,
+        force: bool,
+        fetch: F,
+    ) -> Result<Arc<Crate>, E>
+    where
+        E: From<CacheError>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, E>>,
+    {
+        let key = CacheKey {
+            crate_name: name.clone(),
+            version: version.clone(),
+            member: member.map(str::to_owned),
+            variant: variant.map(str::to_owned),
+        };
+        if !force && let Some(hit) = self.lru.lock().await.get(&key) {
             return Ok(hit);
         }
-
-        // Drop order: `_in_proc_guard`, then `crate_lock`, then `_cleanup`.
-        // When the last holder drops `crate_lock`, `_cleanup` removes the dead map entry.
+        // Drop order: `_in_proc_guard`, `crate_lock`, `_cleanup`.
         let _cleanup = DropGuard::new(key.clone(), |k| {
             let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             if map.get(&k).is_some_and(|weak| weak.strong_count() == 0) {
@@ -229,33 +302,55 @@ impl DocsCache {
         });
         let crate_lock = self.crate_mutex(&key);
         let _in_proc_guard = crate_lock.lock().await;
-
-        if let Some(hit) = self.lru.lock().await.get(&key) {
+        if !force && let Some(hit) = self.lru.lock().await.get(&key) {
             return Ok(hit);
         }
-
-        let json_path = self.crate_json_path(name, version);
-        let parsed = match read_cached_crate(json_path.clone()).await? {
+        let json_path = self.variant_json_path(name, version, member, variant);
+        let parsed = match if force {
+            None
+        } else {
+            read_cached_crate(json_path.clone()).await?
+        } {
             Some(parsed) => parsed,
             None => {
-                let lock_path =
-                    self.root
-                        .join("locks")
-                        .join(format!("{}-{}.lock", name.as_str(), version));
-                let _file_lock = acquire_file_lock(lock_path).await?;
-                // Another process may have populated the cache while we waited for the lock.
-                match read_cached_crate(json_path.clone()).await? {
+                let _file_lock = acquire_file_lock(self.lock_path(&key)).await?;
+                match if force {
+                    None
+                } else {
+                    read_cached_crate(json_path.clone()).await?
+                } {
                     Some(parsed) => parsed,
-                    None => {
-                        let raw_bytes = fetch().await?;
-                        decode_parse_and_store(json_path, raw_bytes).await?
-                    }
+                    None => decode_parse_and_store(json_path, fetch().await?).await?,
                 }
             }
         };
         let krate = Arc::new(parsed);
         self.lru.lock().await.insert(key, Arc::clone(&krate));
         Ok(krate)
+    }
+
+    /// Evicts in-memory parsed crates and version resolutions for `name`.
+    pub async fn evict(&self, name: &CrateName, version: Option<&CrateVersion>) {
+        self.lru.lock().await.entries.retain(|entry| {
+            entry.key.crate_name != *name || version.is_some_and(|ver| entry.key.version != *ver)
+        });
+        self.versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| key.crate_name != *name);
+    }
+
+    fn lock_path(&self, key: &CacheKey) -> PathBuf {
+        let raw = format!(
+            "{}\0{}\0{}\0{}",
+            key.crate_name.as_str(),
+            key.version,
+            key.member.as_deref().unwrap_or(""),
+            key.variant.as_deref().unwrap_or("")
+        );
+        self.root
+            .join("locks")
+            .join(format!("{}.lock", short_sha256_hex(raw.as_bytes(), 16)))
     }
 
     fn crate_mutex(&self, key: &CacheKey) -> Arc<Mutex<()>> {
@@ -291,6 +386,8 @@ impl DocsCache {
             let key = CacheKey {
                 crate_name: name.clone(),
                 version: exact.clone(),
+                member: None,
+                variant: None,
             };
             if self.lru.lock().await.get(&key).is_some() {
                 return Ok(Some(exact));
@@ -334,6 +431,16 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CacheError> {
     tmp.as_file().sync_all().map_err(io_err(&tmp_path))?;
     tmp.persist(dest).map_err(|err| io_err(dest)(err.error))?;
     Ok(())
+}
+
+pub(crate) fn short_sha256_hex(bytes: &[u8], byte_len: usize) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(byte_len * 2);
+    for b in &digest[..byte_len.min(digest.len())] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
