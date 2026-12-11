@@ -1259,6 +1259,7 @@ dependencies = [
  "clap",
  "etcetera",
  "flate2",
+ "libc",
  "reqwest",
  "rmcp",
  "ruzstd",

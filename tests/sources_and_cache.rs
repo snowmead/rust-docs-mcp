@@ -985,6 +985,85 @@ async fn concurrent_loads_and_force_serialize_under_single_flight_lock() {
     assert!(d.is_ok(), "concurrent load during force failed: {d:?}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_kills_entire_process_group_leaving_no_orphan() {
+    let src_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let pid_file = cache_dir.path().join("orphan.pid");
+    fs::create_dir_all(src_dir.path().join("src")).unwrap();
+    fs::write(
+        src_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"orphan-test\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.path().join("build.rs"),
+        format!(
+            r#"fn main() {{
+    let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let tmp = "{}.tmp";
+    std::fs::write(tmp, format!("{{}}\n{{}}\n", std::process::id(), child.id())).unwrap();
+    std::fs::rename(tmp, "{}").unwrap();
+    let _ = child.wait();
+}}
+"#,
+            pid_file.display(),
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    fs::write(src_dir.path().join("src/lib.rs"), "pub fn never() {}\n").unwrap();
+
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+    let source = Source::Path {
+        path: src_dir.path().to_path_buf(),
+        name: None,
+    };
+
+    let handle = tokio::spawn(async move {
+        let _ = sources::load(&cache, &docs_rs, &source, &LoadOptions::default(), None).await;
+    });
+
+    // Wait for build.rs to spawn `sleep 60` and record both PIDs.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !pid_file.is_file() {
+        assert!(Instant::now() < deadline, "timed out waiting for pid file");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pids: Vec<String> = fs::read_to_string(&pid_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pids.len(), 2);
+
+    // Abort the load task (simulating cancellation/drop).
+    handle.abort();
+    let _ = handle.await;
+
+    // Both build.rs and its `sleep 60` grandchild must be gone promptly.
+    let gone_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let any_alive = pids.iter().any(|pid| {
+            Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        if !any_alive {
+            break;
+        }
+        assert!(
+            Instant::now() < gone_deadline,
+            "orphan process still alive among PIDs {pids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[test]
 fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
     let src_dir = TempDir::new().unwrap();

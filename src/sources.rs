@@ -15,10 +15,11 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 use tar::{Archive, EntryType};
 use thiserror::Error;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -1557,18 +1558,73 @@ async fn warm_entry(
     })
 }
 
-async fn run_cmd(
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(pgid) = pid.and_then(|p| libc::pid_t::try_from(p).ok())
+        && pgid > 0
+    {
+        // SAFETY: `pgid` is the positive process-group leader created via `process_group(0)`
+        // for a child that has not yet been reaped; `killpg` is async-signal-safe and ignores
+        // `ESRCH` if the group already exited.
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+}
+
+pub(crate) async fn run_cmd(
     mut cmd: Command,
     timeout: Duration,
     program: &'static str,
 ) -> Result<Output, SourceLoadError> {
-    cmd.kill_on_drop(true);
-    tokio::time::timeout(timeout, cmd.output())
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| SourceLoadError::Command(format!("{program} failed to run: {e}")))?;
+    // Declared after `child` so `killpg` runs before `child` is dropped/reaped on cancel or timeout.
+    #[cfg(unix)]
+    let pgid_guard = DropGuard::new(child.id(), kill_process_group);
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let wait_all = async {
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stdout_pipe.take() {
+                s.read_to_end(&mut buf).await?;
+            }
+            io::Result::Ok(buf)
+        };
+        let read_stderr = async {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stderr_pipe.take() {
+                s.read_to_end(&mut buf).await?;
+            }
+            io::Result::Ok(buf)
+        };
+        let (status, stdout, stderr) = tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
+        io::Result::Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+
+    let output = tokio::time::timeout(timeout, wait_all)
         .await
         .map_err(|_| {
             SourceLoadError::Command(format!("{program} timed out after {}s", timeout.as_secs()))
         })?
-        .map_err(|e| SourceLoadError::Command(format!("{program} failed to run: {e}")))
+        .map_err(|e| SourceLoadError::Command(format!("{program} failed to run: {e}")))?;
+    #[cfg(unix)]
+    DropGuard::dismiss(pgid_guard);
+    Ok(output)
 }
 
 fn commit_staged_dir(staged: PathBuf, dest: &Path, replace: bool) -> Result<(), SourceLoadError> {
