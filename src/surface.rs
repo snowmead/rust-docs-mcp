@@ -5,6 +5,7 @@ use crate::docs_rs::SourceError;
 use crate::domain::{CrateName, CrateVersion, ItemPath, VersionSpec};
 use crate::mcp::{GetItemParams, McpServer, ToolError};
 use crate::rustdoc::LOCAL_CRATE_ID;
+use crate::sources::{self, CrateMetadata, VariantMetadata, read_json};
 use rmcp::handler::server::common::{reject_cursor, schema_for_output};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -17,7 +18,7 @@ use rmcp::model::{
 use rmcp::{ErrorData, schemars};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::{Display, Write as _};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -83,6 +84,8 @@ pub fn apply_tool_metadata<S>(router: &mut ToolRouter<S>) {
             );
             if !spec.structured_output {
                 route.attr.output_schema = None;
+            } else if spec.name == "cache_status" && route.attr.output_schema.is_none() {
+                route.attr.output_schema = Some(output_schema::<CacheStatus>());
             }
         }
     }
@@ -145,11 +148,17 @@ pub fn adapt_call_tool_response(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct CacheStatus {
-    /// Cached crates sorted by crate name.
+    /// Cached registry crates sorted by crate name.
     pub crates: Vec<CachedCrate>,
+    /// Detailed entries across registry, git, and path namespaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<CachedEntry>,
+    /// Total on-disk bytes across reported entries.
+    #[serde(default)]
+    pub total_bytes: u64,
 }
 
-/// One cached crate entry inside [`CacheStatus`].
+/// One cached registry crate summary inside [`CacheStatus`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct CachedCrate {
@@ -159,15 +168,91 @@ pub struct CachedCrate {
     pub versions: Vec<String>,
 }
 
+/// Detailed cached entry for a registry version, git commit, or local path slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct CachedEntry {
+    /// Crate or workspace name.
+    pub name: String,
+    /// Version or commit label.
+    pub version: String,
+    /// Human-readable source origin.
+    pub origin: String,
+    /// Total on-disk size in bytes.
+    pub bytes: u64,
+    /// Root-level cached feature variants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<CachedVariant>,
+    /// Cached workspace members and their variants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<CachedMember>,
+}
+
+/// One cached feature variant inside [`CachedEntry`] or [`CachedMember`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct CachedVariant {
+    /// Feature label (for example `auto (effective: default)` or `axum`).
+    pub label: String,
+    /// Size of `docs.json` in bytes.
+    pub bytes: u64,
+}
+
+/// One cached workspace member inside [`CachedEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct CachedMember {
+    /// Member crate name.
+    pub name: String,
+    /// Cached feature variants for this member.
+    pub variants: Vec<CachedVariant>,
+}
+
 impl CacheStatus {
     /// Formats a compact readable summary for tool `content` text.
     pub fn to_compact_text(&self) -> String {
-        if self.crates.is_empty() {
-            return "Cache is empty (0 crates).".to_owned();
+        if self.entries.is_empty() {
+            if self.crates.is_empty() {
+                return "Cache is empty.".to_owned();
+            }
+            let mut out = format!("Cached crates: {}", self.crates.len());
+            for c in &self.crates {
+                let _ = write!(out, "\n- {}: {}", c.name, c.versions.join(", "));
+            }
+            return out;
         }
-        let mut out = format!("Cached crates: {}", self.crates.len());
-        for c in &self.crates {
-            let _ = write!(out, "\n- {}: {}", c.name, c.versions.join(", "));
+        let n_crates = self
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        let mut out = format!(
+            "Cache: {n_crates} crate(s), {} version(s), {}",
+            self.entries.len(),
+            human_bytes(self.total_bytes)
+        );
+        for e in &self.entries {
+            let _ = write!(
+                out,
+                "\n\n## {} {} [{}] ({})",
+                e.name,
+                e.version,
+                e.origin,
+                human_bytes(e.bytes)
+            );
+            for v in &e.variants {
+                let _ = write!(out, "\n- variant `{}` ({})", v.label, human_bytes(v.bytes));
+            }
+            for m in &e.members {
+                let vs = m
+                    .variants
+                    .iter()
+                    .map(|v| format!("`{}` ({})", v.label, human_bytes(v.bytes)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = write!(out, "\n- member `{}`: {vs}", m.name);
+            }
         }
         out
     }
@@ -282,7 +367,7 @@ pub(crate) async fn read_resource(
     let (text, mime, ttl, scope) = match uri.parse::<ResourceUri>().map_err(invalid_err)? {
         ResourceUri::Cache => {
             let root = server.cache().root().to_path_buf();
-            let status = blocking(move || scan_cache_sync(&root)).await?;
+            let status = blocking(move || scan_cache_sync(&root, None)).await?;
             let json = serde_json::to_string(&status).map_err(internal_err)?;
             (json, "application/json", 0, CacheScope::Private)
         }
@@ -296,6 +381,8 @@ pub(crate) async fn read_resource(
                 version: Some(version.to_string()),
                 path: path.to_string(),
                 include: None,
+                source: None,
+                member: None,
             };
             let md = server
                 .lookup_item(params)
@@ -347,7 +434,7 @@ pub(crate) async fn complete(
     let mut values: Vec<String> = match req.argument.name.as_str() {
         "crate" => {
             let p = prefix.to_ascii_lowercase();
-            let crates = blocking(move || scan_cache_sync(&root).crates).await?;
+            let crates = blocking(move || scan_cache_sync(&root, None).crates).await?;
             crates
                 .into_iter()
                 .map(|c| c.name)
@@ -459,6 +546,7 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
             | SourceError::HttpStatus { url: _, status: _ } => internal_err(err),
         },
         ToolError::Cache(_) => internal_err(err),
+        ToolError::SourceLoad(_) => invalid_err(err),
     }
 }
 
@@ -480,25 +568,157 @@ fn dir_entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
     fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
-fn scan_cache_sync(cache_root: &Path) -> CacheStatus {
+pub(crate) fn sorted_subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<_> = dir_entries(dir)
+        .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok().map(|n| (n, e.path())))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+pub(crate) fn dir_size(path: &Path) -> u64 {
+    let Ok(m) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if m.is_file() {
+        return m.len();
+    }
+    if !m.is_dir() {
+        return 0;
+    }
+    dir_entries(path).map(|e| dir_size(&e.path())).sum()
+}
+
+pub(crate) fn human_bytes(bytes: u64) -> String {
+    const UNITS: &[(f64, &str)] = &[
+        (1024.0 * 1024.0 * 1024.0, "GiB"),
+        (1024.0 * 1024.0, "MiB"),
+        (1024.0, "KiB"),
+    ];
+    let b = bytes as f64;
+    for &(scale, unit) in UNITS {
+        if b >= scale {
+            return format!("{:.1} {unit}", b / scale);
+        }
+    }
+    format!("{bytes} B")
+}
+
+pub(crate) fn scan_cache_sync(cache_root: &Path, allowed: Option<&HashSet<String>>) -> CacheStatus {
     let mut crates = Vec::new();
-    for entry in dir_entries(&cache_root.join("crates")) {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name.parse::<CrateName>().is_err() || !entry.path().is_dir() {
+    let mut raw_entries: Vec<(String, String, PathBuf)> = Vec::new();
+
+    for (name, path) in sorted_subdirs(&cache_root.join("crates")) {
+        if name.parse::<CrateName>().is_err() {
             continue;
         }
-        let versions: Vec<String> = cached_versions_in(&entry.path())
+        let versions: Vec<String> = cached_versions_in(&path)
             .into_iter()
             .map(|v| v.to_string())
             .collect();
-        if !versions.is_empty() {
-            crates.push(CachedCrate { name, versions });
+        if !versions.is_empty() && allowed.is_none_or(|set| set.contains(&name)) {
+            crates.push(CachedCrate {
+                name: name.clone(),
+                versions,
+            });
+        }
+        for (ver, ver_dir) in sorted_subdirs(&path) {
+            raw_entries.push((name.clone(), ver, ver_dir));
         }
     }
+    for (_, url_dir) in sorted_subdirs(&cache_root.join("git")) {
+        for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+            let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
+            let name = meta
+                .as_ref()
+                .and_then(|m| m.crate_name.clone())
+                .unwrap_or_else(|| "git".into());
+            let ver = meta
+                .as_ref()
+                .and_then(|m| m.version.clone())
+                .unwrap_or(commit);
+            raw_entries.push((name, ver, slot_dir));
+        }
+    }
+    for (hash, slot_dir) in sorted_subdirs(&cache_root.join("path")) {
+        let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
+        let name = meta
+            .as_ref()
+            .and_then(|m| m.crate_name.clone())
+            .unwrap_or_else(|| "path".into());
+        let ver = meta
+            .as_ref()
+            .and_then(|m| m.version.clone())
+            .unwrap_or(hash);
+        raw_entries.push((name, ver, slot_dir));
+    }
+
+    raw_entries.retain(|(n, _, _)| allowed.is_none_or(|set| set.contains(n)));
+    raw_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+    for (name, version, dir) in raw_entries {
+        let variants = scan_variants(&dir);
+        let members: Vec<CachedMember> = sorted_subdirs(&dir.join("members"))
+            .into_iter()
+            .filter_map(|(m, mp)| {
+                let v = scan_variants(&mp);
+                (!v.is_empty()).then_some(CachedMember {
+                    name: m,
+                    variants: v,
+                })
+            })
+            .collect();
+        if variants.is_empty() && members.is_empty() {
+            continue;
+        }
+        let bytes = dir_size(&dir);
+        total_bytes = total_bytes.saturating_add(bytes);
+        let origin = read_json::<CrateMetadata>(&dir.join("source.json"))
+            .map_or_else(|| "cached".into(), |m| m.origin.to_string());
+        entries.push(CachedEntry {
+            name,
+            version,
+            origin,
+            bytes,
+            variants,
+            members,
+        });
+    }
     crates.sort_by(|a, b| a.name.cmp(&b.name));
-    CacheStatus { crates }
+    CacheStatus {
+        crates,
+        entries,
+        total_bytes,
+    }
+}
+
+fn scan_variants(base: &Path) -> Vec<CachedVariant> {
+    let mut out = Vec::new();
+    let check = |json: &Path, fallback: &str| {
+        let bytes = fs::metadata(json).ok().filter(fs::Metadata::is_file)?.len();
+        let label = match json
+            .parent()
+            .and_then(|p| read_json::<VariantMetadata>(&p.join("variant.json")))
+        {
+            Some(vm) if vm.requested == vm.effective => vm.requested.to_string(),
+            Some(vm) => format!("{} (effective: {})", vm.requested, vm.effective),
+            None => fallback.to_owned(),
+        };
+        Some(CachedVariant { label, bytes })
+    };
+    if let Some(v) = check(&base.join("docs.json"), "auto") {
+        out.push(v);
+    }
+    for (dir_name, dir_path) in sorted_subdirs(&base.join("variants")) {
+        if let Some(v) = check(&dir_path.join("docs.json"), &dir_name) {
+            out.push(v);
+        }
+    }
+    out.sort_by(|a, b| a.label.cmp(&b.label));
+    out
 }
 
 fn cached_versions_in(crate_dir: &Path) -> Vec<Version> {
@@ -524,14 +744,7 @@ fn load_source_sync(
             .join(&ver)
             .join("source"),
     ];
-    let cargo = std::env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| etcetera::home_dir().ok().map(|h| h.join(".cargo")));
-    if let Some(reg) = cargo.map(|h| h.join("registry/src")) {
-        let dir = format!("{crate_name}-{ver}");
-        roots.extend(dir_entries(&reg).map(|e| e.path().join(&dir)));
-    }
+    roots.extend(sources::cargo_registry_source_dirs(crate_name, version));
     for root in roots {
         let Ok(croot) = fs::canonicalize(&root) else {
             continue;
@@ -673,6 +886,8 @@ mod tests {
                 name: "semver".to_owned(),
                 versions: vec!["1.0.28".to_owned()],
             }],
+            entries: Vec::new(),
+            total_bytes: 0,
         };
         let resp = StructuredResult {
             text: status.to_compact_text(),

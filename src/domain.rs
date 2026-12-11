@@ -173,6 +173,11 @@ impl CrateVersion {
     pub fn new(version: Version) -> Self {
         Self { value: version }
     }
+
+    /// Returns the inner semver [`Version`].
+    pub fn as_semver(&self) -> &Version {
+        &self.value
+    }
 }
 
 impl fmt::Display for CrateVersion {

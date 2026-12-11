@@ -252,6 +252,8 @@ async fn live_docs_rs_get_item_serde_deserialize() {
             version: None,
             path: "serde::de::Deserialize".to_owned(),
             include: None,
+            source: None,
+            member: None,
         })
         .await
         .unwrap();
@@ -267,6 +269,8 @@ async fn live_docs_rs_get_item_serde_deserialize() {
             version: Some("1.0.200".to_owned()),
             path: "serde::de::Deserialize".to_owned(),
             include: Some(vec![IncludeSection::Signature]),
+            source: None,
+            member: None,
         })
         .await
         .unwrap_err();
