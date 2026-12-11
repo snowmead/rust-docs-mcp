@@ -4,18 +4,13 @@ use crate::domain::{CrateName, CrateVersion, VersionSpec};
 use reqwest::StatusCode;
 use semver::Version;
 use serde::Deserialize;
-use std::future::Future;
-use std::pin::Pin;
 use std::time::Duration;
 use thiserror::Error;
 
-const DEFAULT_INDEX_BASE_URL: &str = "https://index.crates.io";
-const DEFAULT_DOCS_BASE_URL: &str = "https://docs.rs";
+const INDEX_BASE_URL: &str = "https://index.crates.io";
+const DOCS_BASE_URL: &str = "https://docs.rs";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Boxed `Send` future used by [`CrateSource`] for dynamic dispatch.
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Errors produced while resolving crate versions or fetching rustdoc JSON.
 #[derive(Debug, Error)]
@@ -68,28 +63,10 @@ pub enum SourceError {
     },
 }
 
-/// Dependency boundary for resolving crate versions and downloading rustdoc JSON.
-pub trait CrateSource: Send + Sync {
-    /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
-    fn resolve_version<'a>(
-        &'a self,
-        name: &'a CrateName,
-        spec: &'a VersionSpec,
-    ) -> BoxFuture<'a, Result<CrateVersion, SourceError>>;
-
-    /// Downloads raw (possibly zstd-compressed) rustdoc JSON bytes for `(name, version)`.
-    fn fetch_rustdoc_json<'a>(
-        &'a self,
-        name: &'a CrateName,
-        version: &'a CrateVersion,
-    ) -> BoxFuture<'a, Result<Vec<u8>, SourceError>>;
-}
-
 /// HTTP source backed by the crates.io sparse index and docs.rs rustdoc JSON endpoint.
+#[derive(Clone)]
 pub struct DocsRsClient {
     client: reqwest::Client,
-    index_base_url: String,
-    docs_base_url: String,
 }
 
 impl DocsRsClient {
@@ -111,92 +88,82 @@ impl DocsRsClient {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(SourceError::HttpClientInit)?;
-        Ok(Self {
-            client,
-            index_base_url: DEFAULT_INDEX_BASE_URL.to_owned(),
-            docs_base_url: DEFAULT_DOCS_BASE_URL.to_owned(),
-        })
+        Ok(Self { client })
     }
-}
 
-impl CrateSource for DocsRsClient {
-    fn resolve_version<'a>(
-        &'a self,
-        name: &'a CrateName,
-        spec: &'a VersionSpec,
-    ) -> BoxFuture<'a, Result<CrateVersion, SourceError>> {
-        Box::pin(async move {
-            if let VersionSpec::Exact(version) = spec {
-                return Ok(CrateVersion::new(version.clone()));
-            }
-
-            let url = format!("{}/{}", self.index_base_url, name.sparse_index_path());
-            let resp =
-                self.client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|source| SourceError::HttpRequest {
-                        url: url.clone(),
-                        source,
-                    })?;
-
-            if resp.status() == StatusCode::NOT_FOUND {
-                return Err(SourceError::CrateNotFound {
+    /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if the sparse-index request fails or no version matches.
+    pub async fn resolve_version(
+        &self,
+        name: &CrateName,
+        spec: &VersionSpec,
+    ) -> Result<CrateVersion, SourceError> {
+        if let VersionSpec::Exact(version) = spec {
+            return Ok(CrateVersion::new(version.clone()));
+        }
+        let url = format!("{INDEX_BASE_URL}/{}", name.sparse_index_path());
+        let bytes = self
+            .get_bytes(url, |status| {
+                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
                     crate_name: name.clone(),
-                });
-            }
-            if !resp.status().is_success() {
-                return Err(SourceError::HttpStatus {
-                    url,
-                    status: resp.status(),
-                });
-            }
-
-            let body = resp
-                .text()
-                .await
-                .map_err(|source| SourceError::HttpRequest { url, source })?;
-            resolve_from_index_lines(&body, spec, name)
-        })
+                })
+            })
+            .await?;
+        let body = String::from_utf8_lossy(&bytes);
+        resolve_from_index_lines(&body, spec, name)
     }
 
-    fn fetch_rustdoc_json<'a>(
-        &'a self,
-        name: &'a CrateName,
-        version: &'a CrateVersion,
-    ) -> BoxFuture<'a, Result<Vec<u8>, SourceError>> {
-        Box::pin(async move {
-            let url = format!("{}/crate/{}/{}/json", self.docs_base_url, name, version);
-            let resp =
-                self.client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|source| SourceError::HttpRequest {
-                        url: url.clone(),
-                        source,
-                    })?;
-
-            if matches!(resp.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
-                return Err(SourceError::DocsRsUnavailable {
+    /// Downloads raw (possibly zstd-compressed) rustdoc JSON bytes for `(name, version)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] if the docs.rs request fails or docs.rs serves no JSON.
+    pub async fn fetch_rustdoc_json(
+        &self,
+        name: &CrateName,
+        version: &CrateVersion,
+    ) -> Result<Vec<u8>, SourceError> {
+        let url = format!("{DOCS_BASE_URL}/crate/{name}/{version}/json");
+        self.get_bytes(url, |status| {
+            matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE).then(|| {
+                SourceError::DocsRsUnavailable {
                     crate_name: name.clone(),
                     version: version.clone(),
-                });
-            }
-            if !resp.status().is_success() {
-                return Err(SourceError::HttpStatus {
-                    url,
-                    status: resp.status(),
-                });
-            }
-
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|source| SourceError::HttpRequest { url, source })?;
-            Ok(bytes.to_vec())
+                }
+            })
         })
+        .await
+    }
+
+    async fn get_bytes(
+        &self,
+        url: String,
+        on_status: impl FnOnce(StatusCode) -> Option<SourceError>,
+    ) -> Result<Vec<u8>, SourceError> {
+        let resp =
+            self.client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|source| SourceError::HttpRequest {
+                    url: url.clone(),
+                    source,
+                })?;
+        let status = resp.status();
+        if let Some(err) = on_status(status) {
+            return Err(err);
+        }
+        if !status.is_success() {
+            return Err(SourceError::HttpStatus { url, status });
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|source| SourceError::HttpRequest { url, source })?;
+        Ok(bytes.to_vec())
     }
 }
 

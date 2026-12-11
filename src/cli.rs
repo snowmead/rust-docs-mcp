@@ -1,12 +1,11 @@
 //! Command-line interface for running the MCP server or invoking tools once.
 
-use crate::cache::{self, CacheError, DocsCache};
+use crate::cache::{self, CacheError, DEFAULT_LRU_CAPACITY, DocsCache};
 use crate::docs_rs::{DocsRsClient, SourceError};
-use crate::mcp::{self, GetItemParams, McpError};
-use crate::service::{DocsService, GetItemRequest, ServiceError};
+use crate::mcp::{self, GetItemParams, McpError, McpServer};
 use clap::{Parser, Subcommand, ValueEnum};
+use rmcp::handler::server::wrapper::Parameters;
 use std::path::PathBuf;
-use std::sync::Arc;
 use thiserror::Error;
 use tracing_subscriber::EnvFilter;
 
@@ -23,8 +22,8 @@ pub enum CliError {
     #[error("invalid JSON in --params: {0}")]
     InvalidParamsJson(#[from] serde_json::Error),
     /// Tool execution failed.
-    #[error(transparent)]
-    Service(#[from] ServiceError),
+    #[error("{0}")]
+    Tool(String),
     /// MCP server failed.
     #[error(transparent)]
     Mcp(#[from] McpError),
@@ -84,16 +83,18 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
         Some(dir) => dir,
         None => cache::default_cache_dir()?,
     };
-    let source = Arc::new(DocsRsClient::new()?);
-    let service = Arc::new(DocsService::new(DocsCache::new(cache_dir), source));
+    let server = McpServer::new(
+        DocsCache::new(cache_dir, DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new()?,
+    );
 
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
-            mcp::serve_stdio(service).await?;
+            mcp::serve_stdio(server).await?;
             Ok(())
         }
         Command::Call { tool, params } => {
-            let output = dispatch_call(&service, tool, &params).await?;
+            let output = dispatch_call(&server, tool, &params).await?;
             println!("{output}");
             Ok(())
         }
@@ -101,15 +102,17 @@ pub async fn run(cli: Cli) -> Result<(), CliError> {
 }
 
 async fn dispatch_call(
-    service: &DocsService,
+    server: &McpServer,
     tool: ToolName,
     params_json: &str,
 ) -> Result<String, CliError> {
     match tool {
         ToolName::GetItem => {
             let params: GetItemParams = serde_json::from_str(params_json)?;
-            let request = GetItemRequest::try_from(params).map_err(ServiceError::from)?;
-            Ok(service.get_item(request).await?)
+            server
+                .get_item(Parameters(params))
+                .await
+                .map_err(CliError::Tool)
         }
     }
 }

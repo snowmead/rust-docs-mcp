@@ -4,10 +4,10 @@
 
 use crate::domain::{CrateName, CrateVersion, ItemPath};
 use crate::rustdoc::{
-    Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, GenericArg,
-    GenericArgs, GenericBound, GenericParam, GenericParamKind, Generics, Item, ItemId, ItemKind,
-    Lenient, Path, PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, VariantKind,
-    Visibility, WherePredicate,
+    Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, FunctionHeader,
+    FunctionSignature, GenericArg, GenericArgs, GenericBound, GenericParam, GenericParamKind,
+    Generics, Item, ItemId, ItemKind, Lenient, Path, PreciseCapturingArg, StructKind, Term,
+    TraitBoundModifier, Type, VariantKind, Visibility, WherePredicate,
 };
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -247,40 +247,22 @@ fn walk_module_path<'a>(krate: &'a Crate, segments: &[String]) -> Option<Resolve
     None
 }
 
+fn find_named<'a>(krate: &'a Crate, ids: &[ItemId], name: &str) -> Option<&'a Item> {
+    ids.iter()
+        .filter_map(|id| krate.index.get(id))
+        .find(|item| item.name.as_deref() == Some(name))
+}
+
 fn find_associated_item<'a>(krate: &'a Crate, parent: &'a Item, name: &str) -> Option<&'a Item> {
-    match &parent.inner {
-        ItemKind::Trait(tr) => tr
-            .items
-            .iter()
-            .filter_map(|id| krate.index.get(id))
-            .find(|item| item.name.as_deref() == Some(name)),
-        ItemKind::Struct(st) => find_in_impls(krate, &st.impls, name),
-        ItemKind::Union(un) => find_in_impls(krate, &un.impls, name),
-        ItemKind::Primitive(prim) => find_in_impls(krate, &prim.impls, name),
-        ItemKind::Enum(en) => en
-            .variants
-            .iter()
-            .filter_map(|id| krate.index.get(id))
-            .find(|item| item.name.as_deref() == Some(name))
-            .or_else(|| find_in_impls(krate, &en.impls, name)),
-        ItemKind::Module(_)
-        | ItemKind::Use(_)
-        | ItemKind::StructField(_)
-        | ItemKind::Variant(_)
-        | ItemKind::Function(_)
-        | ItemKind::TraitAlias(_)
-        | ItemKind::Impl(_)
-        | ItemKind::TypeAlias(_)
-        | ItemKind::Constant(_)
-        | ItemKind::Static(_)
-        | ItemKind::Macro(_)
-        | ItemKind::ProcMacro(_)
-        | ItemKind::AssocConst(_)
-        | ItemKind::AssocType(_)
-        | ItemKind::ExternCrate(_)
-        | ItemKind::ExternType
-        | ItemKind::Unknown { tag: _ } => None,
+    if let ItemKind::Trait(tr) = &parent.inner {
+        return find_named(krate, &tr.items, name);
     }
+    if let ItemKind::Enum(en) = &parent.inner
+        && let Some(variant) = find_named(krate, &en.variants, name)
+    {
+        return Some(variant);
+    }
+    find_in_impls(krate, parent.inner.impls(), name)
 }
 
 fn find_in_impls<'a>(krate: &'a Crate, impl_ids: &[ItemId], name: &str) -> Option<&'a Item> {
@@ -295,12 +277,7 @@ fn find_in_impls<'a>(krate: &'a Crate, impl_ids: &[ItemId], name: &str) -> Optio
             if inherent_only && imp.trait_path.is_some() {
                 continue;
             }
-            if let Some(found) = imp
-                .items
-                .iter()
-                .filter_map(|id| krate.index.get(id))
-                .find(|item| item.name.as_deref() == Some(name))
-            {
+            if let Some(found) = find_named(krate, &imp.items, name) {
                 return Some(found);
             }
         }
@@ -309,42 +286,24 @@ fn find_in_impls<'a>(krate: &'a Crate, impl_ids: &[ItemId], name: &str) -> Optio
 }
 
 fn render_methods_section(krate: &Crate, item: &Item, out: &mut String) {
-    match &item.inner {
-        ItemKind::Struct(st) => render_impl_methods(krate, &st.impls, out),
-        ItemKind::Enum(en) => render_impl_methods(krate, &en.impls, out),
-        ItemKind::Union(un) => render_impl_methods(krate, &un.impls, out),
-        ItemKind::Primitive(prim) => render_impl_methods(krate, &prim.impls, out),
-        ItemKind::Trait(tr) => {
-            let lines: Vec<String> = tr
-                .items
-                .iter()
-                .filter_map(|id| krate.index.get(id))
-                .map(|member| inline_signature(krate, member))
-                .collect();
-            if !lines.is_empty() {
-                let _ = writeln!(out, "\n## Associated Items\n");
-                for line in lines {
-                    let _ = writeln!(out, "- `{line}`");
-                }
+    if let ItemKind::Trait(tr) = &item.inner {
+        let lines: Vec<String> = tr
+            .items
+            .iter()
+            .filter_map(|id| krate.index.get(id))
+            .map(|member| inline_signature(krate, member))
+            .collect();
+        if !lines.is_empty() {
+            let _ = writeln!(out, "\n## Associated Items\n");
+            for line in lines {
+                let _ = writeln!(out, "- `{line}`");
             }
         }
-        ItemKind::Module(_)
-        | ItemKind::Use(_)
-        | ItemKind::StructField(_)
-        | ItemKind::Variant(_)
-        | ItemKind::Function(_)
-        | ItemKind::TraitAlias(_)
-        | ItemKind::Impl(_)
-        | ItemKind::TypeAlias(_)
-        | ItemKind::Constant(_)
-        | ItemKind::Static(_)
-        | ItemKind::Macro(_)
-        | ItemKind::ProcMacro(_)
-        | ItemKind::AssocConst(_)
-        | ItemKind::AssocType(_)
-        | ItemKind::ExternCrate(_)
-        | ItemKind::ExternType
-        | ItemKind::Unknown { tag: _ } => {}
+        return;
+    }
+    let impls = item.inner.impls();
+    if !impls.is_empty() {
+        render_impl_methods(krate, impls, out);
     }
 }
 
@@ -433,7 +392,11 @@ fn render_signature(krate: &Crate, item: &Item) -> String {
                     fields,
                     has_stripped_fields,
                 }) => {
-                    let body = format_plain_fields(krate, fields, *has_stripped_fields);
+                    let body = format_braced_items(
+                        krate,
+                        fields,
+                        has_stripped_fields.then_some("/* private fields */"),
+                    );
                     format!("{vis}struct {name}{generics}{where_clause} {body}")
                 }
                 Lenient::Unknown => format!("{vis}struct {name}{generics}{where_clause}"),
@@ -443,23 +406,22 @@ fn render_signature(krate: &Crate, item: &Item) -> String {
         ItemKind::Enum(en) => {
             let generics = format_generics(&en.generics);
             let where_clause = format_where_clause(&en.generics);
-            let mut body = String::from("{\n");
-            for variant_id in &en.variants {
-                if let Some(variant) = krate.index.get(variant_id) {
-                    let _ = writeln!(body, "    {},", render_variant_line(krate, variant));
-                }
-            }
-            if en.has_stripped_variants {
-                body.push_str("    /* ... */\n");
-            }
-            body.push('}');
+            let body = format_braced_items(
+                krate,
+                &en.variants,
+                en.has_stripped_variants.then_some("/* ... */"),
+            );
             format!("{vis}enum {name}{generics}{where_clause} {body}")
         }
         ItemKind::Variant(_) => render_variant_line(krate, item),
         ItemKind::Union(un) => {
             let generics = format_generics(&un.generics);
             let where_clause = format_where_clause(&un.generics);
-            let body = format_plain_fields(krate, &un.fields, un.has_stripped_fields);
+            let body = format_braced_items(
+                krate,
+                &un.fields,
+                un.has_stripped_fields.then_some("/* private fields */"),
+            );
             format!("{vis}union {name}{generics}{where_clause} {body}")
         }
         ItemKind::Function(func) => format_function(&vis, name, func),
@@ -467,12 +429,7 @@ fn render_signature(krate: &Crate, item: &Item) -> String {
             let unsafe_kw = if tr.is_unsafe { "unsafe " } else { "" };
             let auto_kw = if tr.is_auto { "auto " } else { "" };
             let generics = format_generics(&tr.generics);
-            let bounds = format_bound_list(&tr.bounds);
-            let supertraits = if bounds.is_empty() {
-                String::new()
-            } else {
-                format!(": {bounds}")
-            };
+            let supertraits = wrap_non_empty(": ", &format_bound_list(&tr.bounds), "");
             let where_clause = format_where_clause(&tr.generics);
             format!("{vis}{unsafe_kw}{auto_kw}trait {name}{generics}{supertraits}{where_clause}")
         }
@@ -505,17 +462,8 @@ fn render_signature(krate: &Crate, item: &Item) -> String {
             format_type(&alias.ty),
         ),
         ItemKind::Constant(c) => {
-            let rhs = c
-                .const_val
-                .value
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(c.const_val.expr.as_str());
-            if rhs.is_empty() {
-                format!("{vis}const {name}: {};", format_type(&c.ty))
-            } else {
-                format!("{vis}const {name}: {} = {rhs};", format_type(&c.ty))
-            }
+            let rhs = wrap_non_empty(" = ", c.const_val.display(), "");
+            format!("{vis}const {name}: {}{rhs};", format_type(&c.ty))
         }
         ItemKind::Static(st) => {
             let mut_kw = if st.is_mutable { "mut " } else { "" };
@@ -528,24 +476,14 @@ fn render_signature(krate: &Crate, item: &Item) -> String {
             "attr" => format!("#[{name}]"),
             _ => format!("{name}!(...)"),
         },
-        ItemKind::AssocConst(ac) => match ac.value.as_deref() {
-            Some(val) if !val.is_empty() => {
-                format!("const {name}: {} = {val};", format_type(&ac.ty))
-            }
-            Some(_) | None => format!("const {name}: {};", format_type(&ac.ty)),
-        },
+        ItemKind::AssocConst(ac) => {
+            let rhs = wrap_non_empty(" = ", ac.value.as_deref().unwrap_or(""), "");
+            format!("const {name}: {}{rhs};", format_type(&ac.ty))
+        }
         ItemKind::AssocType(at) => {
             let generics_str = format_generics(&at.generics);
-            let b = format_bound_list(&at.bounds);
-            let bound_str = if b.is_empty() {
-                String::new()
-            } else {
-                format!(": {b}")
-            };
-            let eq = match &at.ty {
-                Some(t) => format!(" = {}", format_type(t)),
-                None => String::new(),
-            };
+            let bound_str = wrap_non_empty(": ", &format_bound_list(&at.bounds), "");
+            let eq = opt_suffix(at.ty.as_ref(), " = ", format_type);
             format!("type {name}{generics_str}{bound_str}{eq};")
         }
         ItemKind::ExternCrate(ec) => match &ec.rename {
@@ -563,20 +501,9 @@ fn render_variant_line(krate: &Crate, item: &Item) -> String {
     let ItemKind::Variant(variant) = &item.inner else {
         return name.to_owned();
     };
-    let disc = variant
-        .discriminant
-        .as_ref()
-        .map(|d| {
-            format!(
-                " = {}",
-                if d.value.is_empty() {
-                    &d.expr
-                } else {
-                    &d.value
-                }
-            )
-        })
-        .unwrap_or_default();
+    let disc = opt_suffix(variant.discriminant.as_ref(), " = ", |d| {
+        d.display().to_owned()
+    });
 
     match &variant.kind {
         Lenient::Known(VariantKind::Plain) | Lenient::Unknown => format!("{name}{disc}"),
@@ -590,14 +517,7 @@ fn render_variant_line(krate: &Crate, item: &Item) -> String {
             let parts: Vec<String> = fields
                 .iter()
                 .filter_map(|id| krate.index.get(id))
-                .map(|field| {
-                    let fname = field.name.as_deref().unwrap_or("_");
-                    if let ItemKind::StructField(ty) = &field.inner {
-                        format!("{fname}: {}", format_type(ty))
-                    } else {
-                        fname.to_owned()
-                    }
-                })
+                .map(|field| render_signature(krate, field))
                 .collect();
             let suffix = if *has_stripped_fields { ", .." } else { "" };
             format!("{name} {{ {}{suffix} }}{disc}", parts.join(", "))
@@ -623,49 +543,70 @@ fn format_tuple_fields(krate: &Crate, fields: &[Option<ItemId>]) -> String {
         .join(", ")
 }
 
-fn format_plain_fields(krate: &Crate, fields: &[ItemId], has_stripped_fields: bool) -> String {
-    if fields.is_empty() && !has_stripped_fields {
+fn format_braced_items(krate: &Crate, ids: &[ItemId], stripped_note: Option<&str>) -> String {
+    if ids.is_empty() && stripped_note.is_none() {
         return "{}".to_owned();
     }
     let mut out = String::from("{\n");
-    for field_id in fields {
-        if let Some(field) = krate.index.get(field_id) {
-            let _ = writeln!(out, "    {},", render_signature(krate, field));
+    for id in ids {
+        if let Some(item) = krate.index.get(id) {
+            let _ = writeln!(out, "    {},", render_signature(krate, item));
         }
     }
-    if has_stripped_fields {
-        out.push_str("    /* private fields */\n");
+    if let Some(note) = stripped_note {
+        let _ = writeln!(out, "    {note}");
     }
     out.push('}');
     out
 }
 
-fn format_function(vis: &str, name: &str, func: &Function) -> String {
-    let mut prefix = String::from(vis);
-    if func.header.is_const {
-        prefix.push_str("const ");
+fn opt_suffix<T>(opt: Option<&T>, prefix: &str, fmt: impl FnOnce(&T) -> String) -> String {
+    opt.map_or_else(String::new, |v| format!("{prefix}{}", fmt(v)))
+}
+
+fn wrap_non_empty(prefix: &str, body: &str, suffix: &str) -> String {
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{body}{suffix}")
     }
-    if func.header.is_async {
-        prefix.push_str("async ");
+}
+
+fn format_fn_header(header: &FunctionHeader) -> String {
+    let mut out = String::new();
+    if header.is_const {
+        out.push_str("const ");
     }
-    if func.header.is_unsafe {
-        prefix.push_str("unsafe ");
+    if header.is_async {
+        out.push_str("async ");
     }
-    if let Some(abi) = format_abi(&func.header.abi) {
-        let _ = write!(prefix, "extern \"{abi}\" ");
+    if header.is_unsafe {
+        out.push_str("unsafe ");
     }
-    let mut params: Vec<String> = func.sig.inputs.iter().map(format_fn_param).collect();
-    if func.sig.is_c_variadic {
+    if let Some(abi) = format_abi(&header.abi) {
+        let _ = write!(out, "extern \"{abi}\" ");
+    }
+    out
+}
+
+fn format_fn_sig(sig: &FunctionSignature, fmt_param: impl Fn(&FnParam) -> String) -> String {
+    let mut params: Vec<String> = sig.inputs.iter().map(fmt_param).collect();
+    if sig.is_c_variadic {
         params.push("...".to_owned());
     }
-    let ret = match &func.sig.output {
-        Some(ty) => format!(" -> {}", format_type(ty)),
-        None => String::new(),
-    };
     format!(
-        "{prefix}fn {name}{}({}){ret}{}",
-        format_generics(&func.generics),
+        "({}){}",
         params.join(", "),
+        opt_suffix(sig.output.as_ref(), " -> ", format_type)
+    )
+}
+
+fn format_function(vis: &str, name: &str, func: &Function) -> String {
+    format!(
+        "{vis}{}fn {name}{}{}{}",
+        format_fn_header(&func.header),
+        format_generics(&func.generics),
+        format_fn_sig(&func.sig, format_fn_param),
         format_where_clause(&func.generics),
     )
 }
@@ -677,14 +618,14 @@ fn format_abi(abi: &Lenient<Abi>) -> Option<String> {
     let (base, unwind) = match known {
         Abi::Rust => return None,
         Abi::Other(label) => return Some(label.clone()),
-        Abi::C { unwind } => ("C", *unwind),
-        Abi::Cdecl { unwind } => ("cdecl", *unwind),
-        Abi::Stdcall { unwind } => ("stdcall", *unwind),
-        Abi::Fastcall { unwind } => ("fastcall", *unwind),
-        Abi::Aapcs { unwind } => ("aapcs", *unwind),
-        Abi::Win64 { unwind } => ("win64", *unwind),
-        Abi::SysV64 { unwind } => ("sysv64", *unwind),
-        Abi::System { unwind } => ("system", *unwind),
+        Abi::C(u) => ("C", u.unwind),
+        Abi::Cdecl(u) => ("cdecl", u.unwind),
+        Abi::Stdcall(u) => ("stdcall", u.unwind),
+        Abi::Fastcall(u) => ("fastcall", u.unwind),
+        Abi::Aapcs(u) => ("aapcs", u.unwind),
+        Abi::Win64(u) => ("win64", u.unwind),
+        Abi::SysV64(u) => ("sysv64", u.unwind),
+        Abi::System(u) => ("system", u.unwind),
     };
     Some(if unwind {
         format!("{base}-unwind")
@@ -740,44 +681,34 @@ fn format_generics(generics: &Generics) -> String {
         })
         .map(format_generic_param)
         .collect();
-    if visible.is_empty() {
-        String::new()
-    } else {
-        format!("<{}>", visible.join(", "))
-    }
+    wrap_non_empty("<", &visible.join(", "), ">")
 }
 
 fn format_generic_param(param: &GenericParam) -> String {
     match &param.kind {
         Lenient::Known(GenericParamKind::Lifetime { outlives }) => {
-            if outlives.is_empty() {
-                param.name.clone()
-            } else {
-                format!("{}: {}", param.name, outlives.join(" + "))
-            }
+            format!(
+                "{}{}",
+                param.name,
+                wrap_non_empty(": ", &outlives.join(" + "), "")
+            )
         }
         Lenient::Known(GenericParamKind::Type {
             bounds,
             default,
             is_synthetic: _,
-        }) => {
-            let mut out = param.name.clone();
-            let b = format_bound_list(bounds);
-            if !b.is_empty() {
-                let _ = write!(out, ": {b}");
-            }
-            if let Some(def) = default {
-                let _ = write!(out, " = {}", format_type(def));
-            }
-            out
-        }
-        Lenient::Known(GenericParamKind::Const { ty, default }) => {
-            let mut out = format!("const {}: {}", param.name, format_type(ty));
-            if let Some(def) = default {
-                let _ = write!(out, " = {def}");
-            }
-            out
-        }
+        }) => format!(
+            "{}{}{}",
+            param.name,
+            wrap_non_empty(": ", &format_bound_list(bounds), ""),
+            opt_suffix(default.as_ref(), " = ", format_type),
+        ),
+        Lenient::Known(GenericParamKind::Const { ty, default }) => format!(
+            "const {}: {}{}",
+            param.name,
+            format_type(ty),
+            opt_suffix(default.as_ref(), " = ", Clone::clone),
+        ),
         Lenient::Unknown => param.name.clone(),
     }
 }
@@ -788,11 +719,7 @@ fn format_where_clause(generics: &Generics) -> String {
         .iter()
         .filter_map(format_where_predicate)
         .collect();
-    if preds.is_empty() {
-        String::new()
-    } else {
-        format!("\nwhere\n    {}", preds.join(",\n    "))
-    }
+    wrap_non_empty("\nwhere\n    ", &preds.join(",\n    "), "")
 }
 
 fn format_where_predicate(pred: &Lenient<WherePredicate>) -> Option<String> {
@@ -820,12 +747,8 @@ fn format_where_predicate(pred: &Lenient<WherePredicate>) -> Option<String> {
 }
 
 fn format_hrtb(params: &[GenericParam]) -> String {
-    if params.is_empty() {
-        String::new()
-    } else {
-        let names: Vec<String> = params.iter().map(format_generic_param).collect();
-        format!("for<{}> ", names.join(", "))
-    }
+    let names: Vec<String> = params.iter().map(format_generic_param).collect();
+    wrap_non_empty("for<", &names.join(", "), "> ")
 }
 
 fn format_bound_list(bounds: &[Lenient<GenericBound>]) -> String {
@@ -875,7 +798,7 @@ fn format_bound(bound: &Lenient<GenericBound>) -> Option<String> {
 fn format_term(term: &Lenient<Term>) -> String {
     match term {
         Lenient::Known(Term::Type(ty)) => format_type(ty),
-        Lenient::Known(Term::Constant(c)) => c.value.as_deref().unwrap_or(&c.expr).to_owned(),
+        Lenient::Known(Term::Constant(c)) => c.display().to_owned(),
         Lenient::Unknown => "_".to_owned(),
     }
 }
@@ -894,19 +817,15 @@ fn format_generic_args(args: &Lenient<GenericArgs>) -> String {
             for constraint in constraints {
                 parts.push(format_constraint(constraint));
             }
-            if parts.is_empty() {
-                String::new()
-            } else {
-                format!("<{}>", parts.join(", "))
-            }
+            wrap_non_empty("<", &parts.join(", "), ">")
         }
         Lenient::Known(GenericArgs::Parenthesized { inputs, output }) => {
             let ins: Vec<String> = inputs.iter().map(format_type).collect();
-            let ret = match output {
-                Some(ty) => format!(" -> {}", format_type(ty)),
-                None => String::new(),
-            };
-            format!("({}){ret}", ins.join(", "))
+            format!(
+                "({}){}",
+                ins.join(", "),
+                opt_suffix(output.as_ref(), " -> ", format_type)
+            )
         }
         Lenient::Known(GenericArgs::ReturnTypeNotation) => "(..)".to_owned(),
         Lenient::Unknown => String::new(),
@@ -917,7 +836,7 @@ fn format_generic_arg(arg: &Lenient<GenericArg>) -> String {
     match arg {
         Lenient::Known(GenericArg::Lifetime(lt)) => lt.clone(),
         Lenient::Known(GenericArg::Type(ty)) => format_type(ty),
-        Lenient::Known(GenericArg::Const(c)) => c.value.as_deref().unwrap_or(&c.expr).to_owned(),
+        Lenient::Known(GenericArg::Const(c)) => c.display().to_owned(),
         Lenient::Known(GenericArg::Infer) | Lenient::Unknown => "_".to_owned(),
     }
 }
@@ -963,22 +882,12 @@ fn format_type(ty: &Lenient<Type>) -> String {
             format!("dyn {}", parts.join(" + "))
         }
         Type::Generic(name) | Type::Primitive(name) => name.clone(),
-        Type::FunctionPointer(fp) => {
-            let hrtb = format_hrtb(&fp.generic_params);
-            let unsafe_kw = if fp.header.is_unsafe { "unsafe " } else { "" };
-            let abi = format_abi(&fp.header.abi)
-                .map(|label| format!("extern \"{label}\" "))
-                .unwrap_or_default();
-            let mut ins: Vec<String> = fp.sig.inputs.iter().map(|p| format_type(&p.ty)).collect();
-            if fp.sig.is_c_variadic {
-                ins.push("...".to_owned());
-            }
-            let ret = match &fp.sig.output {
-                Some(out) => format!(" -> {}", format_type(out)),
-                None => String::new(),
-            };
-            format!("{hrtb}{unsafe_kw}{abi}fn({}){ret}", ins.join(", "))
-        }
+        Type::FunctionPointer(fp) => format!(
+            "{}{}fn{}",
+            format_hrtb(&fp.generic_params),
+            format_fn_header(&fp.header),
+            format_fn_sig(&fp.sig, |p| format_type(&p.ty)),
+        ),
         Type::Tuple(elems) => {
             if elems.len() == 1 {
                 format!("({},)", format_type(&elems[0]))

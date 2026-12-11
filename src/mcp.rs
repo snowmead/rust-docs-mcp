@@ -1,13 +1,12 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
+use crate::cache::{CacheError, DocsCache};
+use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, DomainError, ItemPath, VersionSpec};
-use crate::query::IncludeSection;
-use crate::service::{DocsService, GetItemRequest};
+use crate::query::{self, IncludeSection, QueryError};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{
-    CallToolResult, ContentBlock, ErrorData, Implementation, ServerCapabilities, ServerConfig,
-};
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -28,77 +27,60 @@ pub enum McpError {
     Join(#[from] tokio::task::JoinError),
 }
 
+/// Errors produced while executing a documentation tool call.
+#[derive(Debug, Error)]
+pub enum ToolError {
+    /// Invalid caller input (crate name, version spec, or item path).
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+    /// Version resolution or docs.rs fetch failed.
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    /// Disk or memory cache failure.
+    #[error(transparent)]
+    Cache(#[from] CacheError),
+    /// Item lookup failed inside the parsed crate.
+    #[error(transparent)]
+    Query(#[from] QueryError),
+}
+
 /// Wire parameters for the `get_item` tool (shared by MCP and CLI `call`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct GetItemParams {
     /// Crate name on crates.io (for example `"serde"`).
     #[serde(rename = "crate")]
-    #[schemars(description = "Crate name on crates.io, for example \"serde\".")]
     pub crate_name: String,
-    /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"`.
-    #[serde(default)]
-    #[schemars(
-        description = "Exact semver (\"1.0.219\"), semver requirement (\"^1.0\"), or \"latest\" (default: \"latest\")."
-    )]
+    /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`).
     pub version: Option<String>,
     /// Rust item path (for example `"serde::de::Deserialize"` or `"de::Deserialize"`).
-    #[schemars(
-        description = "Rust item path, for example \"serde::de::Deserialize\" or \"de::Deserialize\"."
-    )]
     pub path: String,
-    /// Sections to include (`signature`, `docs`, `methods`). Defaults to all three.
-    #[serde(default)]
-    #[schemars(
-        description = "Sections to include: \"signature\", \"docs\", \"methods\" (defaults to all three)."
-    )]
+    /// Sections to include (`"signature"`, `"docs"`, `"methods"`). Defaults to all three.
     pub include: Option<Vec<IncludeSection>>,
-}
-
-impl TryFrom<GetItemParams> for GetItemRequest {
-    type Error = DomainError;
-
-    fn try_from(params: GetItemParams) -> Result<Self, Self::Error> {
-        let crate_name: CrateName = params.crate_name.parse()?;
-        let version: VersionSpec = match params.version.as_deref() {
-            Some(raw) => raw.parse()?,
-            None => VersionSpec::Latest,
-        };
-        let path: ItemPath = params.path.parse()?;
-        let include = params
-            .include
-            .unwrap_or_else(|| IncludeSection::default_set().to_vec());
-        Ok(Self {
-            crate_name,
-            version,
-            path,
-            include,
-        })
-    }
 }
 
 /// MCP `ServerHandler` exposing the `rust-docs-mcp` tools.
 #[derive(Clone)]
 pub struct McpServer {
-    service: Arc<DocsService>,
+    cache: Arc<DocsCache>,
+    source: DocsRsClient,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl McpServer {
-    /// Creates an MCP server wrapping `service`.
-    pub fn new(service: Arc<DocsService>) -> Self {
+    /// Creates an MCP server backed by `cache` and `source`.
+    pub fn new(cache: DocsCache, source: DocsRsClient) -> Self {
         Self {
-            service,
+            cache: Arc::new(cache),
+            source,
             tool_router: Self::tool_router(),
         }
     }
 
-    /// Looks up a Rust item by path and returns compact Markdown documentation.
+    /// Look up a Rust item by its path in a crates.io crate and return compact Markdown with signature, docs, and methods.
     #[tool(
-        name = "get_item",
         title = "Get Rust Item Documentation",
-        description = "Look up a Rust item by its path in a crates.io crate and return compact Markdown with signature, docs, and methods.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -109,22 +91,52 @@ impl McpServer {
     pub async fn get_item(
         &self,
         Parameters(params): Parameters<GetItemParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let request = match GetItemRequest::try_from(params) {
-            Ok(req) => req,
-            Err(err) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(
-                    err.to_string(),
-                )]));
-            }
-        };
+    ) -> Result<String, String> {
+        self.lookup_item(params)
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
 
-        match self.service.get_item(request).await {
-            Ok(markdown) => Ok(CallToolResult::success(vec![ContentBlock::text(markdown)])),
-            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(
-                err.to_string(),
-            )])),
-        }
+impl McpServer {
+    /// Executes `get_item` returning a typed [`ToolError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError`] if input validation, version resolution, fetching,
+    /// caching, parsing, or item lookup fails.
+    pub async fn lookup_item(&self, params: GetItemParams) -> Result<String, ToolError> {
+        let crate_name: CrateName = params.crate_name.parse()?;
+        let version: VersionSpec = match params.version.as_deref() {
+            Some(raw) => raw.parse()?,
+            None => VersionSpec::Latest,
+        };
+        let path: ItemPath = params.path.parse()?;
+        let resolved_version = self.source.resolve_version(&crate_name, &version).await?;
+
+        let krate = self
+            .cache
+            .get_or_load(&crate_name, &resolved_version, || async {
+                self.source
+                    .fetch_rustdoc_json(&crate_name, &resolved_version)
+                    .await
+                    .map_err(ToolError::from)
+            })
+            .await?;
+
+        let resolved_item = query::resolve_item(&krate, &crate_name, &resolved_version, &path)?;
+        let default_sections = IncludeSection::default_set();
+        let sections: &[IncludeSection] = match params.include.as_deref() {
+            Some(list) if !list.is_empty() => list,
+            Some(_) | None => &default_sections,
+        };
+        Ok(query::render_item(
+            &krate,
+            &crate_name,
+            &resolved_version,
+            &resolved_item,
+            sections,
+        ))
     }
 }
 
@@ -144,8 +156,7 @@ impl ServerHandler for McpServer {
 /// # Errors
 ///
 /// Returns [`McpError`] if transport startup or the server task fails.
-pub async fn serve_stdio(service: Arc<DocsService>) -> Result<(), McpError> {
-    let server = McpServer::new(service);
+pub async fn serve_stdio(server: McpServer) -> Result<(), McpError> {
     let running = server
         .serve(rmcp::transport::stdio())
         .await

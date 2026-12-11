@@ -3,6 +3,7 @@
 use rust_docs_mcp::cache::{CacheError, DocsCache, write_atomic};
 use rust_docs_mcp::domain::{CrateName, CrateVersion};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -83,7 +84,7 @@ fn write_atomic_never_exposes_partial_contents_or_leaks_temp_files() {
 #[tokio::test]
 async fn per_crate_lock_deduplicates_concurrent_fetches_and_persists_to_disk() {
     let dir = TestDir::new("dedup");
-    let cache = Arc::new(DocsCache::with_capacity(dir.path.clone(), 1));
+    let cache = Arc::new(DocsCache::new(dir.path.clone(), NonZeroUsize::MIN));
     let name: CrateName = "itoa".parse().unwrap();
     let version = CrateVersion::new("1.0.19".parse().unwrap());
     let fetch_count = Arc::new(AtomicUsize::new(0));

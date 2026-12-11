@@ -74,49 +74,27 @@ impl FromStr for CrateName {
     type Err = DomainError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let err = |reason| DomainError::InvalidCrateName {
+            input: raw.to_owned(),
+            reason,
+        };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(DomainError::InvalidCrateName {
-                input: raw.to_owned(),
-                reason: "must not be empty",
-            });
+            return Err(err("must not be empty"));
         }
         if trimmed.len() > MAX_CRATE_NAME_LEN {
-            return Err(DomainError::InvalidCrateName {
-                input: raw.to_owned(),
-                reason: "must be at most 64 characters",
-            });
+            return Err(err("must be at most 64 characters"));
         }
         let mut chars = trimmed.chars();
         if !chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
-            return Err(DomainError::InvalidCrateName {
-                input: raw.to_owned(),
-                reason: "must start with an ASCII letter",
-            });
+            return Err(err("must start with an ASCII letter"));
         }
         if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
-            return Err(DomainError::InvalidCrateName {
-                input: raw.to_owned(),
-                reason: "may contain only ASCII letters, digits, `-`, or `_`",
-            });
+            return Err(err("may contain only ASCII letters, digits, `-`, or `_`"));
         }
         Ok(Self {
             value: trimmed.to_owned(),
         })
-    }
-}
-
-impl TryFrom<String> for CrateName {
-    type Error = DomainError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
-    }
-}
-
-impl AsRef<str> for CrateName {
-    fn as_ref(&self) -> &str {
-        self.as_str()
     }
 }
 
@@ -179,23 +157,6 @@ impl CrateVersion {
     pub fn new(version: Version) -> Self {
         Self { value: version }
     }
-
-    /// Returns the underlying [`Version`].
-    pub fn as_semver(&self) -> &Version {
-        &self.value
-    }
-}
-
-impl From<Version> for CrateVersion {
-    fn from(version: Version) -> Self {
-        Self { value: version }
-    }
-}
-
-impl AsRef<Version> for CrateVersion {
-    fn as_ref(&self) -> &Version {
-        &self.value
-    }
 }
 
 impl fmt::Display for CrateVersion {
@@ -207,16 +168,10 @@ impl fmt::Display for CrateVersion {
 /// A validated `::`-separated Rust item path (for example `serde::de::Deserialize`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ItemPath {
-    raw: String,
     segments: Vec<String>,
 }
 
 impl ItemPath {
-    /// Returns the normalized path text without a leading `::`.
-    pub fn as_str(&self) -> &str {
-        &self.raw
-    }
-
     /// Returns the non-empty path segments.
     pub fn segments(&self) -> &[String] {
         &self.segments
@@ -242,24 +197,13 @@ impl FromStr for ItemPath {
                 reason: "contains an empty path segment",
             });
         }
-        Ok(Self {
-            raw: stripped.to_owned(),
-            segments,
-        })
-    }
-}
-
-impl TryFrom<String> for ItemPath {
-    type Error = DomainError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
+        Ok(Self { segments })
     }
 }
 
 impl fmt::Display for ItemPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.raw)
+        f.write_str(&self.segments.join("::"))
     }
 }
 
@@ -312,7 +256,7 @@ mod tests {
     #[test]
     fn item_path_validation() {
         let p: ItemPath = "::serde::de::Deserialize".parse().unwrap();
-        assert_eq!(p.as_str(), "serde::de::Deserialize");
+        assert_eq!(p.to_string(), "serde::de::Deserialize");
         assert_eq!(p.segments(), ["serde", "de", "Deserialize"]);
 
         for bad in ["", "::", "serde::::Deserialize", "serde::"] {

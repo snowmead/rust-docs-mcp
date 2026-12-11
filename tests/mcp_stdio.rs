@@ -1,18 +1,17 @@
 //! End-to-end stdio MCP server and CLI `call` tests against offline fixtures,
 //! plus `#[ignore]` live docs.rs checks.
 
-use rust_docs_mcp::cache::{DocsCache, write_atomic};
+use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::docs_rs::{DocsRsClient, SourceError};
-use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
+use rust_docs_mcp::domain::{CrateName, CrateVersion};
+use rust_docs_mcp::mcp::{GetItemParams, McpServer, ToolError};
 use rust_docs_mcp::query::IncludeSection;
 use rust_docs_mcp::rustdoc;
-use rust_docs_mcp::service::{DocsService, GetItemRequest, ServiceError};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
@@ -41,7 +40,7 @@ impl Drop for TestDir {
 }
 
 fn seed_semver_fixture(cache_root: &Path) {
-    let cache = DocsCache::new(cache_root.to_path_buf());
+    let cache = DocsCache::new(cache_root.to_path_buf(), DEFAULT_LRU_CAPACITY);
     let name: CrateName = "semver".parse().unwrap();
     let version = CrateVersion::new("1.0.28".parse().unwrap());
     let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
@@ -233,15 +232,17 @@ fn cli_call_get_item_works_offline_on_fixture() {
 #[ignore = "requires network access to crates.io and docs.rs"]
 async fn live_docs_rs_get_item_serde_deserialize() {
     let cache_dir = TestDir::new("live");
-    let source = Arc::new(DocsRsClient::new().unwrap());
-    let service = DocsService::new(DocsCache::new(cache_dir.path.clone()), source);
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path.clone(), DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new().unwrap(),
+    );
 
-    let md = service
-        .get_item(GetItemRequest {
-            crate_name: "serde".parse().unwrap(),
-            version: VersionSpec::Latest,
-            path: "serde::de::Deserialize".parse().unwrap(),
-            include: IncludeSection::default_set().to_vec(),
+    let md = server
+        .lookup_item(GetItemParams {
+            crate_name: "serde".to_owned(),
+            version: None,
+            path: "serde::de::Deserialize".to_owned(),
+            include: None,
         })
         .await
         .unwrap();
@@ -251,18 +252,18 @@ async fn live_docs_rs_get_item_serde_deserialize() {
     assert!(md.contains("fn deserialize"));
 
     // Pre-2025-05-23 release should return a clear DocsRsUnavailable error.
-    let err = service
-        .get_item(GetItemRequest {
-            crate_name: "serde".parse().unwrap(),
-            version: "1.0.200".parse().unwrap(),
-            path: "serde::de::Deserialize".parse().unwrap(),
-            include: vec![IncludeSection::Signature],
+    let err = server
+        .lookup_item(GetItemParams {
+            crate_name: "serde".to_owned(),
+            version: Some("1.0.200".to_owned()),
+            path: "serde::de::Deserialize".to_owned(),
+            include: Some(vec![IncludeSection::Signature]),
         })
         .await
         .unwrap_err();
     assert!(matches!(
         err,
-        ServiceError::Source(SourceError::DocsRsUnavailable {
+        ToolError::Source(SourceError::DocsRsUnavailable {
             crate_name: _,
             version: _,
         })

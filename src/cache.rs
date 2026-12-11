@@ -8,20 +8,20 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::Write as _;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::sync::Mutex;
 
 /// Default number of parsed crates kept hot in memory.
-const DEFAULT_LRU_CAPACITY: usize = 8;
+pub const DEFAULT_LRU_CAPACITY: NonZeroUsize =
+    NonZeroUsize::new(8).expect("default LRU capacity is non-zero");
 
 /// Subdirectory version under the application cache root, kept distinct from
 /// pre-1.0 `cache/` directories.
 const CACHE_SCHEMA_DIR: &str = "v1";
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors produced by cache operations.
 #[derive(Debug, Error)]
@@ -73,14 +73,14 @@ struct LruEntry {
 }
 
 struct LruCache {
-    capacity: usize,
+    capacity: NonZeroUsize,
     entries: VecDeque<LruEntry>,
 }
 
 impl LruCache {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: NonZeroUsize) -> Self {
         Self {
-            capacity: capacity.max(1),
+            capacity,
             entries: VecDeque::new(),
         }
     }
@@ -96,7 +96,7 @@ impl LruCache {
     fn insert(&mut self, key: CacheKey, krate: Arc<Crate>) {
         if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
             self.entries.remove(pos);
-        } else if self.entries.len() >= self.capacity {
+        } else if self.entries.len() >= self.capacity.get() {
             self.entries.pop_front();
         }
         self.entries.push_back(LruEntry { key, krate });
@@ -111,13 +111,8 @@ pub struct DocsCache {
 }
 
 impl DocsCache {
-    /// Creates a cache rooted at `root` with the default in-memory LRU capacity.
-    pub fn new(root: PathBuf) -> Self {
-        Self::with_capacity(root, DEFAULT_LRU_CAPACITY)
-    }
-
-    /// Creates a cache rooted at `root` with an explicit in-memory LRU capacity.
-    pub fn with_capacity(root: PathBuf, lru_capacity: usize) -> Self {
+    /// Creates a cache rooted at `root` with the given in-memory LRU capacity.
+    pub fn new(root: PathBuf, lru_capacity: NonZeroUsize) -> Self {
         Self {
             root,
             lru: Mutex::new(LruCache::new(lru_capacity)),
@@ -168,27 +163,24 @@ impl DocsCache {
         }
 
         let json_path = self.crate_json_path(name, version);
-        if let Some(parsed) = read_cached_crate(json_path.clone()).await? {
-            let krate = Arc::new(parsed);
-            self.lru.lock().await.insert(key, Arc::clone(&krate));
-            return Ok(krate);
-        }
-
-        let lock_path = self
-            .root
-            .join("locks")
-            .join(format!("{}-{}.lock", name.as_str(), version));
-        let _file_lock = acquire_file_lock(lock_path).await?;
-
-        // Another process may have populated the cache while we waited for the lock.
-        if let Some(parsed) = read_cached_crate(json_path.clone()).await? {
-            let krate = Arc::new(parsed);
-            self.lru.lock().await.insert(key, Arc::clone(&krate));
-            return Ok(krate);
-        }
-
-        let raw_bytes = fetch().await?;
-        let parsed = decode_parse_and_store(json_path, raw_bytes).await?;
+        let parsed = match read_cached_crate(json_path.clone()).await? {
+            Some(parsed) => parsed,
+            None => {
+                let lock_path =
+                    self.root
+                        .join("locks")
+                        .join(format!("{}-{}.lock", name.as_str(), version));
+                let _file_lock = acquire_file_lock(lock_path).await?;
+                // Another process may have populated the cache while we waited for the lock.
+                match read_cached_crate(json_path.clone()).await? {
+                    Some(parsed) => parsed,
+                    None => {
+                        let raw_bytes = fetch().await?;
+                        decode_parse_and_store(json_path, raw_bytes).await?
+                    }
+                }
+            }
+        };
         let krate = Arc::new(parsed);
         self.lru.lock().await.insert(key, Arc::clone(&krate));
         Ok(krate)
@@ -212,59 +204,20 @@ impl DocsCache {
 /// or renaming fails.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CacheError> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|source| CacheError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
+    fs::create_dir_all(parent).map_err(io_err(parent))?;
 
-    let file_name = dest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
-    let pid = std::process::id();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
-
-    let mut cleanup = TempFileCleanup {
-        path: Some(tmp_path.clone()),
-    };
-
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|source| CacheError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
-        file.write_all(bytes).map_err(|source| CacheError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| CacheError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    }
-
-    fs::rename(&tmp_path, dest).map_err(|source| CacheError::Io {
-        path: dest.to_path_buf(),
-        source,
-    })?;
-    cleanup.path = None;
+    let mut tmp = NamedTempFile::new_in(parent).map_err(io_err(parent))?;
+    let tmp_path = tmp.path().to_path_buf();
+    tmp.write_all(bytes).map_err(io_err(&tmp_path))?;
+    tmp.as_file().sync_all().map_err(io_err(&tmp_path))?;
+    tmp.persist(dest).map_err(|err| io_err(dest)(err.error))?;
     Ok(())
 }
 
-struct TempFileCleanup {
-    path: Option<PathBuf>,
-}
-
-impl Drop for TempFileCleanup {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
+fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
+    move |source| CacheError::Io {
+        path: path.to_path_buf(),
+        source,
     }
 }
 
@@ -274,7 +227,7 @@ async fn read_cached_crate(path: PathBuf) -> Result<Option<Crate>, CacheError> {
             .map(Some)
             .map_err(CacheError::from),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(CacheError::Io { path, source }),
+        Err(source) => Err(io_err(&path)(source)),
     })
     .await?
 }
@@ -282,10 +235,7 @@ async fn read_cached_crate(path: PathBuf) -> Result<Option<Crate>, CacheError> {
 async fn acquire_file_lock(path: PathBuf) -> Result<File, CacheError> {
     tokio::task::spawn_blocking(move || {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| CacheError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
+            fs::create_dir_all(parent).map_err(io_err(parent))?;
         }
         let file = OpenOptions::new()
             .read(true)
@@ -293,12 +243,8 @@ async fn acquire_file_lock(path: PathBuf) -> Result<File, CacheError> {
             .create(true)
             .truncate(false)
             .open(&path)
-            .map_err(|source| CacheError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        file.lock()
-            .map_err(|source| CacheError::Io { path, source })?;
+            .map_err(io_err(&path))?;
+        file.lock().map_err(io_err(&path))?;
         Ok(file)
     })
     .await?

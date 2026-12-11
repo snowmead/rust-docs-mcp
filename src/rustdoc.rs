@@ -7,6 +7,7 @@
 use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
@@ -42,13 +43,6 @@ pub struct ItemId {
     raw: u32,
 }
 
-impl ItemId {
-    /// Returns the numeric rustdoc identifier.
-    pub fn as_u32(self) -> u32 {
-        self.raw
-    }
-}
-
 /// Wrapper that absorbs unrecognized future rustdoc enum variants as [`Lenient::Unknown`].
 #[derive(Debug, Clone, Default)]
 pub(crate) enum Lenient<T> {
@@ -77,9 +71,6 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lenient<T> {
 pub struct Crate {
     /// Identifier of the root module item.
     pub root: ItemId,
-    /// Optional crate version reported by rustdoc.
-    #[serde(default)]
-    pub crate_version: Option<String>,
     /// Rustdoc JSON format version.
     #[serde(default)]
     pub format_version: u32,
@@ -106,13 +97,11 @@ pub struct Item {
     /// Identifier of this item.
     pub id: ItemId,
     /// Item name (`None` for impls and `use` imports).
-    #[serde(default)]
     pub name: Option<String>,
     /// Visibility modifier.
     #[serde(default)]
     pub(crate) visibility: Lenient<Visibility>,
     /// Rendered Markdown doc comments.
-    #[serde(default)]
     pub docs: Option<String>,
     /// Kind-specific payload.
     pub(crate) inner: ItemKind,
@@ -186,6 +175,35 @@ pub(crate) enum ItemKind {
     Unknown { tag: String },
 }
 
+impl ItemKind {
+    pub(crate) fn impls(&self) -> &[ItemId] {
+        match self {
+            Self::Struct(st) => &st.impls,
+            Self::Enum(en) => &en.impls,
+            Self::Union(un) => &un.impls,
+            Self::Primitive(prim) => &prim.impls,
+            Self::Module(_)
+            | Self::Use(_)
+            | Self::StructField(_)
+            | Self::Variant(_)
+            | Self::Function(_)
+            | Self::Trait(_)
+            | Self::TraitAlias(_)
+            | Self::Impl(_)
+            | Self::TypeAlias(_)
+            | Self::Constant(_)
+            | Self::Static(_)
+            | Self::Macro(_)
+            | Self::ProcMacro(_)
+            | Self::AssocConst(_)
+            | Self::AssocType(_)
+            | Self::ExternCrate(_)
+            | Self::ExternType
+            | Self::Unknown { tag: _ } => &[],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Module {
@@ -235,14 +253,7 @@ pub(crate) struct Enum {
 #[serde(default)]
 pub(crate) struct Variant {
     pub kind: Lenient<VariantKind>,
-    pub discriminant: Option<Discriminant>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub(crate) struct Discriminant {
-    pub expr: String,
-    pub value: String,
+    pub discriminant: Option<Constant>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -298,41 +309,23 @@ pub(crate) struct FunctionHeader {
     pub abi: Lenient<Abi>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct AbiUnwind {
+    pub unwind: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) enum Abi {
     Rust,
-    C {
-        #[serde(default)]
-        unwind: bool,
-    },
-    Cdecl {
-        #[serde(default)]
-        unwind: bool,
-    },
-    Stdcall {
-        #[serde(default)]
-        unwind: bool,
-    },
-    Fastcall {
-        #[serde(default)]
-        unwind: bool,
-    },
-    Aapcs {
-        #[serde(default)]
-        unwind: bool,
-    },
-    Win64 {
-        #[serde(default)]
-        unwind: bool,
-    },
-    SysV64 {
-        #[serde(default)]
-        unwind: bool,
-    },
-    System {
-        #[serde(default)]
-        unwind: bool,
-    },
+    C(AbiUnwind),
+    Cdecl(AbiUnwind),
+    Stdcall(AbiUnwind),
+    Fastcall(AbiUnwind),
+    Aapcs(AbiUnwind),
+    Win64(AbiUnwind),
+    SysV64(AbiUnwind),
+    System(AbiUnwind),
     Other(String),
 }
 
@@ -381,6 +374,15 @@ pub(crate) struct TypeAlias {
 pub(crate) struct Constant {
     pub expr: String,
     pub value: Option<String>,
+}
+
+impl Constant {
+    pub(crate) fn display(&self) -> &str {
+        self.value
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.expr)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -462,7 +464,6 @@ pub(crate) enum GenericParamKind {
     Type {
         #[serde(default)]
         bounds: Vec<Lenient<GenericBound>>,
-        #[serde(default)]
         default: Option<Lenient<Type>>,
         #[serde(default)]
         is_synthetic: bool,
@@ -470,7 +471,6 @@ pub(crate) enum GenericParamKind {
     Const {
         #[serde(rename = "type")]
         ty: Lenient<Type>,
-        #[serde(default)]
         default: Option<String>,
     },
 }
@@ -555,7 +555,6 @@ pub(crate) enum GenericArgs {
     Parenthesized {
         #[serde(default)]
         inputs: Vec<Lenient<Type>>,
-        #[serde(default)]
         output: Option<Lenient<Type>>,
     },
     ReturnTypeNotation,
@@ -637,7 +636,6 @@ pub(crate) enum Type {
         ty: Box<Lenient<Type>>,
     },
     BorrowedRef {
-        #[serde(default)]
         lifetime: Option<String>,
         #[serde(default)]
         is_mutable: bool,
@@ -646,28 +644,27 @@ pub(crate) enum Type {
     },
     QualifiedPath {
         name: String,
-        #[serde(default)]
         args: Option<Box<Lenient<GenericArgs>>>,
         self_type: Box<Lenient<Type>>,
-        #[serde(rename = "trait", default)]
+        #[serde(rename = "trait")]
         trait_path: Option<Path>,
     },
 }
 
-/// Decompresses zstd bytes if compressed, or validates and clones raw JSON bytes.
+/// Decompresses zstd bytes if compressed, or borrows raw JSON bytes unchanged.
 ///
 /// # Errors
 ///
 /// Returns [`RustdocError::Decompress`] if zstd decoding fails or
 /// [`RustdocError::TooLarge`] if the decoded payload exceeds 512 MiB.
-pub fn decode_bytes(raw: &[u8]) -> Result<Vec<u8>, RustdocError> {
+pub fn decode_bytes(raw: &[u8]) -> Result<Cow<'_, [u8]>, RustdocError> {
     if !raw.starts_with(&ZSTD_MAGIC) {
         if raw.len() as u64 > MAX_JSON_BYTES {
             return Err(RustdocError::TooLarge {
                 limit_bytes: MAX_JSON_BYTES,
             });
         }
-        return Ok(raw.to_vec());
+        return Ok(Cow::Borrowed(raw));
     }
     let decoder =
         StreamingDecoder::new(raw).map_err(|err| RustdocError::Decompress(err.to_string()))?;
@@ -681,7 +678,7 @@ pub fn decode_bytes(raw: &[u8]) -> Result<Vec<u8>, RustdocError> {
             limit_bytes: MAX_JSON_BYTES,
         });
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 /// Parses rustdoc JSON from either plain JSON or zstd-compressed bytes.
@@ -690,12 +687,8 @@ pub fn decode_bytes(raw: &[u8]) -> Result<Vec<u8>, RustdocError> {
 ///
 /// Returns [`RustdocError`] if decompression or JSON deserialization fails.
 pub fn parse_bytes(raw: &[u8]) -> Result<Crate, RustdocError> {
-    if raw.starts_with(&ZSTD_MAGIC) {
-        let json = decode_bytes(raw)?;
-        Ok(serde_json::from_slice(&json)?)
-    } else {
-        Ok(serde_json::from_slice(raw)?)
-    }
+    let json = decode_bytes(raw)?;
+    Ok(serde_json::from_slice(&json)?)
 }
 
 impl<'de> Deserialize<'de> for FnParam {
