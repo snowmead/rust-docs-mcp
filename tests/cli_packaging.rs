@@ -521,8 +521,13 @@ fn install_sh_rewrites_allow_list_verifies_checksum_and_supports_dry_run() {
             "new tool `{new}` should appear exactly once"
         );
     }
+    let non_rdm: Vec<&str> = allow
+        .iter()
+        .copied()
+        .filter(|entry| !entry.starts_with("mcp__rust-docs__"))
+        .collect();
     assert_eq!(
-        &allow[..3],
+        non_rdm,
         &["Read", "Bash(cargo test)", "mcp__other__inspect"],
         "unrelated entries must be kept in order"
     );
@@ -642,4 +647,101 @@ fn install_sh_checksum_lookup_avoids_interval_regex() {
     assert_eq!(lookup("short-asset"), "");
     assert_eq!(lookup("long-asset"), "");
     assert_eq!(lookup("bad-hex-asset"), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_migrates_only_existing_allow_list_entries() {
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let release_dir = tmp.path().join("release");
+    let install_dir = tmp.path().join("bin");
+    fs::create_dir_all(&release_dir).unwrap();
+
+    let payload = b"#!/bin/sh\necho rust-docs-mcp-fixture\n";
+    let sum = sha256_hex(payload);
+    fs::write(release_dir.join(asset), payload).unwrap();
+    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    let release_url = format!("file://{}", release_dir.display());
+
+    // 1. No prior rust-docs entries: leave settings untouched and print suggested list.
+    let no_prior = tmp.path().join("no-prior.json");
+    let no_prior_raw = r#"{"permissions":{"allow":["Read","Bash(cargo test)"]}}"#;
+    fs::write(&no_prior, no_prior_raw).unwrap();
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .args(["--install-dir"])
+        .arg(&install_dir)
+        .args(["--claude-settings"])
+        .arg(&no_prior)
+        .args(["--release-url", &release_url])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Suggested Claude Code permissions.allow"), "stdout:\n{stdout}");
+    assert_eq!(fs::read_to_string(&no_prior).unwrap(), no_prior_raw);
+
+    // 2. Single old entry maps to single new entry; never adds remove_crate or unrelated tools.
+    let single = tmp.path().join("single.json");
+    fs::write(
+        &single,
+        r#"{"permissions":{"allow":["Read","mcp__rust-docs__get_item_docs"]}}"#,
+    )
+    .unwrap();
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .args(["--install-dir"])
+        .arg(&install_dir)
+        .args(["--claude-settings"])
+        .arg(&single)
+        .args(["--release-url", &release_url])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let updated: Value = serde_json::from_str(&fs::read_to_string(&single).unwrap()).unwrap();
+    assert_eq!(
+        updated["permissions"]["allow"],
+        json!(["Read", "mcp__rust-docs__get_item"])
+    );
+
+    // 3. Old entries without remove_crate never add remove_crate.
+    let no_remove = tmp.path().join("no-remove.json");
+    let old_without_remove: Vec<&str> = OLD_TOOLS
+        .iter()
+        .copied()
+        .filter(|t| *t != "mcp__rust-docs__remove_crate")
+        .collect();
+    fs::write(
+        &no_remove,
+        serde_json::to_string_pretty(&json!({"permissions": {"allow": old_without_remove}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .args(["--install-dir"])
+        .arg(&install_dir)
+        .args(["--claude-settings"])
+        .arg(&no_remove)
+        .args(["--release-url", &release_url])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let updated: Value = serde_json::from_str(&fs::read_to_string(&no_remove).unwrap()).unwrap();
+    let allow: Vec<&str> = updated["permissions"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!allow.contains(&"mcp__rust-docs__remove_crate"));
+    assert!(allow.contains(&"mcp__rust-docs__get_item"));
+    assert!(allow.contains(&"mcp__rust-docs__crate_overview"));
+    assert!(allow.contains(&"mcp__rust-docs__cache_status"));
+    assert!(allow.contains(&"mcp__rust-docs__search_items"));
+    assert!(allow.contains(&"mcp__rust-docs__cache_crate"));
 }

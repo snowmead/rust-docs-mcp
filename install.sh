@@ -5,7 +5,6 @@ REPO_SLUG="snowmead/rust-docs-mcp"
 REPO_URL="https://github.com/${REPO_SLUG}.git"
 INSTALL_DIR="${HOME}/.local/bin"
 CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
-CLAUDE_SETTINGS_EXPLICIT=0
 RELEASE_URL="${RUST_DOCS_MCP_RELEASE_URL:-}"
 VERSION="latest"
 DRY_RUN=0
@@ -215,20 +214,32 @@ fallback_cargo_install() {
     info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (via cargo install --git fallback)"
 }
 
+print_suggested_allow_list() {
+    cat <<'EOF'
+[INFO] Suggested Claude Code permissions.allow entries (add manually if desired):
+  "mcp__rust-docs__search_items",
+  "mcp__rust-docs__get_item",
+  "mcp__rust-docs__crate_overview",
+  "mcp__rust-docs__cache_status",
+  "mcp__rust-docs__cache_crate"
+  (optional, destructive: "mcp__rust-docs__remove_crate")
+EOF
+}
+
 rewrite_claude_allow_list() {
     local settings_path="$1"
     local parent_dir
     parent_dir="$(dirname "${settings_path}")"
 
     if [[ ! -f "${settings_path}" ]]; then
-        if [[ "${CLAUDE_SETTINGS_EXPLICIT}" -eq 0 && ! -d "${parent_dir}" ]]; then
-            info "Claude Code settings not found at ${settings_path}; skipping allow-list update"
-            return 0
-        fi
+        info "Claude Code settings not found at ${settings_path}; skipping allow-list migration"
+        print_suggested_allow_list
+        return 0
     fi
 
     if command_exists python3; then
-        python3 - "${settings_path}" "${DRY_RUN}" <<'PY'
+        local rc=0
+        python3 - "${settings_path}" "${DRY_RUN}" <<'PY' || rc=$?
 import json
 import os
 import sys
@@ -237,42 +248,29 @@ import tempfile
 settings_path = sys.argv[1]
 dry_run = sys.argv[2] == "1"
 
-OLD_TOOLS = {
-    "mcp__rust-docs__cache_crate",
-    "mcp__rust-docs__remove_crate",
-    "mcp__rust-docs__list_cached_crates",
-    "mcp__rust-docs__list_crate_versions",
-    "mcp__rust-docs__get_crates_metadata",
-    "mcp__rust-docs__cache_operations",
-    "mcp__rust-docs__list_crate_items",
-    "mcp__rust-docs__search_items",
-    "mcp__rust-docs__search_items_preview",
-    "mcp__rust-docs__get_item_details",
-    "mcp__rust-docs__get_item_docs",
-    "mcp__rust-docs__get_item_source",
-    "mcp__rust-docs__get_dependencies",
-    "mcp__rust-docs__structure",
-    "mcp__rust-docs__search_items_fuzzy",
+TOOL_MAP = {
+    "mcp__rust-docs__cache_crate": "mcp__rust-docs__cache_crate",
+    "mcp__rust-docs__remove_crate": "mcp__rust-docs__remove_crate",
+    "mcp__rust-docs__list_cached_crates": "mcp__rust-docs__cache_status",
+    "mcp__rust-docs__list_crate_versions": "mcp__rust-docs__cache_status",
+    "mcp__rust-docs__get_crates_metadata": "mcp__rust-docs__cache_status",
+    "mcp__rust-docs__cache_operations": "mcp__rust-docs__cache_status",
+    "mcp__rust-docs__list_crate_items": "mcp__rust-docs__crate_overview",
+    "mcp__rust-docs__search_items": "mcp__rust-docs__search_items",
+    "mcp__rust-docs__search_items_preview": "mcp__rust-docs__search_items",
+    "mcp__rust-docs__search_items_fuzzy": "mcp__rust-docs__search_items",
+    "mcp__rust-docs__get_item_details": "mcp__rust-docs__get_item",
+    "mcp__rust-docs__get_item_docs": "mcp__rust-docs__get_item",
+    "mcp__rust-docs__get_item_source": "mcp__rust-docs__get_item",
+    "mcp__rust-docs__get_dependencies": "mcp__rust-docs__crate_overview",
+    "mcp__rust-docs__structure": "mcp__rust-docs__crate_overview",
 }
 
-NEW_TOOLS = [
-    "mcp__rust-docs__search_items",
-    "mcp__rust-docs__get_item",
-    "mcp__rust-docs__crate_overview",
-    "mcp__rust-docs__cache_status",
-    "mcp__rust-docs__cache_crate",
-    "mcp__rust-docs__remove_crate",
-]
-
-existed = os.path.exists(settings_path)
-if existed:
-    with open(settings_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    if not isinstance(data, dict):
-        sys.stderr.write(f"[ERROR] {settings_path} must contain a JSON object\n")
-        sys.exit(1)
-else:
-    data = {}
+with open(settings_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if not isinstance(data, dict):
+    sys.stderr.write(f"[ERROR] {settings_path} must contain a JSON object\n")
+    sys.exit(1)
 
 permissions = data.get("permissions")
 if permissions is None:
@@ -288,23 +286,36 @@ elif not isinstance(before, list):
     sys.stderr.write(f"[ERROR] permissions.allow in {settings_path} must be a JSON array\n")
     sys.exit(1)
 
-new_set = set(NEW_TOOLS)
-kept = [entry for entry in before if entry not in OLD_TOOLS and entry not in new_set]
-updated = kept + list(NEW_TOOLS)
+has_rdm = any(isinstance(entry, str) and entry.startswith("mcp__rust-docs__") for entry in before)
+if not has_rdm:
+    print(f"[INFO] No existing mcp__rust-docs__* entries in {settings_path}; leaving allow list unchanged")
+    sys.exit(20)
 
-before_set = set(before)
-updated_set = set(updated)
-removed = [entry for entry in before if entry not in updated_set]
-added = [entry for entry in updated if entry not in before_set]
+updated = []
+seen = set()
+for entry in before:
+    mapped = TOOL_MAP.get(entry, entry) if isinstance(entry, str) else entry
+    key = mapped if isinstance(mapped, str) else None
+    if key is not None:
+        if key in seen:
+            continue
+        seen.add(key)
+    updated.append(mapped)
 
-if existed and before == updated:
+before_set = {e for e in before if isinstance(e, str)}
+updated_set = {e for e in updated if isinstance(e, str)}
+removed = [e for e in before if isinstance(e, str) and e not in updated_set]
+added = [e for e in updated if isinstance(e, str) and e not in before_set]
+kept_other = [e for e in before if not (isinstance(e, str) and e.startswith("mcp__rust-docs__"))]
+
+if before == updated:
     print(f"[INFO] Claude Code allow list ({settings_path}): already up to date (no changes)")
     sys.exit(0)
 
 prefix = "[DRY-RUN] Would update" if dry_run else "[INFO] Changed:"
 print(
     f"{prefix} Claude Code allow list in {settings_path} "
-    f"(removed {len(removed)}, added {len(added)}, kept {len(kept)} other)"
+    f"(removed {len(removed)}, added {len(added)}, kept {len(kept_other)} other)"
 )
 for entry in removed:
     print(f"  - {entry}")
@@ -332,45 +343,58 @@ except Exception:
         os.unlink(tmp_path)
     raise
 PY
+        if [[ "${rc}" -eq 20 ]]; then
+            print_suggested_allow_list
+            return 0
+        elif [[ "${rc}" -ne 0 ]]; then
+            return "${rc}"
+        fi
     elif command_exists jq; then
-        local existed=0
-        local current="{}"
-        if [[ -f "${settings_path}" ]]; then
-            existed=1
-            current="$(cat "${settings_path}")"
+        local current
+        current="$(cat "${settings_path}")"
+        local has_rdm
+        has_rdm="$(printf '%s' "${current}" | jq -r '
+            ((.permissions.allow // []) | any(type == "string" and startswith("mcp__rust-docs__")))
+        ')"
+        if [[ "${has_rdm}" != "true" ]]; then
+            info "No existing mcp__rust-docs__* entries in ${settings_path}; leaving allow list unchanged"
+            print_suggested_allow_list
+            return 0
         fi
         local updated_json
         updated_json="$(printf '%s' "${current}" | jq '
-            def old_tools: [
-                "mcp__rust-docs__cache_crate",
-                "mcp__rust-docs__remove_crate",
-                "mcp__rust-docs__list_cached_crates",
-                "mcp__rust-docs__list_crate_versions",
-                "mcp__rust-docs__get_crates_metadata",
-                "mcp__rust-docs__cache_operations",
-                "mcp__rust-docs__list_crate_items",
-                "mcp__rust-docs__search_items",
-                "mcp__rust-docs__search_items_preview",
-                "mcp__rust-docs__get_item_details",
-                "mcp__rust-docs__get_item_docs",
-                "mcp__rust-docs__get_item_source",
-                "mcp__rust-docs__get_dependencies",
-                "mcp__rust-docs__structure",
-                "mcp__rust-docs__search_items_fuzzy"
-            ];
-            def new_tools: [
-                "mcp__rust-docs__search_items",
-                "mcp__rust-docs__get_item",
-                "mcp__rust-docs__crate_overview",
-                "mcp__rust-docs__cache_status",
-                "mcp__rust-docs__cache_crate",
-                "mcp__rust-docs__remove_crate"
-            ];
+            def tool_map: {
+                "mcp__rust-docs__cache_crate": "mcp__rust-docs__cache_crate",
+                "mcp__rust-docs__remove_crate": "mcp__rust-docs__remove_crate",
+                "mcp__rust-docs__list_cached_crates": "mcp__rust-docs__cache_status",
+                "mcp__rust-docs__list_crate_versions": "mcp__rust-docs__cache_status",
+                "mcp__rust-docs__get_crates_metadata": "mcp__rust-docs__cache_status",
+                "mcp__rust-docs__cache_operations": "mcp__rust-docs__cache_status",
+                "mcp__rust-docs__list_crate_items": "mcp__rust-docs__crate_overview",
+                "mcp__rust-docs__search_items": "mcp__rust-docs__search_items",
+                "mcp__rust-docs__search_items_preview": "mcp__rust-docs__search_items",
+                "mcp__rust-docs__search_items_fuzzy": "mcp__rust-docs__search_items",
+                "mcp__rust-docs__get_item_details": "mcp__rust-docs__get_item",
+                "mcp__rust-docs__get_item_docs": "mcp__rust-docs__get_item",
+                "mcp__rust-docs__get_item_source": "mcp__rust-docs__get_item",
+                "mcp__rust-docs__get_dependencies": "mcp__rust-docs__crate_overview",
+                "mcp__rust-docs__structure": "mcp__rust-docs__crate_overview"
+            };
+            def dedup_preserve:
+                reduce .[] as $item ([]; if ($item | type) == "string" and (index($item) != null) then . else . + [$item] end);
             .permissions = (.permissions // {}) |
             .permissions.allow = (
-                ((.permissions.allow // []) | map(select(. as $x | ((old_tools + new_tools) | index($x)) == null))) + new_tools
+                (.permissions.allow // [])
+                | map(if type == "string" and (tool_map[.] != null) then tool_map[.] else . end)
+                | dedup_preserve
             )
         ')"
+        local unchanged
+        unchanged="$(printf '%s' "${current}" | jq --argjson updated "${updated_json}" '(.permissions.allow // []) == ($updated.permissions.allow // [])')"
+        if [[ "${unchanged}" == "true" ]]; then
+            info "Claude Code allow list (${settings_path}): already up to date (no changes)"
+            return 0
+        fi
         if [[ "${DRY_RUN}" -eq 1 ]]; then
             printf '[DRY-RUN] Would update Claude Code allow list in %s\n' "${settings_path}"
             printf '%s\n' "${updated_json}"
@@ -379,11 +403,7 @@ PY
             local tmp_settings="${parent_dir}/.settings.tmp.$$"
             printf '%s\n' "${updated_json}" > "${tmp_settings}"
             mv -f "${tmp_settings}" "${settings_path}"
-            if [[ "${existed}" -eq 1 ]]; then
-                info "Changed: updated Claude Code allow list in ${settings_path}"
-            else
-                info "Changed: created Claude Code allow list in ${settings_path}"
-            fi
+            info "Changed: updated Claude Code allow list in ${settings_path}"
         fi
     else
         warn "Neither python3 nor jq is available; skipping Claude Code allow-list rewrite in ${settings_path}"
@@ -461,7 +481,6 @@ while [[ $# -gt 0 ]]; do
         --claude-settings)
             [[ $# -ge 2 ]] || error "--claude-settings requires a value"
             CLAUDE_SETTINGS="$2"
-            CLAUDE_SETTINGS_EXPLICIT=1
             shift 2
             ;;
         --release-url)
