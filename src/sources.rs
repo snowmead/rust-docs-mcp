@@ -1,7 +1,7 @@
 //! Unified crate source loading (`Registry`, `Git`, `Path`), safe `.crate` extraction,
 //! `git` CLI cloning, local nightly `cargo rustdoc` builds, and feature variants.
 
-use crate::cache::{CacheError, CacheSlot, DocsCache, short_sha256_hex, write_atomic};
+use crate::cache::{CacheError, CacheSlot, DocsCache, io_err, short_sha256_hex, write_atomic};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use core::mem::DropGuard;
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -306,8 +307,8 @@ impl FeatureOptions {
 
     /// Ordered strategies tried during local rustdoc builds.
     pub fn strategies(&self) -> Vec<Self> {
-        match self {
-            Self::Auto => vec![
+        if *self == Self::Auto {
+            return vec![
                 Self::All,
                 Self::Selected {
                     features: Vec::new(),
@@ -317,13 +318,9 @@ impl FeatureOptions {
                     features: Vec::new(),
                     no_default_features: true,
                 },
-            ],
-            Self::All
-            | Self::Selected {
-                features: _,
-                no_default_features: _,
-            } => vec![self.clone()],
+            ];
         }
+        vec![self.clone()]
     }
 
     fn cargo_args(&self) -> Vec<String> {
@@ -352,17 +349,11 @@ impl FeatureOptions {
     ///
     /// Returns [`SourceLoadError::Json`] if serializing the variant key fails.
     pub fn variant_key(&self) -> Result<Option<String>, SourceLoadError> {
-        match self {
-            Self::Auto => Ok(None),
-            Self::All
-            | Self::Selected {
-                features: _,
-                no_default_features: _,
-            } => {
-                let raw = serde_json::to_vec(self)?;
-                Ok(Some(format!("v1-{}", short_sha256_hex(&raw, 8))))
-            }
+        if *self == Self::Auto {
+            return Ok(None);
         }
+        let raw = serde_json::to_vec(self)?;
+        Ok(Some(format!("v1-{}", short_sha256_hex(&raw, 8))))
     }
 }
 
@@ -569,29 +560,20 @@ pub enum SourceLoadError {
     /// Target crate has no library target.
     #[error("crate `{0}` has no library target (binary-only crates cannot produce rustdoc JSON)")]
     BinaryOnly(String),
-    /// Filesystem I/O error.
-    #[error("I/O error at `{path}`: {source}")]
-    Io {
-        /// Path involved.
-        path: PathBuf,
-        /// OS error.
-        #[source]
-        source: io::Error,
-    },
 }
 
 impl SourceLoadError {
-    pub(crate) fn io(path: &Path) -> impl FnOnce(io::Error) -> Self + '_ {
-        move |source| Self::Io {
-            path: path.to_path_buf(),
-            source,
-        }
-    }
     fn unsafe_entry(path: impl Into<PathBuf>, reason: impl Into<String>) -> Self {
         Self::UnsafeArchive {
             path: path.into(),
             reason: reason.into(),
         }
+    }
+}
+
+fn emit_progress(progress: Option<&ProgressSender>, phase: LoadPhase, msg: String) {
+    if let Some(tx) = progress {
+        let _ = tx.send((phase, msg));
     }
 }
 
@@ -628,12 +610,6 @@ async fn load_inner(
     options: &LoadOptions,
     progress: Option<&ProgressSender>,
 ) -> Result<LoadedCrate, SourceLoadError> {
-    let emit = |phase: LoadPhase, msg: String| {
-        if let Some(tx) = progress {
-            let _ = tx.send((phase, msg));
-        }
-    };
-
     match source {
         Source::Registry {
             name,
@@ -655,25 +631,28 @@ async fn load_inner(
             let _slot_lock = cache.lock_slot(&slot).await?;
             if let Some(entry) = warm_entry(cache, &slot, None, options, None).await? {
                 let meta = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"));
-                return Ok(LoadedCrate {
-                    crate_name: name.clone(),
-                    version: ver,
-                    origin: meta
-                        .as_ref()
-                        .map_or(SourceOrigin::DocsRs, |m| m.origin.clone()),
-                    source_path: meta.and_then(|m| m.source_path),
-                    entries: vec![entry],
-                    from_cache: true,
-                });
+                let origin = meta
+                    .as_ref()
+                    .map_or(SourceOrigin::DocsRs, |m| m.origin.clone());
+                return Ok(loaded_crate(
+                    name,
+                    &ver,
+                    origin,
+                    meta.and_then(|m| m.source_path),
+                    vec![entry],
+                    true,
+                ));
             }
             if options.features == FeatureOptions::Auto {
-                emit(
+                emit_progress(
+                    progress,
                     LoadPhase::Downloading,
                     format!("Downloading docs.rs JSON for {name} {ver}"),
                 );
                 match docs_rs.fetch_rustdoc_json(name, &ver).await {
                     Ok(raw) => {
-                        emit(
+                        emit_progress(
+                            progress,
                             LoadPhase::Indexing,
                             format!("Indexing docs.rs JSON for {name} {ver}"),
                         );
@@ -697,14 +676,14 @@ async fn load_inner(
                             &SourceOrigin::DocsRs,
                             src.as_ref(),
                         )?;
-                        return Ok(LoadedCrate {
-                            crate_name: name.clone(),
-                            version: ver,
-                            origin: SourceOrigin::DocsRs,
-                            source_path: src,
-                            entries: vec![entry],
-                            from_cache: false,
-                        });
+                        return Ok(loaded_crate(
+                            name,
+                            &ver,
+                            SourceOrigin::DocsRs,
+                            src,
+                            vec![entry],
+                            false,
+                        ));
                     }
                     Err(SourceError::DocsRsUnavailable {
                         crate_name: _,
@@ -713,14 +692,15 @@ async fn load_inner(
                     Err(err) => return Err(SourceLoadError::DocsRs(err)),
                 }
             }
-            emit(
+            emit_progress(
+                progress,
                 LoadPhase::Downloading,
                 format!("Locating source for {name} {ver}"),
             );
             let (origin, persistent, build_dir, _tmp) = if let Some(reg) =
                 find_cargo_registry_source(name, &ver)
             {
-                let tmp = tempfile::tempdir().map_err(SourceLoadError::io(&env::temp_dir()))?;
+                let tmp = tempfile::tempdir().map_err(io_err(&env::temp_dir()))?;
                 copy_dir(&reg, tmp.path())?;
                 let bp = tmp.path().to_path_buf();
                 (
@@ -764,7 +744,8 @@ async fn load_inner(
             reference,
             name: name_override,
         } => {
-            emit(
+            emit_progress(
+                progress,
                 LoadPhase::Downloading,
                 format!("Cloning {} ({})", url.as_str(), reference.label()),
             );
@@ -820,7 +801,7 @@ async fn load_inner(
                     path.display()
                 )));
             }
-            let canon = fs::canonicalize(path).map_err(SourceLoadError::io(path))?;
+            let canon = fs::canonicalize(path).map_err(io_err(path))?;
             let canon_dir = if canon.is_file() {
                 canon.parent().unwrap_or(&canon).to_path_buf()
             } else {
@@ -828,7 +809,8 @@ async fn load_inner(
             };
             let slot = CacheSlot::path(&canon_dir);
             let _slot_lock = cache.lock_slot(&slot).await?;
-            emit(
+            emit_progress(
+                progress,
                 LoadPhase::Downloading,
                 format!("Inspecting local crate at {}", canon.display()),
             );
@@ -864,12 +846,47 @@ async fn load_inner(
     }
 }
 
+/// Resolves `$CARGO_HOME` (or `~/.cargo`).
+pub(crate) fn cargo_home_dir() -> Option<PathBuf> {
+    env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| etcetera::home_dir().ok().map(|h| h.join(".cargo")))
+}
+
+/// Returns candidate unpacked crate directories under `<cargo_home>/registry/src/<crates.io-index>`.
+pub(crate) fn cargo_registry_source_dirs_in(
+    cargo_home: &Path,
+    name: &CrateName,
+    version: &CrateVersion,
+) -> Vec<PathBuf> {
+    let target = format!("{name}-{version}");
+    fs::read_dir(cargo_home.join("registry").join("src"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_type().ok().is_some_and(|ft| ft.is_dir())
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(is_crates_io_registry_dir)
+        })
+        .map(|e| e.path().join(&target))
+        .collect()
+}
+
+/// Returns candidate unpacked crates.io source directories from `$CARGO_HOME`.
+pub(crate) fn cargo_registry_source_dirs(name: &CrateName, version: &CrateVersion) -> Vec<PathBuf> {
+    cargo_home_dir()
+        .map(|home| cargo_registry_source_dirs_in(&home, name, version))
+        .unwrap_or_default()
+}
+
 /// Looks up an unpacked crate in `$CARGO_HOME/registry/src` (in place, no copy).
 pub fn find_cargo_registry_source(name: &CrateName, version: &CrateVersion) -> Option<PathBuf> {
-    let home = env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| etcetera::home_dir().ok().map(|h| h.join(".cargo")))?;
-    find_cargo_registry_source_in(&home, name, version)
+    cargo_registry_source_dirs(name, version)
+        .into_iter()
+        .find(|c| c.join("Cargo.toml").is_file())
 }
 
 /// Returns `true` if `dir_name` under `$CARGO_HOME/registry/src` belongs to crates.io.
@@ -883,18 +900,9 @@ pub fn find_cargo_registry_source_in(
     name: &CrateName,
     version: &CrateVersion,
 ) -> Option<PathBuf> {
-    let target = format!("{name}-{version}");
-    fs::read_dir(cargo_home.join("registry").join("src"))
-        .ok()?
-        .filter_map(Result::ok)
-        .find_map(|e| {
-            let dir_name = e.file_name().into_string().ok()?;
-            let c = e.path().join(&target);
-            (is_crates_io_registry_dir(&dir_name)
-                && e.file_type().ok()?.is_dir()
-                && c.join("Cargo.toml").is_file())
-            .then_some(c)
-        })
+    cargo_registry_source_dirs_in(cargo_home, name, version)
+        .into_iter()
+        .find(|c| c.join("Cargo.toml").is_file())
 }
 
 /// Safely extracts a `.crate` (`.tar.gz`) into `dest`: regular files and directories
@@ -919,8 +927,8 @@ fn extract_crate_tar_gz_with_limits(
     max_entries: usize,
 ) -> Result<(), SourceLoadError> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(SourceLoadError::io(parent))?;
-    let staging = tempfile::tempdir_in(parent).map_err(SourceLoadError::io(parent))?;
+    fs::create_dir_all(parent).map_err(io_err(parent))?;
+    let staging = tempfile::tempdir_in(parent).map_err(io_err(parent))?;
     // Cap raw decompressed bytes read from gzip so header/padding bombs cannot OOM or spin.
     let stream_cap = max_bytes
         .saturating_add((max_entries as u64).saturating_mul(1024))
@@ -930,12 +938,12 @@ fn extract_crate_tar_gz_with_limits(
 
     let mut io_failure: Option<SourceLoadError> = None;
     {
-        let entries = archive.entries().map_err(SourceLoadError::io(dest))?;
+        let entries = archive.entries().map_err(io_err(dest))?;
         for entry_res in entries {
             let entry = match entry_res {
                 Ok(entry) => entry,
                 Err(err) => {
-                    io_failure = Some(SourceLoadError::io(dest)(err));
+                    io_failure = Some(io_err(dest)(err).into());
                     break;
                 }
             };
@@ -944,10 +952,7 @@ fn extract_crate_tar_gz_with_limits(
                 return Err(SourceLoadError::TooManyArchiveEntries(max_entries));
             }
             let kind = entry.header().entry_type();
-            let raw = entry
-                .path()
-                .map_err(SourceLoadError::io(dest))?
-                .into_owned();
+            let raw = entry.path().map_err(io_err(dest))?.into_owned();
             if !matches!(kind, EntryType::Regular | EntryType::Directory) {
                 return Err(SourceLoadError::unsafe_entry(
                     raw,
@@ -958,7 +963,7 @@ fn extract_crate_tar_gz_with_limits(
             let out_path = staging.path().join(&rel);
             if kind == EntryType::Directory {
                 if !rel.as_os_str().is_empty() {
-                    fs::create_dir_all(&out_path).map_err(SourceLoadError::io(&out_path))?;
+                    fs::create_dir_all(&out_path).map_err(io_err(&out_path))?;
                 }
                 continue;
             }
@@ -966,14 +971,14 @@ fn extract_crate_tar_gz_with_limits(
                 return Err(SourceLoadError::unsafe_entry(raw, "file at archive root"));
             }
             if let Some(p) = out_path.parent() {
-                fs::create_dir_all(p).map_err(SourceLoadError::io(p))?;
+                fs::create_dir_all(p).map_err(io_err(p))?;
             }
             let rem = max_bytes.saturating_sub(written);
-            let mut out = File::create(&out_path).map_err(SourceLoadError::io(&out_path))?;
+            let mut out = File::create(&out_path).map_err(io_err(&out_path))?;
             let copied = match io::copy(&mut entry.take(rem.saturating_add(1)), &mut out) {
                 Ok(n) => n,
                 Err(err) => {
-                    io_failure = Some(SourceLoadError::io(&out_path)(err));
+                    io_failure = Some(io_err(&out_path)(err).into());
                     break;
                 }
             };
@@ -1061,9 +1066,8 @@ async fn clone_git_staging(
     staging_parent: &Path,
     token: Option<&str>,
 ) -> Result<(tempfile::TempDir, String), SourceLoadError> {
-    fs::create_dir_all(staging_parent).map_err(SourceLoadError::io(staging_parent))?;
-    let staging =
-        tempfile::tempdir_in(staging_parent).map_err(SourceLoadError::io(staging_parent))?;
+    fs::create_dir_all(staging_parent).map_err(io_err(staging_parent))?;
+    let staging = tempfile::tempdir_in(staging_parent).map_err(io_err(staging_parent))?;
     let gh_token = token
         .filter(|t| !t.trim().is_empty())
         .filter(|_| url.is_github_https());
@@ -1071,32 +1075,40 @@ async fn clone_git_staging(
 
     match reference {
         GitRef::Default | GitRef::Branch(_) | GitRef::Tag(_) => {
-            let mut args = vec!["clone", "--depth", "1", "--single-branch"];
+            let mut args: Vec<&OsStr> = vec![
+                OsStr::new("clone"),
+                OsStr::new("--depth"),
+                OsStr::new("1"),
+                OsStr::new("--single-branch"),
+            ];
             if let GitRef::Branch(name) | GitRef::Tag(name) = reference {
-                args.extend(["--branch", name.as_str()]);
+                args.extend([OsStr::new("--branch"), OsStr::new(name.as_str())]);
             }
-            args.extend(["--", url.as_str()]);
-            run_git(&args, Some(dest), None, gh_token).await?;
+            args.extend([OsStr::new("--"), OsStr::new(url.as_str()), dest.as_os_str()]);
+            run_git(&args, None, gh_token).await?;
         }
         GitRef::Rev(rev) => {
-            run_git(&["init", "--quiet"], Some(dest), None, None).await?;
+            run_git(
+                &[OsStr::new("init"), OsStr::new("--quiet"), dest.as_os_str()],
+                None,
+                None,
+            )
+            .await?;
             run_git(
                 &["fetch", "--depth", "1", "--", url.as_str(), rev],
-                None,
                 Some(dest),
                 gh_token,
             )
             .await?;
             run_git(
                 &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
-                None,
                 Some(dest),
                 None,
             )
             .await?;
         }
     }
-    let commit = run_git(&["rev-parse", "--short=12", "HEAD"], None, Some(dest), None)
+    let commit = run_git(&["rev-parse", "--short=12", "HEAD"], Some(dest), None)
         .await?
         .trim()
         .to_owned();
@@ -1111,8 +1123,7 @@ async fn clone_git_staging(
 const GITHUB_CRED_HELPER: &str = "!f() { test \"$1\" = get && printf 'username=x-access-token\\npassword=%s\\n' \"$RUST_DOCS_MCP_GIT_TOKEN\"; }; f";
 
 fn build_git_command(
-    args: &[&str],
-    trailing: Option<&Path>,
+    args: &[impl AsRef<OsStr>],
     cwd: Option<&Path>,
     github_token: Option<&str>,
 ) -> Command {
@@ -1125,9 +1136,6 @@ fn build_git_command(
         .env("GIT_ALLOW_PROTOCOL", "https:ssh")
         .env("GIT_PROTOCOL_FROM_USER", "0")
         .env("GIT_LFS_SKIP_SMUDGE", "1");
-    if let Some(p) = trailing {
-        cmd.arg(p);
-    }
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
@@ -1143,12 +1151,11 @@ fn build_git_command(
 }
 
 async fn run_git(
-    args: &[&str],
-    trailing: Option<&Path>,
+    args: &[impl AsRef<OsStr>],
     cwd: Option<&Path>,
     github_token: Option<&str>,
 ) -> Result<String, SourceLoadError> {
-    let cmd = build_git_command(args, trailing, cwd, github_token);
+    let cmd = build_git_command(args, cwd, github_token);
     let out = run_cmd(cmd, GIT_TIMEOUT, "git").await?;
     if !out.status.success() {
         return Err(SourceLoadError::Command(format!(
@@ -1385,15 +1392,14 @@ async fn build_workspace(
             Some(tc) => tc,
             None => tc_opt.insert(discover_nightly().await?),
         };
-        if let Some(tx) = progress {
-            let _ = tx.send((
-                LoadPhase::BuildingDocs,
-                format!(
-                    "Building rustdoc JSON for {} ({})",
-                    pkg.name, options.features
-                ),
-            ));
-        }
+        emit_progress(
+            progress,
+            LoadPhase::BuildingDocs,
+            format!(
+                "Building rustdoc JSON for {} ({})",
+                pkg.name, options.features
+            ),
+        );
         let (raw, eff) = build_rustdoc_json(tc, &ws.workspace_root, pkg, &options.features).await?;
         let stored_fp = if source_fingerprint.is_some() {
             let ws_root = ws.workspace_root.clone();
@@ -1405,12 +1411,11 @@ async fn build_workspace(
         } else {
             None
         };
-        if let Some(tx) = progress {
-            let _ = tx.send((
-                LoadPhase::Indexing,
-                format!("Indexing rustdoc JSON for {}", pkg.name),
-            ));
-        }
+        emit_progress(
+            progress,
+            LoadPhase::Indexing,
+            format!("Indexing rustdoc JSON for {}", pkg.name),
+        );
         entries.push(
             store_entry(
                 cache,
@@ -1428,14 +1433,32 @@ async fn build_workspace(
     if !from_cache || !cache.slot_dir(slot).join("source.json").is_file() {
         write_meta(cache, slot, name, ver, &origin, source_path.as_ref())?;
     }
-    Ok(LoadedCrate {
+    Ok(loaded_crate(
+        name,
+        ver,
+        origin,
+        source_path,
+        entries,
+        from_cache,
+    ))
+}
+
+fn loaded_crate(
+    name: &CrateName,
+    ver: &CrateVersion,
+    origin: SourceOrigin,
+    source_path: Option<PathBuf>,
+    entries: Vec<LoadedEntry>,
+    from_cache: bool,
+) -> LoadedCrate {
+    LoadedCrate {
         crate_name: name.clone(),
         version: ver.clone(),
         origin,
         source_path,
         entries,
         from_cache,
-    })
+    }
 }
 
 fn select_members(
@@ -1500,7 +1523,7 @@ async fn build_rustdoc_json(
     pkg: &CargoPackage,
     features: &FeatureOptions,
 ) -> Result<(Vec<u8>, FeatureOptions), SourceLoadError> {
-    let target_dir = tempfile::tempdir().map_err(SourceLoadError::io(&env::temp_dir()))?;
+    let target_dir = tempfile::tempdir().map_err(io_err(&env::temp_dir()))?;
     let tail = ["--", "--output-format", "json", "-Z", "unstable-options"];
     let mut failures = Vec::new();
 
@@ -1536,10 +1559,7 @@ async fn build_rustdoc_json(
                         SourceLoadError::Invalid(format!("rustdoc JSON not found for `{lib}`"))
                     })?
             };
-            return Ok((
-                fs::read(&json_path).map_err(SourceLoadError::io(&json_path))?,
-                strategy,
-            ));
+            return Ok((fs::read(&json_path).map_err(io_err(&json_path))?, strategy));
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("no library targets found") {
@@ -1737,7 +1757,7 @@ fn commit_staged_dir(
     replace: bool,
 ) -> Result<(), SourceLoadError> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(SourceLoadError::io(parent))?;
+    fs::create_dir_all(parent).map_err(io_err(parent))?;
     if dest.exists() && !replace {
         // Destination already exists and `force` is off: dropping `staged` cleans it up.
         return Ok(());
@@ -1751,17 +1771,17 @@ fn commit_staged_dir(
         let aside_dir = tempfile::Builder::new()
             .prefix(".old-")
             .tempdir_in(parent)
-            .map_err(SourceLoadError::io(parent))?;
+            .map_err(io_err(parent))?;
         let aside = aside_dir.path().join("prev");
-        fs::rename(dest, &aside).map_err(SourceLoadError::io(dest))?;
+        fs::rename(dest, &aside).map_err(io_err(dest))?;
         if let Err(err) = fs::rename(&staged_path, dest) {
             let _ = fs::rename(&aside, dest);
-            return Err(SourceLoadError::io(dest)(err));
+            return Err(io_err(dest)(err).into());
         }
         DropGuard::dismiss(guard);
         return Ok(());
     }
-    fs::rename(&staged_path, dest).map_err(SourceLoadError::io(dest))?;
+    fs::rename(&staged_path, dest).map_err(io_err(dest))?;
     DropGuard::dismiss(guard);
     Ok(())
 }
@@ -1843,7 +1863,7 @@ pub(crate) fn resolve_cached_source(
 ) -> Result<(CacheSlot, Option<String>, CrateVersion), SourceLoadError> {
     let slot = match source {
         Source::Path { path, name: _ } => {
-            let canon = fs::canonicalize(path).map_err(SourceLoadError::io(path))?;
+            let canon = fs::canonicalize(path).map_err(io_err(path))?;
             let canon_dir = if canon.is_file() {
                 canon.parent().unwrap_or(&canon).to_path_buf()
             } else {
@@ -1958,7 +1978,7 @@ fn fingerprint_source_tree(root: &Path) -> Result<String, SourceLoadError> {
         hasher.update(rel.as_os_str().as_encoded_bytes());
         hasher.update([0]);
         let full = root.join(&rel);
-        let bytes = fs::read(&full).map_err(SourceLoadError::io(&full))?;
+        let bytes = fs::read(&full).map_err(io_err(&full))?;
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
@@ -1976,14 +1996,14 @@ fn collect_source_files(
     dir: &Path,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), SourceLoadError> {
-    for entry in fs::read_dir(dir).map_err(SourceLoadError::io(dir))? {
-        let entry = entry.map_err(SourceLoadError::io(dir))?;
+    for entry in fs::read_dir(dir).map_err(io_err(dir))? {
+        let entry = entry.map_err(io_err(dir))?;
         let name = entry.file_name();
         if name == "target" || name == ".git" {
             continue;
         }
         let path = entry.path();
-        let ft = entry.file_type().map_err(SourceLoadError::io(&path))?;
+        let ft = entry.file_type().map_err(io_err(&path))?;
         if ft.is_symlink() {
             continue;
         }
@@ -2003,17 +2023,15 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<(), SourceLoadError> {
-    fs::create_dir_all(dst).map_err(SourceLoadError::io(dst))?;
-    for entry in fs::read_dir(src).map_err(SourceLoadError::io(src))? {
-        let entry = entry.map_err(SourceLoadError::io(src))?;
+    fs::create_dir_all(dst).map_err(io_err(dst))?;
+    for entry in fs::read_dir(src).map_err(io_err(src))? {
+        let entry = entry.map_err(io_err(src))?;
         let target = dst.join(entry.file_name());
-        let ft = entry
-            .file_type()
-            .map_err(SourceLoadError::io(&entry.path()))?;
+        let ft = entry.file_type().map_err(io_err(&entry.path()))?;
         if ft.is_dir() {
             copy_dir(&entry.path(), &target)?;
         } else if ft.is_file() {
-            fs::copy(entry.path(), &target).map_err(SourceLoadError::io(&target))?;
+            fs::copy(entry.path(), &target).map_err(io_err(&target))?;
         }
     }
     Ok(())
@@ -2157,7 +2175,6 @@ beta-aarch64-apple-darwin
         let gh_envs = env_map(&build_git_command(
             &["clone", "--", gh.as_str()],
             None,
-            None,
             Some(secret),
         ));
         assert_eq!(
@@ -2193,7 +2210,6 @@ beta-aarch64-apple-darwin
 
         let no_tok_envs = env_map(&build_git_command(
             &["clone", "--", "https://gitlab.com/org/repo.git"],
-            None,
             None,
             None,
         ));

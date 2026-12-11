@@ -558,7 +558,8 @@ async fn path_source_auto_feature_fallback_and_separate_variants_and_status() {
     // 3. `cache_status` reports all 3 variants + filter works.
     let status = cache_status(&cache, CacheStatusParams { crates: None })
         .await
-        .unwrap();
+        .unwrap()
+        .to_compact_text();
     assert!(status.contains("feat-demo 0.1.0"), "got:\n{status}");
     assert!(
         status.contains("auto (effective: default)"),
@@ -574,7 +575,8 @@ async fn path_source_auto_feature_fallback_and_separate_variants_and_status() {
         },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .to_compact_text();
     assert_eq!(filtered, "Cache is empty.");
 
     // 4. `remove_crate` deletes and is idempotent.
@@ -662,7 +664,8 @@ async fn path_workspace_caches_members_and_reports_unknown_member() {
 
     let status = cache_status(&cache, CacheStatusParams { crates: None })
         .await
-        .unwrap();
+        .unwrap()
+        .to_compact_text();
     assert!(status.contains("member `ws-alpha`"), "got:\n{status}");
     assert!(status.contains("member `ws-beta`"), "got:\n{status}");
 }
@@ -1556,6 +1559,10 @@ fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
     assert_eq!(rm["annotations"]["destructiveHint"], true);
     let st = tools.iter().find(|t| t["name"] == "cache_status").unwrap();
     assert_eq!(st["annotations"]["readOnlyHint"], true);
+    assert!(
+        st.get("outputSchema").is_some(),
+        "cache_status must expose outputSchema"
+    );
     let cc = tools.iter().find(|t| t["name"] == "cache_crate").unwrap();
     let cc_desc = cc["description"].as_str().unwrap();
     assert!(
@@ -1611,6 +1618,12 @@ fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
             .as_str()
             .unwrap()
             .contains("stdio-demo")
+    );
+    assert!(
+        status_resp["result"]["structuredContent"]["entries"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e["name"] == "stdio-demo")),
+        "cache_status must emit structuredContent: {status_resp}"
     );
 
     send_json(

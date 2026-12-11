@@ -162,10 +162,15 @@ impl McpServer {
     pub async fn cache_status(
         &self,
         Parameters(params): Parameters<CacheStatusParams>,
-    ) -> Result<String, String> {
-        cache_tools::cache_status(&self.cache, params)
+    ) -> Result<surface::StructuredResult<surface::CacheStatus>, String> {
+        let data = cache_tools::cache_status(&self.cache, params)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        Ok(surface::StructuredResult {
+            text: data.to_compact_text(),
+            data,
+            links: Vec::new(),
+        })
     }
 }
 

@@ -353,15 +353,10 @@ impl DocsCache {
             member: member.map(str::to_owned),
             variant: variant.map(str::to_owned),
         };
-        if let Some(hit) = self.lru.lock().await.get(&key) {
-            return Some(hit);
-        }
-        let parsed = read_cached_crate(self.slot_variant_json_path(slot, member, variant))
+        self.read_cached_or_lru(&key, &self.slot_variant_json_path(slot, member, variant))
             .await
-            .ok()??;
-        let krate = Arc::new(parsed);
-        self.lru.lock().await.insert(key, Arc::clone(&krate));
-        Some(krate)
+            .ok()
+            .flatten()
     }
 
     /// Variant- and member-aware version of [`Self::get_or_load`] for the registry namespace.
@@ -428,31 +423,37 @@ impl DocsCache {
         });
         let crate_lock = self.crate_mutex(&key);
         let _in_proc_guard = crate_lock.lock().await;
-        if !force && let Some(hit) = self.lru.lock().await.get(&key) {
+        let json_path = self.slot_variant_json_path(slot, member, variant);
+        if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
             return Ok(hit);
         }
-        let json_path = self.slot_variant_json_path(slot, member, variant);
-        let parsed = match if force {
-            None
-        } else {
-            read_cached_crate(json_path.clone()).await?
-        } {
-            Some(parsed) => parsed,
-            None => {
-                let _file_lock = acquire_file_lock(self.lock_path(&key)).await?;
-                match if force {
-                    None
-                } else {
-                    read_cached_crate(json_path.clone()).await?
-                } {
-                    Some(parsed) => parsed,
-                    None => decode_parse_and_store(json_path, fetch().await?).await?,
-                }
-            }
-        };
+        let _file_lock = acquire_file_lock(self.lock_path(&key)).await?;
+        if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
+            return Ok(hit);
+        }
+        let parsed = decode_parse_and_store(json_path, fetch().await?).await?;
         let krate = Arc::new(parsed);
         self.lru.lock().await.insert(key, Arc::clone(&krate));
         Ok(krate)
+    }
+
+    async fn read_cached_or_lru(
+        &self,
+        key: &CacheKey,
+        json_path: &Path,
+    ) -> Result<Option<Arc<Crate>>, CacheError> {
+        if let Some(hit) = self.lru.lock().await.get(key) {
+            return Ok(Some(hit));
+        }
+        let Some(parsed) = read_cached_crate(json_path.to_path_buf()).await? else {
+            return Ok(None);
+        };
+        let krate = Arc::new(parsed);
+        self.lru
+            .lock()
+            .await
+            .insert(key.clone(), Arc::clone(&krate));
+        Ok(Some(krate))
     }
 
     /// Evicts in-memory parsed crates and version resolutions for a registry crate.
@@ -617,7 +618,7 @@ pub(crate) fn short_sha256_hex(bytes: &[u8], byte_len: usize) -> String {
     hex
 }
 
-fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
+pub(crate) fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
     move |source| CacheError::Io {
         path: path.to_path_buf(),
         source,

@@ -1,12 +1,13 @@
 //! MCP cache tools: `cache_crate`, `remove_crate`, and `cache_status`.
 
-use crate::cache::{CacheError, CacheSlot, DocsCache};
+use crate::cache::{CacheError, CacheSlot, DocsCache, io_err};
 use crate::docs_rs::DocsRsClient;
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::sources::{
     self, CrateMetadata, FeatureOptions, GitRef, GitUrl, LoadOptions, LoadPhase, LoadedCrate,
-    Source, SourceLoadError, VariantMetadata, read_json,
+    Source, SourceLoadError, read_json,
 };
+use crate::surface::{self, CacheStatus};
 use rmcp::model::{
     CallToolResponse, CallToolResult, ContentBlock, CreateTaskResult, ProgressNotificationParam,
 };
@@ -327,8 +328,8 @@ pub async fn remove_crate(
                 }
             }
             let ver_s = ver_c.as_ref().map(ToString::to_string);
-            for (url_hash, url_dir) in sorted_subdirs(&root_c.join("git")) {
-                for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+            for (url_hash, url_dir) in surface::sorted_subdirs(&root_c.join("git")) {
+                for (commit, slot_dir) in surface::sorted_subdirs(&url_dir) {
                     if slot_matches(&slot_dir, name_c.as_str(), ver_s.as_deref()) {
                         slots.push((
                             CacheSlot::Git {
@@ -340,7 +341,7 @@ pub async fn remove_crate(
                     }
                 }
             }
-            for (path_hash, slot_dir) in sorted_subdirs(&root_c.join("path")) {
+            for (path_hash, slot_dir) in surface::sorted_subdirs(&root_c.join("path")) {
                 if slot_matches(&slot_dir, name_c.as_str(), ver_s.as_deref()) {
                     slots.push((CacheSlot::Path { path_hash }, slot_dir));
                 }
@@ -357,7 +358,7 @@ pub async fn remove_crate(
     if crate_root_is_symlink && ver_str.is_none() {
         let link_path = root.join("crates").join(&name_str);
         tokio::task::spawn_blocking(move || {
-            fs::remove_file(&link_path).map_err(SourceLoadError::io(&link_path))
+            fs::remove_file(&link_path).map_err(io_err(&link_path))
         })
         .await
         .map_err(CacheError::from)??;
@@ -373,11 +374,11 @@ pub async fn remove_crate(
                     return Ok(None);
                 };
                 if meta.file_type().is_symlink() {
-                    fs::remove_file(&target_c).map_err(SourceLoadError::io(&target_c))?;
+                    fs::remove_file(&target_c).map_err(io_err(&target_c))?;
                     return Ok(Some(0));
                 }
-                let freed = dir_size(&target_c);
-                fs::remove_dir_all(&target_c).map_err(SourceLoadError::io(&target_c))?;
+                let freed = surface::dir_size(&target_c);
+                fs::remove_dir_all(&target_c).map_err(io_err(&target_c))?;
                 if let Some(parent) = target_c.parent()
                     && fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none())
                 {
@@ -414,12 +415,12 @@ pub async fn remove_crate(
         |v| format!("{name} {v}"),
     );
     Ok(match removed {
-        Some(b) => format!("Removed {label} (freed {}).", human_bytes(b)),
+        Some(b) => format!("Removed {label} (freed {}).", surface::human_bytes(b)),
         None => format!("Not cached: {label} (nothing removed)."),
     })
 }
 
-/// Inspects cached crates, versions, feature variants, members, and disk sizes as Markdown.
+/// Inspects cached crates, versions, feature variants, members, and disk sizes.
 ///
 /// # Errors
 ///
@@ -427,7 +428,7 @@ pub async fn remove_crate(
 pub async fn cache_status(
     cache: &DocsCache,
     params: CacheStatusParams,
-) -> Result<String, SourceLoadError> {
+) -> Result<CacheStatus, SourceLoadError> {
     let allowed: Option<HashSet<String>> = params
         .crates
         .map(|list| {
@@ -438,7 +439,7 @@ pub async fn cache_status(
         .transpose()?;
     let root = cache.root().to_path_buf();
     Ok(
-        tokio::task::spawn_blocking(move || render_status(&root, allowed.as_ref()))
+        tokio::task::spawn_blocking(move || surface::scan_cache_sync(&root, allowed.as_ref()))
             .await
             .map_err(CacheError::from)?,
     )
@@ -450,127 +451,6 @@ fn slot_matches(slot_dir: &Path, name: &str, version: Option<&str>) -> bool {
     };
     meta.crate_name.as_deref() == Some(name)
         && version.is_none_or(|v| meta.version.as_deref() == Some(v))
-}
-
-fn render_status(cache_root: &Path, allowed: Option<&HashSet<String>>) -> String {
-    let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
-    for (name, path) in sorted_subdirs(&cache_root.join("crates")) {
-        for (ver, ver_dir) in sorted_subdirs(&path) {
-            entries.push((name.clone(), ver, ver_dir));
-        }
-    }
-    for (_, url_dir) in sorted_subdirs(&cache_root.join("git")) {
-        for (commit, slot_dir) in sorted_subdirs(&url_dir) {
-            let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
-            let name = meta
-                .as_ref()
-                .and_then(|m| m.crate_name.clone())
-                .unwrap_or_else(|| "git".into());
-            let ver = meta
-                .as_ref()
-                .and_then(|m| m.version.clone())
-                .unwrap_or(commit);
-            entries.push((name, ver, slot_dir));
-        }
-    }
-    for (hash, slot_dir) in sorted_subdirs(&cache_root.join("path")) {
-        let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
-        let name = meta
-            .as_ref()
-            .and_then(|m| m.crate_name.clone())
-            .unwrap_or_else(|| "path".into());
-        let ver = meta
-            .as_ref()
-            .and_then(|m| m.version.clone())
-            .unwrap_or(hash);
-        entries.push((name, ver, slot_dir));
-    }
-    entries.retain(|(n, _, _)| allowed.is_none_or(|set| set.contains(n)));
-    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    let (mut rows, mut crates_seen, mut n_vers, mut total_bytes) =
-        (Vec::new(), HashSet::new(), 0usize, 0u64);
-    for (name, ver, ver_dir) in entries {
-        let variants = scan_variants(&ver_dir);
-        let members: Vec<_> = sorted_subdirs(&ver_dir.join("members"))
-            .into_iter()
-            .filter_map(|(m, mp)| {
-                let v = scan_variants(&mp);
-                (!v.is_empty()).then_some((m, v))
-            })
-            .collect();
-        if variants.is_empty() && members.is_empty() {
-            continue;
-        }
-        crates_seen.insert(name.clone());
-        let size = dir_size(&ver_dir);
-        n_vers += 1;
-        total_bytes = total_bytes.saturating_add(size);
-        let origin = read_json::<CrateMetadata>(&ver_dir.join("source.json"))
-            .map_or_else(|| "cached".into(), |m| m.origin.to_string());
-        let mut block = format!("\n\n## {name} {ver} [{origin}] ({})", human_bytes(size));
-        for (l, b) in variants {
-            let _ = write!(block, "\n- variant `{l}` ({})", human_bytes(b));
-        }
-        for (m, mv) in members {
-            let vs = mv
-                .iter()
-                .map(|(l, b)| format!("`{l}` ({})", human_bytes(*b)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = write!(block, "\n- member `{m}`: {vs}");
-        }
-        rows.push(block);
-    }
-    if rows.is_empty() {
-        return "Cache is empty.".into();
-    }
-    let mut out = format!(
-        "Cache: {} crate(s), {n_vers} version(s), {}",
-        crates_seen.len(),
-        human_bytes(total_bytes)
-    );
-    rows.iter().for_each(|b| out.push_str(b));
-    out
-}
-
-fn sorted_subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<_> = rd
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
-        .filter_map(|e| e.file_name().into_string().ok().map(|n| (n, e.path())))
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
-fn scan_variants(base: &Path) -> Vec<(String, u64)> {
-    let mut out = Vec::new();
-    let check = |json: &Path, fallback: &str| {
-        let len = fs::metadata(json).ok().filter(fs::Metadata::is_file)?.len();
-        let label = match json
-            .parent()
-            .and_then(|p| read_json::<VariantMetadata>(&p.join("variant.json")))
-        {
-            Some(vm) if vm.requested == vm.effective => vm.requested.to_string(),
-            Some(vm) => format!("{} (effective: {})", vm.requested, vm.effective),
-            None => fallback.to_owned(),
-        };
-        Some((label, len))
-    };
-    if let Some(v) = check(&base.join("docs.json"), "auto") {
-        out.push(v);
-    }
-    for (dir_name, dir_path) in sorted_subdirs(&base.join("variants")) {
-        if let Some(v) = check(&dir_path.join("docs.json"), &dir_name) {
-            out.push(v);
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
 }
 
 /// Formats a [`LoadedCrate`] outcome as concise Markdown.
@@ -622,36 +502,6 @@ fn text_result(is_error: bool, msg: impl Into<String>) -> CallToolResult {
     } else {
         CallToolResult::success(block)
     }
-}
-
-fn dir_size(path: &Path) -> u64 {
-    let Ok(m) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if m.is_file() {
-        return m.len();
-    }
-    if !m.is_dir() {
-        return 0;
-    }
-    fs::read_dir(path)
-        .map(|rd| rd.filter_map(Result::ok).map(|e| dir_size(&e.path())).sum())
-        .unwrap_or(0)
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: &[(f64, &str)] = &[
-        (1024.0 * 1024.0 * 1024.0, "GiB"),
-        (1024.0 * 1024.0, "MiB"),
-        (1024.0, "KiB"),
-    ];
-    let b = bytes as f64;
-    for &(scale, unit) in UNITS {
-        if b >= scale {
-            return format!("{:.1} {unit}", b / scale);
-        }
-    }
-    format!("{bytes} B")
 }
 
 #[cfg(test)]
