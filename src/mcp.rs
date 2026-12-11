@@ -14,7 +14,7 @@ use crate::search::{
 use crate::source::{
     self, DEFAULT_CONTEXT_LINES, MAX_CONTEXT_LINES, SourceReadError, SourceReader,
 };
-use crate::sources::{self, Source, SourceLoadError};
+use crate::sources::{self, FeatureOptions, Source, SourceLoadError, VariantMetadata, read_json};
 use crate::surface;
 use rmcp::ErrorData;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -100,6 +100,15 @@ pub struct GetItemParams {
     /// Optional workspace member name when reading a multi-crate Git or Path workspace.
     #[serde(default)]
     pub member: Option<String>,
+    /// Explicit Cargo features matching a `cache_crate` feature build.
+    #[serde(default)]
+    pub features: Option<Vec<String>>,
+    /// Disable default features (`--no-default-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub no_default_features: Option<bool>,
+    /// Enable all features (`--all-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub all_features: Option<bool>,
 }
 
 /// MCP `ServerHandler` exposing the `rust-docs-mcp` tools.
@@ -222,12 +231,22 @@ impl McpServer {
     }
 }
 
+/// Raw caller feature flags shared by `get_item`, `search_items`, and `crate_overview`.
+#[derive(Debug, Default)]
+pub(crate) struct FeatureFlags {
+    pub(crate) features: Option<Vec<String>>,
+    pub(crate) no_default_features: Option<bool>,
+    pub(crate) all_features: Option<bool>,
+}
+
 /// Validated crate target resolved to a concrete version and cache slot.
 pub(crate) struct CrateTarget {
     pub(crate) name: CrateName,
     pub(crate) version: CrateVersion,
     pub(crate) slot: CacheSlot,
     pub(crate) member: Option<String>,
+    pub(crate) features: FeatureOptions,
+    pub(crate) variant: Option<String>,
 }
 
 struct LoadedCrate {
@@ -260,7 +279,17 @@ impl McpServer {
         params: SearchItemsParams,
     ) -> Result<(String, search::SearchOutput), ToolError> {
         let loaded = self
-            .load_crate(&params.crate_name, params.version.as_deref(), None, None)
+            .load_crate(
+                &params.crate_name,
+                params.version.as_deref(),
+                params.source,
+                params.member.as_deref(),
+                FeatureFlags {
+                    features: params.features,
+                    no_default_features: params.no_default_features,
+                    all_features: params.all_features,
+                },
+            )
             .await?;
         let index = self
             .search
@@ -363,6 +392,11 @@ impl McpServer {
                 params.version.as_deref(),
                 params.source,
                 params.member.as_deref(),
+                FeatureFlags {
+                    features: params.features,
+                    no_default_features: params.no_default_features,
+                    all_features: params.all_features,
+                },
             )
             .await?;
 
@@ -405,6 +439,7 @@ impl McpServer {
         raw_version: Option<&str>,
         source: Option<SourceParam>,
         member: Option<&str>,
+        flags: FeatureFlags,
     ) -> Result<LoadedCrate, ToolError> {
         let target = resolve_target(
             &self.cache,
@@ -413,6 +448,7 @@ impl McpServer {
             raw_version,
             source,
             member,
+            flags,
         )
         .await?;
         let krate = load_target(&self.cache, &self.source, &target).await?;
@@ -427,11 +463,18 @@ pub(crate) async fn resolve_target(
     raw_version: Option<&str>,
     source: Option<SourceParam>,
     member: Option<&str>,
+    flags: FeatureFlags,
 ) -> Result<CrateTarget, ToolError> {
     let name: CrateName = raw_crate.parse()?;
     if let Some(m) = member {
         crate::cache::validate_member_name(m)?;
     }
+    let features = FeatureOptions::new(
+        flags.features,
+        flags.no_default_features,
+        flags.all_features,
+    )?;
+    let variant = features.variant_key()?;
     let explicit = source.map(cache_tools::parse_source_param).transpose()?;
     let (reg_name, spec) = match explicit {
         Some(
@@ -443,12 +486,14 @@ pub(crate) async fn resolve_target(
             | Source::Path { path: _, name: _ }),
         ) => {
             let (slot, resolved_member, version) =
-                sources::resolve_cached_source(cache, src, &name, member)?;
+                sources::resolve_cached_source(cache, src, &name, member, variant.as_deref())?;
             return Ok(CrateTarget {
                 name,
                 version,
                 slot,
                 member: resolved_member,
+                features,
+                variant,
             });
         }
         Some(Source::Registry { name, version }) => (name, version),
@@ -458,7 +503,7 @@ pub(crate) async fn resolve_target(
         }
     };
     let version = cache
-        .resolve_version(&reg_name, &spec, || async {
+        .resolve_version_for(&reg_name, &spec, variant.as_deref(), || async {
             docs_rs
                 .resolve_version(&reg_name, &spec)
                 .await
@@ -471,6 +516,8 @@ pub(crate) async fn resolve_target(
         version,
         slot,
         member: None,
+        features,
+        variant,
     })
 }
 
@@ -479,6 +526,19 @@ pub(crate) async fn load_target(
     docs_rs: &DocsRsClient,
     target: &CrateTarget,
 ) -> Result<Arc<Crate>, ToolError> {
+    let effective_variant = resolve_effective_variant(cache, target).await?;
+    if let Some(vk) = effective_variant {
+        return cache
+            .get_cached_slot(&target.slot, target.member.as_deref(), Some(&vk))
+            .await
+            .ok_or_else(|| {
+                SourceLoadError::Invalid(format!(
+                    "cached docs not found for `{}` ({}); call `cache_crate` with the same features first",
+                    target.name, target.features
+                ))
+                .into()
+            });
+    }
     match &target.slot {
         CacheSlot::Registry { name, version } => {
             cache
@@ -505,6 +565,46 @@ pub(crate) async fn load_target(
                 .into()
             }),
     }
+}
+
+async fn resolve_effective_variant(
+    cache: &DocsCache,
+    target: &CrateTarget,
+) -> Result<Option<String>, ToolError> {
+    if target.variant.is_some() {
+        return Ok(target.variant.clone());
+    }
+    let mut base_dir = cache.slot_dir(&target.slot);
+    if let Some(m) = target.member.as_deref() {
+        base_dir = base_dir.join("members").join(m);
+    }
+    let crate_name = target.name.clone();
+    tokio::task::spawn_blocking(move || {
+        if base_dir.join("docs.json").is_file() {
+            return Ok(None);
+        }
+        let variants = crate::cache::cached_variants_in(&base_dir);
+        match variants.as_slice() {
+            [] => Ok(None),
+            [only] => Ok(Some(only.clone())),
+            many => {
+                let labels: Vec<String> = many
+                    .iter()
+                    .map(|k| {
+                        let meta_path = base_dir.join("variants").join(k).join("variant.json");
+                        read_json::<VariantMetadata>(&meta_path)
+                            .map_or_else(|| k.clone(), |vm| vm.requested.to_string())
+                    })
+                    .collect();
+                Err(SourceLoadError::Invalid(format!(
+                    "multiple feature variants are cached for `{crate_name}` ({}); pass `features`, `no_default_features`, or `all_features` to select one",
+                    labels.join(", ")
+                ))
+                .into())
+            }
+        }
+    })
+    .await?
 }
 
 fn render_targets_blocking(

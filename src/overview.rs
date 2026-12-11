@@ -59,6 +59,15 @@ pub struct CrateOverviewParams {
     /// Optional workspace member name when inspecting a multi-crate Git or Path workspace.
     #[serde(default)]
     pub member: Option<String>,
+    /// Explicit Cargo features matching a `cache_crate` feature build.
+    #[serde(default)]
+    pub features: Option<Vec<String>>,
+    /// Disable default features (`--no-default-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub no_default_features: Option<bool>,
+    /// Enable all features (`--all-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub all_features: Option<bool>,
 }
 
 /// Structured JSON output payload for the `crate_overview` MCP tool.
@@ -124,6 +133,11 @@ pub async fn crate_overview_structured(
         params.version.as_deref(),
         params.source,
         params.member.as_deref(),
+        mcp::FeatureFlags {
+            features: params.features,
+            no_default_features: params.no_default_features,
+            all_features: params.all_features,
+        },
     )
     .await
     .map_err(err)?;

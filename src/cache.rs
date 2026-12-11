@@ -165,6 +165,7 @@ struct CacheKey {
 struct VersionCacheKey {
     crate_name: CrateName,
     spec: VersionSpec,
+    variant: Option<String>,
 }
 
 struct CachedVersion {
@@ -329,9 +330,26 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CrateVersion, E>>,
     {
+        self.resolve_version_for(name, spec, None, resolve_remote)
+            .await
+    }
+
+    pub(crate) async fn resolve_version_for<E, F, Fut>(
+        &self,
+        name: &CrateName,
+        spec: &VersionSpec,
+        variant: Option<&str>,
+        resolve_remote: F,
+    ) -> Result<CrateVersion, E>
+    where
+        E: From<CacheError>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CrateVersion, E>>,
+    {
         let cache_key = VersionCacheKey {
             crate_name: name.clone(),
             spec: spec.clone(),
+            variant: variant.map(str::to_owned),
         };
         let now = Instant::now();
         {
@@ -342,7 +360,7 @@ impl DocsCache {
             }
         }
 
-        if let Some(local) = self.find_cached_version(name, spec).await? {
+        if let Some(local) = self.find_cached_version_for(name, spec, variant).await? {
             self.cache_version(cache_key, local.clone());
             return Ok(local);
         }
@@ -606,18 +624,48 @@ impl DocsCache {
         name: &CrateName,
         spec: &VersionSpec,
     ) -> Result<Option<CrateVersion>, CacheError> {
+        self.find_cached_version_inner(name, spec, None, false)
+            .await
+    }
+
+    async fn find_cached_version_for(
+        &self,
+        name: &CrateName,
+        spec: &VersionSpec,
+        variant: Option<&str>,
+    ) -> Result<Option<CrateVersion>, CacheError> {
+        self.find_cached_version_inner(name, spec, variant, true)
+            .await
+    }
+
+    async fn find_cached_version_inner(
+        &self,
+        name: &CrateName,
+        spec: &VersionSpec,
+        variant: Option<&str>,
+        allow_variants: bool,
+    ) -> Result<Option<CrateVersion>, CacheError> {
+        let variant_owned = variant.map(str::to_owned);
         if let VersionSpec::Exact(ver) = spec {
             let exact = CrateVersion::new(ver.clone());
+            let slot = CacheSlot::registry(name.clone(), exact.clone());
             let key = CacheKey {
-                slot: CacheSlot::registry(name.clone(), exact.clone()),
+                slot: slot.clone(),
                 member: None,
-                variant: None,
+                variant: variant_owned.clone(),
             };
             if self.lru.lock().await.get(&key).is_some() {
                 return Ok(Some(exact));
             }
-            let path = self.crate_json_path(name, &exact);
-            let exists = tokio::task::spawn_blocking(move || path.is_file()).await?;
+            let dir = self.slot_dir(&slot);
+            let exists = tokio::task::spawn_blocking(move || {
+                if allow_variants {
+                    has_cached_docs(&dir, variant_owned.as_deref())
+                } else {
+                    dir.join("docs.json").is_file()
+                }
+            })
+            .await?;
             return Ok(exists.then_some(exact));
         }
 
@@ -628,13 +676,41 @@ impl DocsCache {
             };
             entries
                 .filter_map(Result::ok)
-                .filter(|entry| entry.path().join("docs.json").is_file())
+                .filter(|entry| {
+                    if allow_variants {
+                        has_cached_docs(&entry.path(), variant_owned.as_deref())
+                    } else {
+                        entry.path().join("docs.json").is_file()
+                    }
+                })
                 .filter_map(|entry| entry.file_name().into_string().ok())
                 .filter_map(|raw| Version::parse(&raw).ok())
                 .collect::<Vec<_>>()
         })
         .await?;
         Ok(spec.select(&cached_versions))
+    }
+}
+
+/// Lists sorted cached feature variant keys under `dir/variants/` that contain `docs.json`.
+pub(crate) fn cached_variants_in(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir.join("variants")) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().join("docs.json").is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Returns `true` when `dir` holds a cached `docs.json` for `variant` (or default/any variant when `None`).
+pub(crate) fn has_cached_docs(dir: &Path, variant: Option<&str>) -> bool {
+    match variant {
+        Some(vk) => dir.join("variants").join(vk).join("docs.json").is_file(),
+        None => dir.join("docs.json").is_file() || !cached_variants_in(dir).is_empty(),
     }
 }
 

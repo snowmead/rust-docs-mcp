@@ -340,6 +340,9 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
             focus: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         },
     )
     .await
@@ -391,6 +394,9 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
             focus: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         },
     )
     .await
@@ -411,6 +417,9 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
                 focus: None,
                 source: None,
                 member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
             },
         )
         .await
@@ -581,6 +590,9 @@ async fn live_docs_rs_crate_overview_clap() {
             focus: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         },
     )
     .await
@@ -605,6 +617,9 @@ async fn live_docs_rs_crate_overview_clap() {
             focus: Some("clap::_derive".to_owned()),
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         },
     )
     .await
@@ -654,6 +669,9 @@ async fn explicit_registry_source_uses_source_crate_for_load_and_labels() {
             focus: None,
             source: Some(reg_source.clone()),
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         },
     )
     .await
@@ -675,6 +693,9 @@ async fn explicit_registry_source_uses_source_crate_for_load_and_labels() {
             context_lines: None,
             source: Some(reg_source),
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .expect("lookup_item should resolve explicit registry crate");

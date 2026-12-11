@@ -1107,6 +1107,9 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
                 crate_name: None,
             }),
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();
@@ -1129,6 +1132,9 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
                 crate_name: None,
             }),
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();
@@ -1381,6 +1387,9 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
                 crate_name: None,
             }),
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();
@@ -1458,6 +1467,9 @@ async fn member_validation_rejects_traversal_and_absolute_paths() {
                     crate_name: None,
                 }),
                 member: Some(bad_member.into()),
+                features: None,
+                no_default_features: None,
+                all_features: None,
             })
             .await
             .unwrap_err();
@@ -1482,6 +1494,9 @@ async fn member_validation_rejects_traversal_and_absolute_paths() {
                     crate_name: None,
                 }),
                 member: Some(bad_member.into()),
+                features: None,
+                no_default_features: None,
+                all_features: None,
             },
         )
         .await
@@ -2593,4 +2608,198 @@ async fn path_build_does_not_mark_concurrent_source_edit_as_fresh_but_absorbs_ca
         b.from_cache,
         "Cargo.lock written by cargo during build should be absorbed as fresh"
     );
+}
+
+#[tokio::test]
+async fn read_tools_read_feature_variant_builds() {
+    use rmcp::handler::server::wrapper::Parameters;
+    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::overview::{
+        CrateOverviewParams, OverviewSection, crate_overview_structured,
+    };
+    use rust_docs_mcp::search::SearchItemsParams;
+
+    let src_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(src_dir.path(), "feat-read");
+
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+    let path_str = src_dir.path().display().to_string();
+    let source = Source::Path {
+        path: src_dir.path().to_path_buf(),
+        name: None,
+    };
+
+    // Cache ONLY an explicit `axum` feature variant (no default `docs.json`).
+    let axum_opts = LoadOptions {
+        features: FeatureOptions::new(Some(vec!["axum".into()]), None, None).unwrap(),
+        members: None,
+        force: false,
+        deadline: None,
+    };
+    let loaded = sources::load(&cache, &docs_rs, &source, &axum_opts, None)
+        .await
+        .unwrap();
+    assert!(!loaded.from_cache);
+
+    let path_param = SourceParam::Path {
+        path: path_str.clone(),
+        crate_name: None,
+    };
+
+    // 1. crate_overview reads the sole cached feature variant even when `features` is omitted.
+    let (ov_md, _) = crate_overview_structured(
+        &cache,
+        &docs_rs,
+        CrateOverviewParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            sections: Some(vec![OverviewSection::Structure]),
+            max_depth: None,
+            focus: None,
+            source: Some(path_param.clone()),
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        },
+    )
+    .await
+    .expect("crate_overview should read sole cached feature build");
+    assert!(ov_md.contains("axum_handler"), "got:\n{ov_md}");
+
+    // Also seed a registry feature-only variant (no default `docs.json`).
+    let reg_name: CrateName = "reg-feat".parse().unwrap();
+    let reg_ver = CrateVersion::new("0.1.0".parse().unwrap());
+    let reg_vk = axum_opts.features.variant_key().unwrap().unwrap();
+    let reg_json = fs::read(&loaded.entries[0].json_path).unwrap();
+    let reg_slot = rust_docs_mcp::cache::CacheSlot::registry(reg_name.clone(), reg_ver.clone());
+    let reg_json_path = cache.slot_variant_json_path(&reg_slot, None, Some(&reg_vk));
+    rust_docs_mcp::cache::write_atomic(&reg_json_path, &reg_json).unwrap();
+
+    // Cache a second variant (`actix`) on the Path crate to test disambiguation.
+    let actix_opts = LoadOptions {
+        features: FeatureOptions::new(Some(vec!["actix".into()]), None, None).unwrap(),
+        members: None,
+        force: false,
+        deadline: None,
+    };
+    sources::load(&cache, &docs_rs, &source, &actix_opts, None)
+        .await
+        .unwrap();
+
+    let server = McpServer::new(cache, docs_rs);
+
+    // 2. With two variants cached and no default docs.json, omitting features returns a clear error.
+    let ambig_err = server
+        .lookup_item(GetItemParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            path: Some("axum_handler".into()),
+            items: None,
+            include: None,
+            context_lines: None,
+            source: Some(path_param.clone()),
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ambig_err.contains("multiple feature variants"),
+        "expected ambiguity error, got: {ambig_err}"
+    );
+
+    // 3. Explicit `features` selects the exact variant across get_item, search_items, and crate_overview.
+    let axum_md = server
+        .lookup_item(GetItemParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            path: Some("axum_handler".into()),
+            items: None,
+            include: None,
+            context_lines: None,
+            source: Some(path_param.clone()),
+            member: None,
+            features: Some(vec!["axum".into()]),
+            no_default_features: None,
+            all_features: None,
+        })
+        .await
+        .expect("get_item with features=[axum] should succeed");
+    assert!(axum_md.contains("axum_handler"), "got:\n{axum_md}");
+
+    let actix_search = server
+        .search_items(Parameters(SearchItemsParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            query: Some("handler".into()),
+            mode: None,
+            kind: None,
+            path: None,
+            limit: Some(10),
+            source: Some(path_param.clone()),
+            member: None,
+            features: Some(vec!["actix".into()]),
+            no_default_features: None,
+            all_features: None,
+        }))
+        .await
+        .expect("search_items with features=[actix] should succeed");
+    assert!(
+        actix_search.text.contains("actix_handler"),
+        "got:\n{}",
+        actix_search.text
+    );
+    assert!(
+        !actix_search.text.contains("axum_handler"),
+        "got:\n{}",
+        actix_search.text
+    );
+
+    // 4. Registry feature-only variant works offline in get_item and search_items.
+    let reg_search = server
+        .search_items(Parameters(SearchItemsParams {
+            crate_name: "reg-feat".into(),
+            version: None,
+            query: Some("axum".into()),
+            mode: None,
+            kind: None,
+            path: None,
+            limit: Some(10),
+            source: None,
+            member: None,
+            features: Some(vec!["axum".into()]),
+            no_default_features: None,
+            all_features: None,
+        }))
+        .await
+        .expect("registry search_items with features=[axum] should succeed offline");
+    assert!(
+        reg_search.text.contains("axum_handler"),
+        "got:\n{}",
+        reg_search.text
+    );
+
+    let reg_item = server
+        .lookup_item(GetItemParams {
+            crate_name: "reg-feat".into(),
+            version: None,
+            path: Some("axum_handler".into()),
+            items: None,
+            include: None,
+            context_lines: None,
+            source: None,
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        })
+        .await
+        .expect("registry get_item should read sole cached feature variant offline");
+    assert!(reg_item.contains("axum_handler"), "got:\n{reg_item}");
 }

@@ -1861,6 +1861,7 @@ pub(crate) fn resolve_cached_source(
     source: &Source,
     crate_name: &CrateName,
     member: Option<&str>,
+    variant: Option<&str>,
 ) -> Result<(CacheSlot, Option<String>, CrateVersion), SourceLoadError> {
     let slot = match source {
         Source::Path { path, name: _ } => {
@@ -1992,14 +1993,12 @@ pub(crate) fn resolve_cached_source(
     let resolved_member = if let Some(m) = member {
         crate::cache::validate_member_name(m)?;
         Some(m.to_owned())
-    } else if slot_dir.join("docs.json").is_file() {
+    } else if crate::cache::has_cached_docs(&slot_dir, variant) {
         None
-    } else if slot_dir
-        .join("members")
-        .join(crate_name.as_str())
-        .join("docs.json")
-        .is_file()
-    {
+    } else if crate::cache::has_cached_docs(
+        &slot_dir.join("members").join(crate_name.as_str()),
+        variant,
+    ) {
         Some(crate_name.as_str().to_owned())
     } else {
         return Err(SourceLoadError::Invalid(format!(
@@ -2573,7 +2572,7 @@ beta-aarch64-apple-darwin
                 reference: GitRef::Rev(rev.to_owned()),
                 name: None,
             };
-            resolve_cached_source(&cache, &src, &crate_name, None)
+            resolve_cached_source(&cache, &src, &crate_name, None, None)
         };
 
         // Ambiguous prefix matching two cached commits MUST error instead of picking the first.

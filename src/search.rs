@@ -2,6 +2,7 @@
 //!
 //! [`Crate`]: crate::rustdoc::Crate
 
+use crate::cache_tools::SourceParam;
 use crate::domain::{CrateName, CrateVersion};
 use crate::rustdoc::{Crate, Item, ItemId, ItemKind, LOCAL_CRATE_ID};
 use rmcp::schemars;
@@ -47,6 +48,21 @@ pub struct SearchItemsParams {
     pub path: Option<String>,
     /// Maximum number of one-line rows to return (default: `20`, max: `200`).
     pub limit: Option<usize>,
+    /// Optional explicit source (`registry`, `git`, or `path`) to search cached Git or Path entries.
+    #[serde(default)]
+    pub source: Option<SourceParam>,
+    /// Optional workspace member name when searching a multi-crate Git or Path workspace.
+    #[serde(default)]
+    pub member: Option<String>,
+    /// Explicit Cargo features matching a `cache_crate` feature build.
+    #[serde(default)]
+    pub features: Option<Vec<String>>,
+    /// Disable default features (`--no-default-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub no_default_features: Option<bool>,
+    /// Enable all features (`--all-features`), matching a `cache_crate` build.
+    #[serde(default)]
+    pub all_features: Option<bool>,
 }
 
 /// Matching mode for [`SearchIndex::search`].

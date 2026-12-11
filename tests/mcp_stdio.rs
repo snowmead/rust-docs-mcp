@@ -385,6 +385,9 @@ async fn live_docs_rs_get_item_serde_deserialize() {
             context_lines: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();
@@ -404,6 +407,9 @@ async fn live_docs_rs_get_item_serde_deserialize() {
             context_lines: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap_err();

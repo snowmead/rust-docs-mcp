@@ -516,6 +516,9 @@ async fn get_item_source_inclusion_and_target_validation() {
             context_lines: Some(2),
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();
@@ -539,6 +542,9 @@ async fn get_item_source_inclusion_and_target_validation() {
             context_lines: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap_err();
@@ -554,6 +560,9 @@ async fn get_item_source_inclusion_and_target_validation() {
             context_lines: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap_err();
@@ -574,6 +583,9 @@ async fn get_item_source_inclusion_and_target_validation() {
             context_lines: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();
@@ -592,6 +604,9 @@ async fn get_item_source_inclusion_and_target_validation() {
             context_lines: None,
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap_err();
@@ -608,6 +623,9 @@ async fn get_item_source_inclusion_and_target_validation() {
             context_lines: Some(10_000),
             source: None,
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();
@@ -640,6 +658,11 @@ async fn live_docs_rs_search_items_auto_caches_on_first_use() {
             kind: None,
             path: None,
             limit: Some(5),
+            source: None,
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         }))
         .await
         .unwrap();
@@ -731,6 +754,9 @@ async fn get_item_include_source_uses_git_and_path_slot_roots() {
                 crate_name: None,
             }),
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();
@@ -756,6 +782,9 @@ async fn get_item_include_source_uses_git_and_path_slot_roots() {
                 crate_name: None,
             }),
             member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
         })
         .await
         .unwrap();

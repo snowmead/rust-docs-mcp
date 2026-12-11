@@ -392,6 +392,9 @@ pub(crate) async fn read_resource(
                 context_lines: None,
                 source: None,
                 member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
             };
             let md = server
                 .lookup_item(params)
