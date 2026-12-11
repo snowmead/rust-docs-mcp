@@ -1,8 +1,7 @@
 [![rust-docs banner](./assets/rust_docs_banner.jpeg)](https://github.com/snowmead/rust-docs-mcp)
 
-[![Crates.io](https://img.shields.io/crates/v/rust-docs-mcp.svg)](https://crates.io/crates/rust-docs-mcp)
+[![Release](https://img.shields.io/github/v/release/snowmead/rust-docs-mcp)](https://github.com/snowmead/rust-docs-mcp/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Discord](https://img.shields.io/badge/Discord-Join%20Server-7289DA?logo=discord&logoColor=white)](https://discord.gg/ak2yTNN7)
 [![CI](https://github.com/snowmead/rust-docs-mcp/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/snowmead/rust-docs-mcp/actions/workflows/rust.yml)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/snowmead/rust-docs-mcp)
 
@@ -42,7 +41,7 @@ MSYS2). Installer options: `--install-dir DIR`, `--version vX.Y.Z`,
 ### Cargo
 
 ```sh
-cargo install rust-docs-mcp
+cargo install --locked --git https://github.com/snowmead/rust-docs-mcp --tag v1.0.0
 ```
 
 This needs Rust 1.100 or newer. It does not change your Claude Code settings.

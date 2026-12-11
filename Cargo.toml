@@ -14,6 +14,7 @@ repository = "https://github.com/snowmead/rust-docs-mcp"
 readme = "README.md"
 keywords = ["mcp", "rust", "documentation", "rustdoc", "docs-rs"]
 categories = ["development-tools", "command-line-utilities"]
+exclude = [".claude", ".github", "assets", "bench", "CLAUDE.md"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
