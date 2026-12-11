@@ -8,10 +8,8 @@ use crate::rustdoc::{Crate, Item, ItemId, ItemKind, LOCAL_CRATE_ID};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex as StdMutex, Weak};
 use thiserror::Error;
 
 /// Default maximum number of rows returned by [`SearchIndex::search`].
@@ -461,82 +459,6 @@ pub fn format_results(
     out.trim_end().to_owned()
 }
 
-/// In-memory LRU cache of [`SearchIndex`] instances keyed by loaded [`Crate`] identity.
-pub struct SearchCache {
-    capacity: NonZeroUsize,
-    entries: StdMutex<VecDeque<CachedIndex>>,
-}
-
-impl SearchCache {
-    /// Creates an empty search index cache with the given capacity.
-    pub fn new(capacity: NonZeroUsize) -> Self {
-        Self {
-            capacity,
-            entries: StdMutex::new(VecDeque::new()),
-        }
-    }
-
-    /// Returns a cached [`SearchIndex`] for `krate`, building it on a blocking worker thread on miss.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`tokio::task::JoinError`] if the blocking build task panics or is cancelled.
-    pub async fn get_or_build_async(
-        &self,
-        krate: Arc<Crate>,
-        crate_name: CrateName,
-    ) -> Result<Arc<SearchIndex>, tokio::task::JoinError> {
-        if let Some(hit) = self.lookup(Arc::as_ptr(&krate)) {
-            return Ok(hit);
-        }
-        let krate_for_build = Arc::clone(&krate);
-        let built = tokio::task::spawn_blocking(move || {
-            Arc::new(SearchIndex::build(&krate_for_build, &crate_name))
-        })
-        .await?;
-        Ok(self.insert(&krate, built))
-    }
-
-    fn lookup(&self, ptr: *const Crate) -> Option<Arc<SearchIndex>> {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|e| e.krate.strong_count() > 0);
-        let pos = guard
-            .iter()
-            .position(|e| std::ptr::eq(e.krate.as_ptr(), ptr))?;
-        let entry = guard.remove(pos)?;
-        let hit = Arc::clone(&entry.index);
-        guard.push_back(entry);
-        Some(hit)
-    }
-
-    fn insert(&self, krate: &Arc<Crate>, built: Arc<SearchIndex>) -> Arc<SearchIndex> {
-        let ptr = Arc::as_ptr(krate);
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|e| e.krate.strong_count() > 0);
-        if let Some(pos) = guard
-            .iter()
-            .position(|e| std::ptr::eq(e.krate.as_ptr(), ptr))
-            && let Some(entry) = guard.remove(pos)
-        {
-            let hit = Arc::clone(&entry.index);
-            guard.push_back(entry);
-            return hit;
-        }
-        if guard.len() >= self.capacity.get() {
-            guard.pop_front();
-        }
-        guard.push_back(CachedIndex {
-            krate: Arc::downgrade(krate),
-            index: Arc::clone(&built),
-        });
-        built
-    }
-}
-
-struct CachedIndex {
-    krate: Weak<Crate>,
-    index: Arc<SearchIndex>,
-}
 #[derive(Clone, Copy)]
 struct Posting {
     entry_idx: u32,

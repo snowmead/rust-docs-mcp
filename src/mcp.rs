@@ -1,16 +1,13 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
-use crate::cache::{CacheError, CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache};
+use crate::cache::{CacheError, CacheSlot, Docs, DocsCache};
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::query::{self, IncludeSection, ItemSelector, QueryError};
-use crate::rustdoc::Crate;
-use crate::search::{
-    self, DEFAULT_SEARCH_LIMIT, SearchCache, SearchError, SearchItemsParams, SearchQuery,
-};
+use crate::search::{self, DEFAULT_SEARCH_LIMIT, SearchError, SearchItemsParams, SearchQuery};
 use crate::source::{
     self, DEFAULT_CONTEXT_LINES, MAX_CONTEXT_LINES, SourceReadError, SourceReader,
 };
@@ -115,7 +112,6 @@ pub struct GetItemParams {
 #[derive(Clone)]
 pub struct McpServer {
     cache: Arc<DocsCache>,
-    search: Arc<SearchCache>,
     source: DocsRsClient,
     tasks: TaskManager,
     tool_router: ToolRouter<Self>,
@@ -129,7 +125,6 @@ impl McpServer {
         surface::apply_tool_metadata(&mut tool_router);
         Self {
             cache: Arc::new(cache),
-            search: Arc::new(SearchCache::new(DEFAULT_LRU_CAPACITY)),
             source,
             tasks: TaskManager::new(),
             tool_router,
@@ -251,7 +246,7 @@ pub(crate) struct CrateTarget {
 
 struct LoadedCrate {
     target: CrateTarget,
-    krate: Arc<Crate>,
+    krate: Arc<Docs>,
 }
 
 struct RenderedItems {
@@ -279,30 +274,30 @@ impl McpServer {
                 },
             )
             .await?;
-        let index = self
-            .search
-            .get_or_build_async(Arc::clone(&loaded.krate), loaded.target.name.clone())
-            .await?;
-        let results = index.search(&SearchQuery {
-            query: params.query.as_deref(),
-            mode: params.mode.unwrap_or_default(),
-            kind: params.kind,
-            path_filter: params.path.as_deref(),
-            limit: params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
-        })?;
-        let text = search::format_results(
-            &loaded.target.name,
-            &loaded.target.version,
-            params.query.as_deref(),
-            &results,
-        );
-        let data = search::SearchOutput::from_results(
-            &loaded.target.name,
-            &loaded.target.version,
-            params.query.as_deref(),
-            &results,
-        );
-        Ok((text, data))
+        tokio::task::spawn_blocking(move || {
+            let index = loaded.krate.search_index(&loaded.target.name);
+            let results = index.search(&SearchQuery {
+                query: params.query.as_deref(),
+                mode: params.mode.unwrap_or_default(),
+                kind: params.kind,
+                path_filter: params.path.as_deref(),
+                limit: params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+            })?;
+            let text = search::format_results(
+                &loaded.target.name,
+                &loaded.target.version,
+                params.query.as_deref(),
+                &results,
+            );
+            let data = search::SearchOutput::from_results(
+                &loaded.target.name,
+                &loaded.target.version,
+                params.query.as_deref(),
+                &results,
+            );
+            Ok((text, data))
+        })
+        .await?
     }
 
     /// Executes `get_item` returning a typed [`ToolError`].
@@ -370,9 +365,6 @@ impl McpServer {
         if !is_batch && parsed_targets[0].is_err() {
             return Err(parsed_targets.remove(0).unwrap_err().into());
         }
-        let needs_id_paths = parsed_targets
-            .iter()
-            .any(|res| matches!(res, Ok(ItemSelector::Id(_))));
 
         let loaded = self
             .load_crate(
@@ -387,16 +379,6 @@ impl McpServer {
                 },
             )
             .await?;
-
-        let search_index = if needs_id_paths {
-            Some(
-                self.search
-                    .get_or_build_async(Arc::clone(&loaded.krate), loaded.target.name.clone())
-                    .await?,
-            )
-        } else {
-            None
-        };
 
         let sections = params
             .include
@@ -438,7 +420,6 @@ impl McpServer {
         tokio::task::spawn_blocking(move || {
             render_targets_blocking(
                 loaded,
-                search_index.as_deref(),
                 &cache,
                 raw_targets,
                 parsed_targets,
@@ -542,7 +523,7 @@ pub(crate) async fn load_target(
     cache: &DocsCache,
     docs_rs: &DocsRsClient,
     target: &CrateTarget,
-) -> Result<Arc<Crate>, ToolError> {
+) -> Result<Arc<Docs>, ToolError> {
     let effective_variant = resolve_effective_variant(cache, target).await?;
     if let Some(vk) = effective_variant {
         return cache
@@ -624,10 +605,8 @@ async fn resolve_effective_variant(
     .await?
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_targets_blocking(
     loaded: LoadedCrate,
-    search_index: Option<&search::SearchIndex>,
     cache: &DocsCache,
     raw_targets: Vec<String>,
     parsed_targets: Vec<Result<ItemSelector, DomainError>>,
@@ -645,7 +624,6 @@ fn render_targets_blocking(
             loaded.target.version.clone(),
         )
     });
-    let id_paths = search_index.map(search::SearchIndex::id_paths);
 
     let is_batch = raw_targets.len() > 1;
     let mut blocks = Vec::with_capacity(raw_targets.len());
@@ -658,6 +636,8 @@ fn render_targets_blocking(
             Err(err) => (raw, Err(err.into())),
             Ok(selector) => {
                 let label = selector.to_string();
+                let id_paths = matches!(selector, ItemSelector::Id(_))
+                    .then(|| loaded.krate.search_index(&loaded.target.name).id_paths());
                 let rendered = query::resolve_selector_all(
                     &loaded.krate,
                     &loaded.target.name,

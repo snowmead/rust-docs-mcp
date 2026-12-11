@@ -3,6 +3,7 @@
 
 use crate::domain::{CrateName, CrateVersion, VersionSpec};
 use crate::rustdoc::{self, Crate, RustdocError};
+use crate::search::SearchIndex;
 use core::mem::DropGuard;
 use etcetera::HomeDirError;
 use etcetera::base_strategy::{BaseStrategy as _, choose_native_strategy};
@@ -13,8 +14,9 @@ use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::Write as _;
 use std::num::NonZeroUsize;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -185,9 +187,46 @@ struct CachedVersion {
     expires_at: Instant,
 }
 
+/// Parsed rustdoc [`Crate`] paired with a lazily built [`SearchIndex`].
+pub struct Docs {
+    krate: Crate,
+    search: OnceLock<SearchIndex>,
+}
+
+impl Docs {
+    fn new(krate: Crate) -> Self {
+        Self {
+            krate,
+            search: OnceLock::new(),
+        }
+    }
+
+    /// Returns the cached [`SearchIndex`] for this crate, building it once on first use.
+    pub fn search_index(&self, name: &CrateName) -> &SearchIndex {
+        self.search
+            .get_or_init(|| SearchIndex::build(&self.krate, name))
+    }
+}
+
+impl std::fmt::Debug for Docs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Docs")
+            .field("format_version", &self.krate.format_version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Deref for Docs {
+    type Target = Crate;
+
+    fn deref(&self) -> &Self::Target {
+        &self.krate
+    }
+}
+
 struct LruEntry {
     key: CacheKey,
-    krate: Arc<Crate>,
+    krate: Arc<Docs>,
 }
 
 struct LruCache {
@@ -203,7 +242,7 @@ impl LruCache {
         }
     }
 
-    fn get(&mut self, key: &CacheKey) -> Option<Arc<Crate>> {
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<Docs>> {
         let pos = self.entries.iter().position(|entry| entry.key == *key)?;
         let entry = self.entries.remove(pos)?;
         let krate = Arc::clone(&entry.krate);
@@ -211,7 +250,7 @@ impl LruCache {
         Some(krate)
     }
 
-    fn insert(&mut self, key: CacheKey, krate: Arc<Crate>) {
+    fn insert(&mut self, key: CacheKey, krate: Arc<Docs>) {
         if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
             self.entries.remove(pos);
         } else if self.entries.len() >= self.capacity.get() {
@@ -372,7 +411,7 @@ impl DocsCache {
         Ok(resolved)
     }
 
-    /// Returns a parsed [`Crate`] from memory, from disk, or by running `fetch`
+    /// Returns a parsed [`Docs`] entry from memory, from disk, or by running `fetch`
     /// under a per-crate lock and atomically persisting the decoded JSON to disk.
     ///
     /// # Errors
@@ -383,7 +422,7 @@ impl DocsCache {
         name: &CrateName,
         version: &CrateVersion,
         fetch: F,
-    ) -> Result<Arc<Crate>, E>
+    ) -> Result<Arc<Docs>, E>
     where
         E: From<CacheError>,
         F: FnOnce() -> Fut,
@@ -393,13 +432,13 @@ impl DocsCache {
             .await
     }
 
-    /// Returns a cached [`Crate`] for `(slot, member, variant)` without fetching.
+    /// Returns a cached [`Docs`] entry for `(slot, member, variant)` without fetching.
     pub(crate) async fn get_cached_slot(
         &self,
         slot: &CacheSlot,
         member: Option<&str>,
         variant: Option<&str>,
-    ) -> Option<Arc<Crate>> {
+    ) -> Option<Arc<Docs>> {
         if member.is_some_and(|m| !is_single_normal_component(m))
             || variant.is_some_and(|v| !is_single_normal_component(v))
         {
@@ -429,7 +468,7 @@ impl DocsCache {
         variant: Option<&str>,
         force: bool,
         fetch: F,
-    ) -> Result<Arc<Crate>, E>
+    ) -> Result<Arc<Docs>, E>
     where
         E: From<CacheError>,
         F: FnOnce() -> Fut,
@@ -457,7 +496,7 @@ impl DocsCache {
         variant: Option<&str>,
         force: bool,
         fetch: F,
-    ) -> Result<Arc<Crate>, E>
+    ) -> Result<Arc<Docs>, E>
     where
         E: From<CacheError>,
         F: FnOnce() -> Fut,
@@ -501,7 +540,7 @@ impl DocsCache {
             return Ok(hit);
         }
         let parsed = decode_parse_and_store(json_path, fetch().await?).await?;
-        let krate = Arc::new(parsed);
+        let krate = Arc::new(Docs::new(parsed));
         self.lru.lock().await.insert(key, Arc::clone(&krate));
         Ok(krate)
     }
@@ -510,14 +549,14 @@ impl DocsCache {
         &self,
         key: &CacheKey,
         json_path: &Path,
-    ) -> Result<Option<Arc<Crate>>, CacheError> {
+    ) -> Result<Option<Arc<Docs>>, CacheError> {
         if let Some(hit) = self.lru.lock().await.get(key) {
             return Ok(Some(hit));
         }
         let Some(parsed) = read_cached_crate(json_path.to_path_buf()).await? else {
             return Ok(None);
         };
-        let krate = Arc::new(parsed);
+        let krate = Arc::new(Docs::new(parsed));
         self.lru
             .lock()
             .await
