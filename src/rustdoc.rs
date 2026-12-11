@@ -55,6 +55,11 @@ impl ItemId {
     pub const fn new(raw: u32) -> Self {
         Self { raw }
     }
+
+    /// Returns the numeric rustdoc identifier.
+    pub const fn as_u32(self) -> u32 {
+        self.raw
+    }
 }
 
 impl fmt::Display for ItemId {

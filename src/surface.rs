@@ -84,8 +84,15 @@ pub fn apply_tool_metadata<S>(router: &mut ToolRouter<S>) {
             );
             if !spec.structured_output {
                 route.attr.output_schema = None;
-            } else if spec.name == "cache_status" && route.attr.output_schema.is_none() {
-                route.attr.output_schema = Some(output_schema::<CacheStatus>());
+            } else if route.attr.output_schema.is_none() {
+                route.attr.output_schema = match spec.name {
+                    "cache_status" => Some(output_schema::<CacheStatus>()),
+                    "crate_overview" => {
+                        Some(output_schema::<crate::overview::CrateOverviewOutput>())
+                    }
+                    "search_items" => Some(output_schema::<crate::search::SearchOutput>()),
+                    _ => None,
+                };
             }
         }
     }

@@ -642,5 +642,6 @@ async fn live_docs_rs_search_items_auto_caches_on_first_use() {
         }))
         .await
         .unwrap();
-    assert!(out.contains("itoa::Buffer"), "got:\n{out}");
+    assert!(out.text.contains("itoa::Buffer"), "got:\n{}", out.text);
+    assert!(out.data.hits.iter().any(|h| h.path == "itoa::Buffer"));
 }

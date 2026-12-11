@@ -191,6 +191,68 @@ pub struct SearchResults<'a> {
     pub total: usize,
 }
 
+/// Structured JSON output payload for the `search_items` MCP tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct SearchOutput {
+    /// Crate name.
+    #[serde(rename = "crate")]
+    pub crate_name: String,
+    /// Resolved crate version.
+    pub version: String,
+    /// Trimmed query string when a search query was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Total number of matching items before truncation.
+    pub total: usize,
+    /// Top matching items up to the requested limit.
+    pub hits: Vec<SearchHit>,
+}
+
+/// One matching item row inside [`SearchOutput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+pub struct SearchHit {
+    /// Numeric rustdoc item ID.
+    pub id: u32,
+    /// Canonical public `::`-joined item path.
+    pub path: String,
+    /// Item kind tag (for example `"struct"`, `"fn"`, `"macro"`).
+    pub kind: String,
+    /// One-line documentation summary.
+    pub summary: String,
+}
+
+impl SearchOutput {
+    /// Builds a structured [`SearchOutput`] from [`SearchResults`].
+    pub fn from_results(
+        crate_name: &CrateName,
+        version: &CrateVersion,
+        query: Option<&str>,
+        results: &SearchResults<'_>,
+    ) -> Self {
+        Self {
+            crate_name: crate_name.as_str().to_owned(),
+            version: version.to_string(),
+            query: query
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_owned),
+            total: results.total,
+            hits: results
+                .hits
+                .iter()
+                .map(|hit| SearchHit {
+                    id: hit.id.as_u32(),
+                    path: hit.path.clone(),
+                    kind: hit.kind.clone(),
+                    summary: hit.summary.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// In-memory token and fuzzy index for a single parsed [`Crate`].
 pub struct SearchIndex {
     entries: Vec<SearchEntry>,

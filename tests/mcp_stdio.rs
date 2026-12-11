@@ -7,6 +7,7 @@ use rust_docs_mcp::domain::{CrateName, CrateVersion};
 use rust_docs_mcp::mcp::{GetItemParams, McpServer, ToolError};
 use rust_docs_mcp::query::IncludeSection;
 use rust_docs_mcp::rustdoc;
+use rust_docs_mcp::surface::TOOL_SPECS;
 use serde_json::{Value, json};
 use std::io::BufReader;
 use std::path::Path;
@@ -78,28 +79,47 @@ fn mcp_stdio_get_item_and_errors_against_fixture() {
         &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     );
 
-    // 2. Verify tools/list metadata, titles, and annotations for get_item and search_items.
+    // 2. Verify tools/list metadata, titles, annotations, and outputSchema against TOOL_SPECS.
     send_json(
         &mut stdin,
         &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
     );
     let list_resp = read_json_line(&mut stdout);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert!(tools.len() >= 3);
-    for (name, title) in [
-        ("get_item", "Get Rust Item Documentation"),
-        ("search_items", "Search Crate Items"),
-        ("crate_overview", "Inspect Crate Overview"),
-    ] {
+    assert_eq!(tools.len(), TOOL_SPECS.len());
+    for spec in TOOL_SPECS {
         let tool = tools
             .iter()
-            .find(|t| t["name"] == name)
-            .unwrap_or_else(|| panic!("missing tool `{name}` in tools/list"));
-        assert_eq!(tool["title"], title);
-        assert_eq!(tool["annotations"]["readOnlyHint"], true);
-        assert_eq!(tool["annotations"]["destructiveHint"], false);
-        assert_eq!(tool["annotations"]["idempotentHint"], true);
-        assert_eq!(tool["annotations"]["openWorldHint"], true);
+            .find(|t| t["name"] == spec.name)
+            .unwrap_or_else(|| panic!("missing tool `{}` in tools/list", spec.name));
+        let [ro, d, id, ow] = spec.hints;
+        assert_eq!(tool["title"], spec.title, "{} title", spec.name);
+        assert_eq!(
+            tool["annotations"]["readOnlyHint"], ro,
+            "{} readOnly",
+            spec.name
+        );
+        assert_eq!(
+            tool["annotations"]["destructiveHint"], d,
+            "{} destructive",
+            spec.name
+        );
+        assert_eq!(
+            tool["annotations"]["idempotentHint"], id,
+            "{} idempotent",
+            spec.name
+        );
+        assert_eq!(
+            tool["annotations"]["openWorldHint"], ow,
+            "{} openWorld",
+            spec.name
+        );
+        assert_eq!(
+            tool.get("outputSchema").is_some(),
+            spec.structured_output,
+            "{} outputSchema presence",
+            spec.name
+        );
     }
 
     // 3. Call get_item on a cached fixture (zero network).
@@ -227,6 +247,14 @@ fn mcp_stdio_get_item_and_errors_against_fixture() {
     assert!(
         search_text.contains("`semver::Version` (struct, #75)"),
         "got:\n{search_text}"
+    );
+    assert_eq!(
+        search_resp["result"]["structuredContent"]["crate"],
+        "semver"
+    );
+    assert_eq!(
+        search_resp["result"]["structuredContent"]["hits"][0]["path"],
+        "semver::Version"
     );
 
     // 8. Batch get_item mixing Rust path, numeric item ID, and a missing item.

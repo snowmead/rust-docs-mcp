@@ -479,6 +479,10 @@ fn mcp_stdio_crate_overview_works_offline_for_docs_rs_only_cache() {
     assert_eq!(tool["annotations"]["destructiveHint"], false);
     assert_eq!(tool["annotations"]["idempotentHint"], true);
     assert_eq!(tool["annotations"]["openWorldHint"], true);
+    assert!(
+        tool.get("outputSchema").is_some(),
+        "crate_overview should publish outputSchema"
+    );
 
     // 2. Call crate_overview with all 4 sections + focus + max_depth.
     send_json(
@@ -517,6 +521,13 @@ fn mcp_stdio_crate_overview_works_offline_for_docs_rs_only_cache() {
     assert!(
         text.contains("Unavailable for docs.rs-only crates"),
         "got:\n{text}"
+    );
+    assert_eq!(resp["result"]["structuredContent"]["crate"], "semver");
+    assert_eq!(resp["result"]["structuredContent"]["version"], "1.0.28");
+    assert!(
+        resp["result"]["structuredContent"]["structure"]
+            .as_str()
+            .is_some_and(|s| s.contains("pub struct semver::Version"))
     );
 
     // 3. Invalid focus path returns a real MCP tool error (isError: true).

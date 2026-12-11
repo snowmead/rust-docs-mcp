@@ -150,8 +150,14 @@ impl McpServer {
     pub async fn crate_overview(
         &self,
         Parameters(params): Parameters<crate::overview::CrateOverviewParams>,
-    ) -> Result<String, String> {
-        crate::overview::crate_overview(&self.cache, &self.source, params).await
+    ) -> Result<surface::StructuredResult<crate::overview::CrateOverviewOutput>, String> {
+        let (text, data) =
+            crate::overview::crate_overview_structured(&self.cache, &self.source, params).await?;
+        Ok(surface::StructuredResult {
+            text,
+            data,
+            links: Vec::new(),
+        })
     }
 
     /// Search or browse items in a crate using an in-memory fuzzy/exact index; caches crates.io misses on first use.
@@ -159,8 +165,16 @@ impl McpServer {
     pub async fn search_items(
         &self,
         Parameters(params): Parameters<SearchItemsParams>,
-    ) -> Result<String, String> {
-        self.run_search(params).await.map_err(|e| e.to_string())
+    ) -> Result<surface::StructuredResult<search::SearchOutput>, String> {
+        let (text, data) = self
+            .run_search_structured(params)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(surface::StructuredResult {
+            text,
+            data,
+            links: Vec::new(),
+        })
     }
 
     /// Cache rustdoc JSON for a crates.io crate, Git repository, or local path (with optional workspace members and Cargo features). Explicit features, Git, and path sources build locally with nightly `cargo rustdoc`, which runs the crate's build code.
@@ -229,6 +243,15 @@ impl McpServer {
     /// Returns [`ToolError`] if input validation, version resolution, fetching,
     /// caching, parsing, or search fails.
     pub async fn run_search(&self, params: SearchItemsParams) -> Result<String, ToolError> {
+        self.run_search_structured(params)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    async fn run_search_structured(
+        &self,
+        params: SearchItemsParams,
+    ) -> Result<(String, search::SearchOutput), ToolError> {
         let loaded = self
             .load_crate(&params.crate_name, params.version.as_deref(), None, None)
             .await?;
@@ -243,12 +266,19 @@ impl McpServer {
             path_filter: params.path.as_deref(),
             limit: params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
         })?;
-        Ok(search::format_results(
+        let text = search::format_results(
             &loaded.name,
             &loaded.version,
             params.query.as_deref(),
             &results,
-        ))
+        );
+        let data = search::SearchOutput::from_results(
+            &loaded.name,
+            &loaded.version,
+            params.query.as_deref(),
+            &results,
+        );
+        Ok((text, data))
     }
 
     /// Executes `get_item` returning a typed [`ToolError`].
