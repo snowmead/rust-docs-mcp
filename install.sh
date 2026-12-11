@@ -9,8 +9,12 @@ RELEASE_URL="${RUST_DOCS_MCP_RELEASE_URL:-}"
 VERSION="latest"
 DRY_RUN=0
 TEMP_DIR=""
+STAGED_FILES=()
 
 cleanup() {
+    if [[ "${#STAGED_FILES[@]}" -gt 0 ]]; then
+        rm -f "${STAGED_FILES[@]}"
+    fi
     if [[ -n "${TEMP_DIR}" && -d "${TEMP_DIR}" ]]; then
         rm -rf "${TEMP_DIR}"
     fi
@@ -188,9 +192,11 @@ download_verified_release() {
 install_binary_file() {
     local src="$1"
     local dest="${INSTALL_DIR}/rust-docs-mcp"
-    local staged="${INSTALL_DIR}/.rust-docs-mcp.tmp.$$"
+    local staged
 
     mkdir -p "${INSTALL_DIR}"
+    staged="$(mktemp "${INSTALL_DIR}/.rust-docs-mcp.XXXXXX")"
+    STAGED_FILES+=("${staged}")
     cp "${src}" "${staged}"
     chmod 0755 "${staged}"
     mv -f "${staged}" "${dest}"
@@ -506,10 +512,12 @@ PY
             local orig_mode bak_tmp tmp_settings
             orig_mode="$(file_mode "${real_target}")"
             bak_tmp="$(mktemp "${real_dir}/.settings.bak.XXXXXX")"
+            STAGED_FILES+=("${bak_tmp}")
             cp "${real_target}" "${bak_tmp}"
             chmod "${orig_mode}" "${bak_tmp}"
             mv -f "${bak_tmp}" "${real_target}.bak"
             tmp_settings="$(mktemp "${real_dir}/.settings.XXXXXX")"
+            STAGED_FILES+=("${tmp_settings}")
             printf '%s\n' "${updated_json}" | tee "${tmp_settings}" >/dev/null
             chmod "${orig_mode}" "${tmp_settings}"
             mv -f "${tmp_settings}" "${real_target}"

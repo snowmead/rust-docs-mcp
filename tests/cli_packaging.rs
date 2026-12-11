@@ -1067,3 +1067,65 @@ fn install_sh_jq_leaves_empty_settings_file_untouched() {
         assert!(!tmp.path().join(format!("{name}.json.bak")).exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_uses_mktemp_for_staging_and_cleans_up_on_failure() {
+    let script = fs::read_to_string(install_sh_path()).unwrap();
+    assert!(
+        !script.contains(".tmp.$$"),
+        "install.sh must use mktemp rather than predictable .tmp.$$ staging names"
+    );
+
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let release_dir = tmp.path().join("release");
+    let install_dir = tmp.path().join("bin");
+    let shim_dir = tmp.path().join("shim");
+    fs::create_dir_all(&release_dir).unwrap();
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&shim_dir).unwrap();
+
+    // Failing chmod shim forces failure right after mktemp + cp create the staging file.
+    use std::os::unix::fs::PermissionsExt as _;
+    let fake_chmod = shim_dir.join("chmod");
+    fs::write(&fake_chmod, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&fake_chmod, fs::Permissions::from_mode(0o755)).unwrap();
+    let shim_path = format!(
+        "{}:{}",
+        shim_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let payload = b"#!/bin/sh\necho ok\n";
+    let sum = sha256_hex(payload);
+    fs::write(release_dir.join(asset), payload).unwrap();
+    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &shim_path)
+        .args(["--install-dir"])
+        .arg(&install_dir)
+        .args([
+            "--release-url",
+            &format!("file://{}", release_dir.display()),
+        ])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "install should fail when chmod fails");
+
+    let leftover: Vec<_> = fs::read_dir(&install_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".rust-docs-mcp."))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "staging files must be cleaned up on exit, found: {leftover:?}"
+    );
+}
