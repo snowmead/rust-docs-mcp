@@ -1,12 +1,12 @@
 //! Offline tests for CLI `call` dispatch, `doctor --json`, `update` checksum
 //! verification, and `install.sh` allow-list rewriting and `--dry-run`.
 
+mod common;
+
 use clap::Parser as _;
-use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
+use common::fixtures::seed_semver;
 use rust_docs_mcp::cli::{self, Cli, CliError, Command as CliCommand};
 use rust_docs_mcp::doctor::{self, CacheDirStatus, CheckStatus, DoctorProbe};
-use rust_docs_mcp::domain::{CrateName, CrateVersion};
-use rust_docs_mcp::rustdoc;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
@@ -15,8 +15,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
-
-const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
 
 const OLD_TOOLS: &[&str] = &[
     "mcp__rust-docs__cache_crate",
@@ -59,14 +57,6 @@ const NEW_TOOLS: &[&str] = &[
     "mcp__rust-docs__cache_crate",
     "mcp__rust-docs__remove_crate",
 ];
-
-fn seed_semver_fixture(cache_root: &Path) {
-    let cache = DocsCache::new(cache_root.to_path_buf(), DEFAULT_LRU_CAPACITY);
-    let name: CrateName = "semver".parse().unwrap();
-    let version = CrateVersion::new("1.0.28".parse().unwrap());
-    let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
-    write_atomic(&cache.crate_json_path(&name, &version), &json_bytes).unwrap();
-}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(64);
@@ -148,7 +138,7 @@ fn base_healthy_probe() -> StubProbe {
 #[test]
 fn cli_call_dispatches_registered_tools_by_name_and_exits_nonzero_on_error() {
     let cache_dir = TempDir::new().unwrap();
-    seed_semver_fixture(cache_dir.path());
+    seed_semver(cache_dir.path(), "1.0.28");
     let bin = env!("CARGO_BIN_EXE_rust-docs-mcp");
 
     // 1. Dispatch `get_item` by exact name.

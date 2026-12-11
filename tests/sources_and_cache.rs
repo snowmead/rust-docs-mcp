@@ -3,6 +3,9 @@
 //! `cache_crate` (progress, cancellation, conditional MCP Tasks), `remove_crate`,
 //! and `cache_status`, plus `#[ignore]` live network checks.
 
+mod common;
+
+use common::stdio::{read_json_line, send_json};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache};
@@ -127,18 +130,6 @@ fn write_slow_build_fixture(root: &Path) {
     )
     .unwrap();
     fs::write(root.join("src/lib.rs"), "pub fn never_reached() {}\n").unwrap();
-}
-
-fn send_json(stdin: &mut impl std::io::Write, msg: &Value) {
-    writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
-    stdin.flush().unwrap();
-}
-
-fn read_json_line(reader: &mut impl std::io::BufRead) -> Value {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).unwrap();
-    assert!(n > 0, "unexpected EOF from MCP server");
-    serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}"))
 }
 
 #[test]

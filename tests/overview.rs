@@ -2,6 +2,9 @@
 //! `focus`, features, direct deps, local multi-target `cargo metadata` trees, and
 //! MCP stdio registration.
 
+mod common;
+
+use common::stdio::{read_json_line, send_json};
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::DocsRsClient;
@@ -12,7 +15,7 @@ use rust_docs_mcp::overview::{
 };
 use rust_docs_mcp::query::IncludeSection;
 use rust_docs_mcp::rustdoc;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::fs;
 use std::io::BufReader;
 use std::path::Path;
@@ -23,19 +26,6 @@ use tempfile::TempDir;
 const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
 const ITOA_V61: &[u8] = include_bytes!("fixtures/itoa-1.0.19-v61.json.zst");
 const CFG_IF_V46: &[u8] = include_bytes!("fixtures/cfg-if-1.0.1-v46.json.zst");
-
-fn send_json(stdin: &mut impl std::io::Write, msg: &Value) {
-    let line = serde_json::to_string(msg).unwrap();
-    writeln!(stdin, "{line}").unwrap();
-    stdin.flush().unwrap();
-}
-
-fn read_json_line(reader: &mut impl std::io::BufRead) -> Value {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).unwrap();
-    assert!(n > 0, "unexpected EOF from MCP server stdout");
-    serde_json::from_str(&line).unwrap_or_else(|err| panic!("invalid JSON `{line}`: {err}"))
-}
 
 fn nested_fixture_json() -> &'static [u8] {
     br#"{

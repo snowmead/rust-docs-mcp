@@ -2,12 +2,14 @@
 //! 2026-07-28), annotations, structured output, resources, cache hints,
 //! resource links, and completions.
 
+mod common;
+
+use common::fixtures::seed_semver;
+use common::stdio::StdioClient;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
 use rmcp::handler::server::tool::IntoCallToolResult as _;
 use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock, ProtocolVersion, Tool};
-use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
-use rust_docs_mcp::domain::{CrateName, CrateVersion};
-use rust_docs_mcp::rustdoc;
+use rust_docs_mcp::cache::write_atomic;
 use rust_docs_mcp::surface::{
     self, CACHE_RESOURCE_URI, CacheStatus, CachedCrate, IMMUTABLE_TTL_MS, ITEM_RESOURCE_TEMPLATE,
     MUTABLE_VERSION_TTL_MS, SERVER_INSTRUCTIONS, SOURCE_RESOURCE_TEMPLATE, StructuredResult,
@@ -15,70 +17,7 @@ use rust_docs_mcp::surface::{
 };
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::TempDir;
-
-const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
-
-struct StdioClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl StdioClient {
-    fn spawn(cache_dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
-            .arg("--cache-dir")
-            .arg(cache_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn rust-docs-mcp");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        Self {
-            child,
-            stdin: Some(stdin),
-            stdout,
-        }
-    }
-
-    fn send(&mut self, msg: &Value) {
-        let stdin = self.stdin.as_mut().unwrap();
-        writeln!(stdin, "{}", serde_json::to_string(msg).unwrap()).unwrap();
-        stdin.flush().unwrap();
-    }
-
-    fn read(&mut self) -> Value {
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line).unwrap();
-        assert!(n > 0, "unexpected EOF from MCP server");
-        serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid JSON `{line}`: {e}"))
-    }
-
-    fn request(&mut self, msg: &Value) -> Value {
-        self.send(msg);
-        self.read()
-    }
-
-    fn shutdown(mut self) {
-        self.stdin.take();
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "server exited with {status}");
-    }
-}
-
-fn seed_semver(cache_root: &Path, version_str: &str) {
-    let cache = DocsCache::new(cache_root.to_path_buf(), DEFAULT_LRU_CAPACITY);
-    let name: CrateName = "semver".parse().unwrap();
-    let version = CrateVersion::new(version_str.parse().unwrap());
-    let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
-    write_atomic(&cache.crate_json_path(&name, &version), &json_bytes).unwrap();
-}
 
 fn meta_2026() -> Value {
     json!({
