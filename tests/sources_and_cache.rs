@@ -1164,6 +1164,20 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
         text.contains(&sha2) && text.contains(&other_commit),
         "got: {text}"
     );
+
+    // A slot that records no full commit may hold another commit's tree: the fresh clone
+    // replaces it, and the full commit is recorded.
+    meta["origin"]["full_commit"] = Value::Null;
+    fs::write(&meta_path, meta.to_string()).unwrap();
+    let lib_rs = url_dir.join(&sha2[..12]).join("source/src/lib.rs");
+    fs::write(&lib_rs, "pub fn other_commit_fn() {}\n").unwrap();
+    cached_ok(cache_branch(&url));
+    assert_eq!(
+        fs::read_to_string(&lib_rs).unwrap(),
+        "pub fn second_commit_fn() {}\n"
+    );
+    let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["origin"]["full_commit"], sha2.as_str());
 }
 
 #[test]

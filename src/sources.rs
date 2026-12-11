@@ -760,23 +760,40 @@ async fn load_inner(
             let commit = fetched.short;
             let slot = CacheSlot::git(url.as_str(), commit.clone());
             let _slot_lock = cache.lock_slot(&slot).await?;
-            // Slots are named by a 12-character prefix: never serve another commit's source.
-            if let Some(SourceOrigin::Git {
-                url: _,
-                reference: _,
-                commit: _,
-                full_commit: Some(cached),
-            }) = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"))
-                .map(|m| m.origin)
-                && cached != fetched.full
+            // Slots are named by a 12-character prefix. A slot that records another full commit
+            // is a collision; one that records none may hold another commit's tree, so the
+            // fresh clone replaces it and the docs are rebuilt.
+            let recorded = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"))
+                .and_then(|m| match m.origin {
+                    SourceOrigin::Git {
+                        url: _,
+                        reference: _,
+                        commit: _,
+                        full_commit,
+                    } => full_commit,
+                    SourceOrigin::DocsRs
+                    | SourceOrigin::CargoRegistry { path: _ }
+                    | SourceOrigin::CrateArchive
+                    | SourceOrigin::LocalPath { path: _ } => None,
+                });
+            if let Some(cached) = &recorded
+                && *cached != fetched.full
             {
                 return Err(SourceLoadError::Invalid(format!(
                     "git commit `{}` shares cache slot `{commit}` with cached commit `{cached}`; remove the cached source first",
                     fetched.full
                 )));
             }
+            let freshness = match recorded {
+                Some(_) => CacheFreshness::Immutable,
+                None => CacheFreshness::AlwaysRebuild,
+            };
             let src_dir = cache.slot_dir(&slot).join("source");
-            commit_staged_dir(staged, &src_dir, options.force)?;
+            commit_staged_dir(
+                staged,
+                &src_dir,
+                options.force || matches!(freshness, CacheFreshness::AlwaysRebuild),
+            )?;
             let ws = inspect_manifest(&src_dir).await?;
             let name = resolve_crate_name(name_override.as_ref(), &ws, url.as_str())?;
             let base = ws
@@ -799,7 +816,7 @@ async fn load_inner(
                 Some(src_dir),
                 &ws,
                 options,
-                CacheFreshness::Immutable,
+                freshness,
                 progress,
             )
             .await?;
