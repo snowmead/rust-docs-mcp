@@ -1151,6 +1151,17 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
     );
     let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
     assert_eq!(meta["origin"]["full_commit"], sha2.as_str());
+
+    // A build that fails still records its commit, so a retry keeps what was built.
+    fs::write(repo_dir.path().join("src/lib.rs"), "pub fn broken( {}\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 3"]);
+    let sha3 = run(&["rev-parse", "HEAD"]);
+    let failed = cache_branch(&url);
+    assert_eq!(failed["result"]["isError"], true, "got: {failed}");
+    let meta_path = url_dir.join(&sha3[..12]).join("source.json");
+    let meta: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(meta["origin"]["full_commit"], sha3.as_str());
 }
 
 #[test]
@@ -2789,6 +2800,7 @@ async fn read_tools_read_feature_variant_builds() {
     // Written later, as `cache_crate` would build them.
     let default_feat_path = variant_path("reg-feat", "0.1.0", Some("default_feat"));
     let pick_automatic_path = variant_path("reg-pick", "0.2.0", None);
+    let sole_actix_path = variant_path("reg-sole", "0.2.0", Some("actix"));
     let pick_keys =
         ["axum", "actix"].map(|f| feature_opts(f).features.variant_key().unwrap().unwrap());
 
@@ -2868,6 +2880,12 @@ async fn read_tools_read_feature_variant_builds() {
         .await
         .unwrap();
     assert!(sole.contains("reg-sole 0.2.0"), "got:\n{sole}");
+    // Once a second build makes 0.2.0 need a choice, the next read falls back to 0.1.0.
+    write_atomic(&sole_actix_path, &actix_json).unwrap();
+    let older = get_item("reg-sole", None, "axum_handler", None, None)
+        .await
+        .unwrap();
+    assert!(older.contains("reg-sole 0.1.0"), "got:\n{older}");
 
     // When every cached version needs that choice, the read asks for it without crates.io.
     let err = get_item("reg-pick", None, "axum_handler", None, None)
