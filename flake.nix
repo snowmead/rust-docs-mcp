@@ -55,7 +55,8 @@
           inherit src;
           strictDeps = true;
           nativeBuildInputs = [pkgs.cmake];
-          nativeCheckInputs = [pkgs.curl pkgs.python3 pkgs.jq];
+          nativeCheckInputs = [pkgs.cacert pkgs.curl pkgs.python3 pkgs.jq];
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         };
 
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
