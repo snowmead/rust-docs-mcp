@@ -2243,12 +2243,21 @@ async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_
 
     // 4. Slow/stalled connection is bounded by read/total timeouts.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = std::sync::Arc::clone(&stop);
     let stall_handle = std::thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
-            std::thread::sleep(std::time::Duration::from_millis(600));
-            drop(stream);
+        let mut accepted = None;
+        while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            if accepted.is_none()
+                && let Ok((stream, _)) = listener.accept()
+            {
+                accepted = Some(stream);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        drop(accepted);
     });
 
     let stall_target = tmp.path().join("stall-target");
@@ -2261,9 +2270,9 @@ async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_
             current_version: env!("CARGO_PKG_VERSION"),
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
             timeouts: cli::UpdateTimeouts {
-                connect: std::time::Duration::from_millis(200),
-                read: std::time::Duration::from_millis(150),
-                total: std::time::Duration::from_millis(250),
+                connect: std::time::Duration::from_secs(5),
+                read: std::time::Duration::from_millis(200),
+                total: std::time::Duration::from_millis(500),
             },
             attestation: cli::AttestationPolicy::SkipMissingGh,
         },
@@ -2271,6 +2280,7 @@ async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_
     )
     .await
     .unwrap_err();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = stall_handle.join();
     assert!(
         matches!(err, CliError::Http(_)),
