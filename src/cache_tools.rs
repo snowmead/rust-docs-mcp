@@ -37,7 +37,7 @@ pub enum SourceParam {
     },
     /// Git repository cloned shallowly via `git --depth 1`.
     Git {
-        /// Repository URL (`https://`, `ssh://`, `git@host:org/repo`, or `file://`).
+        /// Repository URL (`https://`, `ssh://`, or `user@host:path`).
         url: String,
         /// Branch name (mutually exclusive with `tag` and `rev`).
         branch: Option<String>,

@@ -66,19 +66,26 @@ pub struct GitUrl {
 }
 
 impl GitUrl {
-    /// Validates a Git repository URL.
+    /// Validates a Git repository URL (`https://`, `ssh://`, or scp-style `user@host:path`).
     ///
     /// # Errors
     ///
-    /// Returns [`SourceLoadError::Invalid`] if empty, unsafe, or missing a scheme.
+    /// Returns [`SourceLoadError::Invalid`] if empty, unsafe, or using a disallowed scheme/host.
     pub fn parse(raw: &str) -> Result<Self, SourceLoadError> {
         let t = raw.trim();
-        let ok = ["https://", "http://", "ssh://", "git://", "file://"]
-            .iter()
-            .any(|p| t.starts_with(p))
-            || (t.contains(':') && !t.starts_with(':'));
-        if !safe_git_arg(t) || !ok {
-            return Err(SourceLoadError::Invalid(format!("invalid git URL `{raw}`")));
+        let bad = || SourceLoadError::Invalid(format!("invalid git URL `{raw}`"));
+        if !safe_git_arg(t) || t.contains("::") {
+            return Err(bad());
+        }
+        let ok = if let Some(rest) = t.strip_prefix("https://") {
+            valid_https_rest(rest)
+        } else if let Some(rest) = t.strip_prefix("ssh://") {
+            valid_ssh_rest(rest)
+        } else {
+            !t.contains("://") && valid_scp_url(t)
+        };
+        if !ok {
+            return Err(bad());
         }
         Ok(Self {
             value: t.to_owned(),
@@ -89,6 +96,84 @@ impl GitUrl {
     pub fn as_str(&self) -> &str {
         &self.value
     }
+
+    pub(crate) fn is_github_https(&self) -> bool {
+        self.value
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(host, path)| !path.is_empty() && host.eq_ignore_ascii_case("github.com"))
+    }
+}
+
+fn valid_host_port(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains(['@', '?', '#', '\\']) {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() || (!tail.is_empty() && !valid_port_suffix(tail)) {
+            return false;
+        }
+        ipv6
+    } else if let Some((h, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    !host.is_empty() && !host.starts_with('-')
+}
+
+fn valid_port_suffix(tail: &str) -> bool {
+    tail.strip_prefix(':')
+        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid_https_rest(rest: &str) -> bool {
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    !path.is_empty() && valid_host_port(authority)
+}
+
+fn valid_ssh_rest(rest: &str) -> bool {
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if path.is_empty() {
+        return false;
+    }
+    let host_port = match authority.split_once('@') {
+        Some((user, hp)) => {
+            if user.is_empty() || user.starts_with('-') || user.contains(':') {
+                return false;
+            }
+            hp
+        }
+        None => authority,
+    };
+    valid_host_port(host_port)
+}
+
+fn valid_scp_url(raw: &str) -> bool {
+    let Some((user, after_at)) = raw.split_once('@') else {
+        return false;
+    };
+    if user.is_empty() || user.starts_with('-') || user.contains([':', '/']) {
+        return false;
+    }
+    let Some((host, path)) = after_at.split_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host.contains(['/', '@', ':'])
+        && !path.is_empty()
+        && !path.starts_with('-')
 }
 
 /// Optional Git ref selector (at most one of branch, tag, or rev).
@@ -613,14 +698,16 @@ pub async fn load(
                 LoadPhase::Downloading,
                 format!("Cloning {} ({})", url.as_str(), reference.label()),
             );
-            let token = ["GITHUB_TOKEN", "GIT_TOKEN"]
-                .into_iter()
-                .find_map(|v| env::var(v).ok().filter(|s| !s.trim().is_empty()));
+            let token = url.is_github_https().then(|| {
+                ["GITHUB_TOKEN", "GIT_TOKEN"]
+                    .into_iter()
+                    .find_map(|v| env::var(v).ok().filter(|s| !s.trim().is_empty()))
+            });
             let (staged, commit) = clone_git_staging(
                 url,
                 reference,
                 &cache.root().join("staging"),
-                token.as_deref(),
+                token.flatten().as_deref(),
             )
             .await?;
             let mut ws = match inspect_manifest(&staged).await {
@@ -846,10 +933,9 @@ async fn clone_git_staging(
     fs::create_dir_all(staging_parent).map_err(SourceLoadError::io(staging_parent))?;
     let staging =
         tempfile::tempdir_in(staging_parent).map_err(SourceLoadError::io(staging_parent))?;
-    let askpass = token
-        .filter(|t| !t.is_empty())
-        .map(create_askpass_script)
-        .transpose()?;
+    let gh_token = token
+        .filter(|t| !t.trim().is_empty())
+        .filter(|_| url.is_github_https());
     let dest = staging.path();
 
     match reference {
@@ -859,7 +945,7 @@ async fn clone_git_staging(
                 args.extend(["--branch", name.as_str()]);
             }
             args.extend(["--", url.as_str()]);
-            run_git(&args, Some(dest), None, askpass.as_ref()).await?;
+            run_git(&args, Some(dest), None, gh_token).await?;
         }
         GitRef::Rev(rev) => {
             run_git(&["init", "--quiet"], Some(dest), None, None).await?;
@@ -867,7 +953,7 @@ async fn clone_git_staging(
                 &["fetch", "--depth", "1", "--", url.as_str(), rev],
                 None,
                 Some(dest),
-                askpass.as_ref(),
+                gh_token,
             )
             .await?;
             run_git(
@@ -891,48 +977,44 @@ async fn clone_git_staging(
     Ok((staging.keep(), commit))
 }
 
-struct Askpass {
-    _dir: tempfile::TempDir,
-    script: PathBuf,
-    token: String,
-}
+const GITHUB_CRED_HELPER: &str = "!f() { test \"$1\" = get && printf 'username=x-access-token\\npassword=%s\\n' \"$RUST_DOCS_MCP_GIT_TOKEN\"; }; f";
 
-fn create_askpass_script(token: &str) -> Result<Askpass, SourceLoadError> {
-    let dir = tempfile::tempdir().map_err(SourceLoadError::io(&env::temp_dir()))?;
-    let script = dir.path().join("askpass.sh");
-    let body = "#!/bin/sh\ncase \"$1\" in\n  *Username*|*username*) printf '%s\\n' \"${RUST_DOCS_MCP_GIT_USER:-x-access-token}\" ;;\n  *) printf '%s\\n' \"$RUST_DOCS_MCP_GIT_TOKEN\" ;;\nesac\n";
-    fs::write(&script, body).map_err(SourceLoadError::io(&script))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))
-            .map_err(SourceLoadError::io(&script))?;
-    }
-    Ok(Askpass {
-        _dir: dir,
-        script,
-        token: token.to_owned(),
-    })
-}
-
-async fn run_git(
+fn build_git_command(
     args: &[&str],
     trailing: Option<&Path>,
     cwd: Option<&Path>,
-    askpass: Option<&Askpass>,
-) -> Result<String, SourceLoadError> {
+    github_token: Option<&str>,
+) -> Command {
     let mut cmd = Command::new("git");
-    cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh")
+        .env("GIT_PROTOCOL_FROM_USER", "0")
+        .env("GIT_LFS_SKIP_SMUDGE", "1");
     if let Some(p) = trailing {
         cmd.arg(p);
     }
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    if let Some(ap) = askpass {
-        cmd.env("GIT_ASKPASS", &ap.script)
-            .env("RUST_DOCS_MCP_GIT_TOKEN", &ap.token);
+    if let Some(token) = github_token {
+        cmd.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "credential.https://github.com.helper")
+            .env("GIT_CONFIG_VALUE_0", "")
+            .env("GIT_CONFIG_KEY_1", "credential.https://github.com.helper")
+            .env("GIT_CONFIG_VALUE_1", GITHUB_CRED_HELPER)
+            .env("RUST_DOCS_MCP_GIT_TOKEN", token);
     }
+    cmd
+}
+
+async fn run_git(
+    args: &[&str],
+    trailing: Option<&Path>,
+    cwd: Option<&Path>,
+    github_token: Option<&str>,
+) -> Result<String, SourceLoadError> {
+    let cmd = build_git_command(args, trailing, cwd, github_token);
     let out = run_cmd(cmd, GIT_TIMEOUT, "git").await?;
     if !out.status.success() {
         return Err(SourceLoadError::Command(format!(
@@ -957,15 +1039,23 @@ impl Toolchain {
         }
     }
     fn cmd(&self, prog: &str) -> Command {
-        match self {
+        let mut c = match self {
             Self::Rustup(n) => {
                 let mut c = Command::new("rustup");
                 c.args(["run", n, prog]);
                 c
             }
             Self::Path => Command::new(prog),
-        }
+        };
+        strip_git_tokens(&mut c);
+        c
     }
+}
+
+fn strip_git_tokens(cmd: &mut Command) {
+    cmd.env_remove("GITHUB_TOKEN")
+        .env_remove("GIT_TOKEN")
+        .env_remove("RUST_DOCS_MCP_GIT_TOKEN");
 }
 
 async fn discover_nightly() -> Result<Toolchain, SourceLoadError> {
@@ -982,6 +1072,7 @@ async fn discover_nightly() -> Result<Toolchain, SourceLoadError> {
     }
     let mut cmd = Command::new("rustup");
     cmd.args(["toolchain", "list"]);
+    strip_git_tokens(&mut cmd);
     if let Ok(out) = run_cmd(cmd, Duration::from_secs(15), "rustup").await
         && out.status.success()
     {
@@ -1092,6 +1183,7 @@ async fn inspect_manifest(source_path: &Path) -> Result<WorkspaceMeta, SourceLoa
     ])
     .arg(&manifest)
     .env("CARGO_TERM_COLOR", "never");
+    strip_git_tokens(&mut cmd);
     let out = run_cmd(cmd, Duration::from_secs(60), "cargo metadata").await?;
     if !out.status.success() {
         return Err(SourceLoadError::Command(format!(
@@ -1302,17 +1394,28 @@ async fn build_rustdoc_json(
     )))
 }
 
+fn build_rustdoc_command(
+    tc: &Toolchain,
+    args: &[String],
+    cwd: &Path,
+    target_dir: &Path,
+) -> Command {
+    let mut cmd = tc.cmd("cargo");
+    cmd.args(args)
+        .env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_TARGET_DIR", target_dir)
+        .current_dir(cwd);
+    strip_git_tokens(&mut cmd);
+    cmd
+}
+
 async fn run_rustdoc(
     tc: &Toolchain,
     args: &[String],
     cwd: &Path,
     target_dir: &Path,
 ) -> Result<Output, SourceLoadError> {
-    let mut cmd = tc.cmd("cargo");
-    cmd.args(args)
-        .env("CARGO_TERM_COLOR", "never")
-        .env("CARGO_TARGET_DIR", target_dir)
-        .current_dir(cwd);
+    let cmd = build_rustdoc_command(tc, args, cwd, target_dir);
     run_cmd(cmd, RUSTDOC_TIMEOUT, "cargo rustdoc").await
 }
 
@@ -1502,9 +1605,28 @@ mod tests {
     #[test]
     fn git_url_and_ref_validation() {
         assert!(GitUrl::parse("https://github.com/org/repo.git").is_ok());
+        assert!(GitUrl::parse("ssh://git@github.com/org/repo.git").is_ok());
         assert!(GitUrl::parse("git@github.com:org/repo.git").is_ok());
-        assert!(GitUrl::parse("file:///tmp/repo").is_ok());
-        for bad in ["", "   ", "-u=evil", "https://example.com/a b", "not-a-url"] {
+        for bad in [
+            "",
+            "   ",
+            "-u=evil",
+            "https://example.com/a b",
+            "not-a-url",
+            "http://github.com/org/repo.git",
+            "git://github.com/org/repo.git",
+            "file:///tmp/repo",
+            "ext::sh -c id",
+            "ext::sh",
+            "foo::bar",
+            "ssh://-oProxyCommand=evil/repo",
+            "ssh://user@-oProxyCommand=evil/repo",
+            "-oProxyCommand=x:r",
+            "user@-oProxyCommand=x:r",
+            "https://-evil/org/repo",
+            "https://user:secret@github.com/org/repo",
+            "ssh://user:secret@github.com/org/repo",
+        ] {
             assert!(
                 GitUrl::parse(bad).is_err(),
                 "expected rejection for `{bad}`"
@@ -1575,34 +1697,126 @@ beta-aarch64-apple-darwin
         );
     }
 
+    #[test]
+    fn git_token_is_scoped_to_github_https_only_and_env_is_hardened() {
+        let gh = GitUrl::parse("https://github.com/org/repo.git").unwrap();
+        assert!(gh.is_github_https());
+        for other in [
+            "https://gitlab.com/org/repo.git",
+            "https://github.com.evil.com/org/repo.git",
+            "ssh://git@github.com/org/repo.git",
+            "git@github.com:org/repo.git",
+        ] {
+            assert!(
+                !GitUrl::parse(other).unwrap().is_github_https(),
+                "must not attach GitHub token for `{other}`"
+            );
+        }
+
+        let secret = "ghp_super_secret_token_12345";
+        let env_map = |cmd: &Command| -> std::collections::HashMap<String, Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        let gh_envs = env_map(&build_git_command(
+            &["clone", "--", gh.as_str()],
+            None,
+            None,
+            Some(secret),
+        ));
+        assert_eq!(
+            gh_envs.get("GIT_ALLOW_PROTOCOL").and_then(|v| v.as_deref()),
+            Some("https:ssh")
+        );
+        assert_eq!(
+            gh_envs
+                .get("GIT_PROTOCOL_FROM_USER")
+                .and_then(|v| v.as_deref()),
+            Some("0")
+        );
+        assert_eq!(
+            gh_envs
+                .get("GIT_LFS_SKIP_SMUDGE")
+                .and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            gh_envs.get("GIT_CONFIG_KEY_1").and_then(|v| v.as_deref()),
+            Some("credential.https://github.com.helper")
+        );
+        assert_eq!(
+            gh_envs
+                .get("RUST_DOCS_MCP_GIT_TOKEN")
+                .and_then(|v| v.as_deref()),
+            Some(secret)
+        );
+        assert!(!gh_envs.contains_key("GIT_ASKPASS"));
+
+        let no_tok_envs = env_map(&build_git_command(
+            &["clone", "--", "https://gitlab.com/org/repo.git"],
+            None,
+            None,
+            None,
+        ));
+        assert!(!no_tok_envs.contains_key("GIT_CONFIG_COUNT"));
+        assert!(!no_tok_envs.contains_key("RUST_DOCS_MCP_GIT_TOKEN"));
+
+        let cargo_envs = env_map(&build_rustdoc_command(
+            &Toolchain::Rustup("nightly".into()),
+            &["rustdoc".into()],
+            Path::new("."),
+            Path::new("."),
+        ));
+        assert_eq!(cargo_envs.get("GITHUB_TOKEN"), Some(&None));
+        assert_eq!(cargo_envs.get("GIT_TOKEN"), Some(&None));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn askpass_script_keeps_token_in_env_not_on_disk() {
+    fn github_credential_helper_only_answers_for_github_com() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
         let secret = "ghp_super_secret_token_12345";
-        let ap = create_askpass_script(secret).unwrap();
-        let disk = fs::read_to_string(&ap.script).unwrap();
-        assert!(
-            !disk.contains(secret),
-            "token must never be written to disk in askpass script"
-        );
-
-        let user_out = std::process::Command::new(&ap.script)
-            .arg("Username for 'https://github.com':")
-            .env("RUST_DOCS_MCP_GIT_TOKEN", secret)
-            .output()
+        let run_fill = |host: &str| {
+            let mut child = std::process::Command::new("git")
+                .args(["credential", "fill"])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "credential.https://github.com.helper")
+                .env("GIT_CONFIG_VALUE_0", "")
+                .env("GIT_CONFIG_KEY_1", "credential.https://github.com.helper")
+                .env("GIT_CONFIG_VALUE_1", GITHUB_CRED_HELPER)
+                .env("RUST_DOCS_MCP_GIT_TOKEN", secret)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(
+                child.stdin.as_mut().unwrap(),
+                "protocol=https\nhost={host}\n"
+            )
             .unwrap();
-        assert!(user_out.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&user_out.stdout).trim(),
-            "x-access-token"
-        );
+            child.wait_with_output().unwrap()
+        };
 
-        let pass_out = std::process::Command::new(&ap.script)
-            .arg("Password for 'https://x-access-token@github.com':")
-            .env("RUST_DOCS_MCP_GIT_TOKEN", secret)
-            .output()
-            .unwrap();
-        assert!(pass_out.status.success());
-        assert_eq!(String::from_utf8_lossy(&pass_out.stdout).trim(), secret);
+        let gh_out = run_fill("github.com");
+        assert!(gh_out.status.success());
+        let stdout = String::from_utf8_lossy(&gh_out.stdout);
+        assert!(stdout.contains("username=x-access-token"));
+        assert!(stdout.contains(&format!("password={secret}")));
+
+        let other_out = run_fill("example.com");
+        assert!(!other_out.status.success());
+        assert!(!String::from_utf8_lossy(&other_out.stdout).contains(secret));
     }
 }

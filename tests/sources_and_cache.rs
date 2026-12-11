@@ -14,7 +14,7 @@ use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
 use rust_docs_mcp::rustdoc;
 use rust_docs_mcp::sources::{
-    self, FeatureOptions, GitRef, GitUrl, LoadOptions, Source, SourceLoadError, SourceOrigin,
+    self, FeatureOptions, GitUrl, LoadOptions, Source, SourceLoadError, SourceOrigin,
     extract_crate_tar_gz, find_cargo_registry_source_in,
 };
 use serde_json::{Value, json};
@@ -462,10 +462,26 @@ async fn path_workspace_caches_members_and_reports_unknown_member() {
     assert!(status.contains("member `ws-beta`"), "got:\n{status}");
 }
 
-#[tokio::test]
-async fn git_source_clones_branch_and_tag_offline_and_builds_docs() {
+#[cfg(unix)]
+fn write_fake_ssh_script(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = dir.join("fake-ssh.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do shift; done\nexec sh -c \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn git_source_clones_branch_and_tag_offline_and_builds_docs() {
     let repo_dir = TempDir::new().unwrap();
     let cache_dir = TempDir::new().unwrap();
+    let helper_dir = TempDir::new().unwrap();
+    let fake_ssh = write_fake_ssh_script(helper_dir.path());
     write_feature_fixture(repo_dir.path(), "git-demo");
 
     let run = |args: &[&str]| {
@@ -499,61 +515,183 @@ async fn git_source_clones_branch_and_tag_offline_and_builds_docs() {
     run(&["add", "."]);
     run(&["commit", "-m", "dev branch"]);
 
-    let url = GitUrl::parse(&format!("file://{}", repo_dir.path().display())).unwrap();
-    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
-    let docs_rs = DocsRsClient::new().unwrap();
+    let url = format!("ssh://test@localhost{}", repo_dir.path().display());
+    assert!(GitUrl::parse(&url).is_ok());
 
-    let dev = sources::load(
-        &cache,
-        &docs_rs,
-        &Source::Git {
-            url: url.clone(),
-            reference: GitRef::Branch("dev".into()),
-            name: None,
-        },
-        &LoadOptions::default(),
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(dev.version.to_string().starts_with("0.1.0+git."));
-    assert!(matches!(
-        dev.origin,
-        SourceOrigin::Git {
-            url: _,
-            reference: _,
-            commit: _
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .env("GIT_SSH_COMMAND", &fake_ssh)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "git-test", "version": "1.0" }
+            }
+        }),
+    );
+    let _ = read_json_line(&mut stdout);
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": {
+                    "source": { "type": "git", "url": url, "branch": "dev" }
+                }
+            }
+        }),
+    );
+    let dev_resp = read_json_line(&mut stdout);
+    assert_ne!(dev_resp["result"]["isError"], true, "got: {dev_resp}");
+    let dev_text = dev_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(dev_text.contains("git (branch:dev @"), "got:\n{dev_text}");
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": {
+                    "source": { "type": "git", "url": url, "tag": "v0.1.0" }
+                }
+            }
+        }),
+    );
+    let tag_resp = read_json_line(&mut stdout);
+    assert_ne!(tag_resp["result"]["isError"], true, "got: {tag_resp}");
+    let tag_text = tag_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(tag_text.contains("git (tag:v0.1.0 @"), "got:\n{tag_text}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // Confirm both cloned versions produced distinct docs containing their respective functions.
+    let mut found_dev = false;
+    let mut found_tag = false;
+    let mut stack = vec![cache_dir.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().and_then(|n| n.to_str()) == Some("docs.json") {
+                let krate = rustdoc::parse_bytes(&fs::read(&p).unwrap()).unwrap();
+                if krate
+                    .index
+                    .values()
+                    .any(|i| i.name.as_deref() == Some("dev_only_fn"))
+                {
+                    found_dev = true;
+                }
+                if krate
+                    .index
+                    .values()
+                    .any(|i| i.name.as_deref() == Some("default_handler"))
+                {
+                    found_tag = true;
+                }
+            }
         }
-    ));
-    let dev_krate = rustdoc::parse_bytes(&fs::read(&dev.entries[0].json_path).unwrap()).unwrap();
-    assert!(
-        dev_krate
-            .index
-            .values()
-            .any(|i| i.name.as_deref() == Some("dev_only_fn"))
-    );
+    }
+    assert!(found_dev, "expected dev_only_fn in cached git branch docs");
+    assert!(found_tag, "expected default_handler in cached git tag docs");
+}
 
-    let tagged = sources::load(
-        &cache,
-        &docs_rs,
-        &Source::Git {
-            url,
-            reference: GitRef::Tag("v0.1.0".into()),
-            name: None,
-        },
-        &LoadOptions::default(),
-        None,
+#[test]
+fn build_script_does_not_receive_git_token_env_vars() {
+    let src_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    fs::create_dir_all(src_dir.path().join("src")).unwrap();
+    fs::write(
+        src_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"env-check\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )
-    .await
     .unwrap();
-    assert_ne!(dev.version, tagged.version);
-    let tag_krate = rustdoc::parse_bytes(&fs::read(&tagged.entries[0].json_path).unwrap()).unwrap();
-    assert!(
-        tag_krate
-            .index
-            .values()
-            .any(|i| i.name.as_deref() == Some("default_handler"))
+    fs::write(
+        src_dir.path().join("build.rs"),
+        r#"fn main() {
+    assert!(std::env::var_os("GITHUB_TOKEN").is_none(), "GITHUB_TOKEN leaked to build.rs");
+    assert!(std::env::var_os("GIT_TOKEN").is_none(), "GIT_TOKEN leaked to build.rs");
+}
+"#,
+    )
+    .unwrap();
+    fs::write(src_dir.path().join("src/lib.rs"), "pub fn clean() {}\n").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .env("GITHUB_TOKEN", "ghp_secret_must_not_leak")
+        .env("GIT_TOKEN", "git_secret_must_not_leak")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "env-test", "version": "1.0" }
+            }
+        }),
     );
+    let _ = read_json_line(&mut stdout);
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": {
+                    "source": { "type": "path", "path": src_dir.path().to_str().unwrap() }
+                }
+            }
+        }),
+    );
+    let resp = read_json_line(&mut stdout);
+    assert_ne!(resp["result"]["isError"], true, "got: {resp}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
