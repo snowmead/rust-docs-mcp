@@ -443,12 +443,18 @@ pub(crate) async fn complete(
     let mut values: Vec<String> = match req.argument.name.as_str() {
         "crate" => {
             let p = prefix.to_ascii_lowercase();
-            let crates = blocking(move || scan_cache_sync(&root, None).crates).await?;
-            crates
-                .into_iter()
-                .map(|c| c.name)
-                .filter(|n| n.to_ascii_lowercase().starts_with(&p))
-                .collect()
+            blocking(move || {
+                sorted_subdirs(&root.join("crates"))
+                    .into_iter()
+                    .filter(|(name, path)| {
+                        name.parse::<CrateName>().is_ok()
+                            && name.to_ascii_lowercase().starts_with(&p)
+                            && !cached_versions_in(path).is_empty()
+                    })
+                    .map(|(name, _)| name)
+                    .collect()
+            })
+            .await?
         }
         "version" => match ctx("crate").and_then(|s| s.parse::<CrateName>().ok()) {
             Some(name) => {
@@ -925,5 +931,40 @@ mod tests {
                 .and_then(|v| v.get("crates"))
                 .is_some()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crate_completion_does_not_scan_full_cache_tree() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::Duration;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let ver_dir = dir.path().join("crates/semver/1.0.28");
+        fs::create_dir_all(&ver_dir).unwrap();
+        fs::write(ver_dir.join("docs.json"), b"{}").unwrap();
+
+        // A FIFO at `source.json` blocks if completion invokes `scan_cache_sync`.
+        let fifo = ver_dir.join("source.json");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let cache = DocsCache::new(dir.path().to_path_buf(), crate::cache::DEFAULT_LRU_CAPACITY);
+        let req: CompleteRequestParams = serde_json::from_value(serde_json::json!({
+            "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+            "argument": { "name": "crate", "value": "sem" }
+        }))
+        .unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_millis(300), complete(&cache, req)).await;
+        if outcome.is_err() {
+            // Unblock the lingering reader before failing so the runtime can exit cleanly.
+            let _ = fs::OpenOptions::new().write(true).open(&fifo);
+            panic!("crate completion walked full cache tree instead of listing crate dirs only");
+        }
+        let res = outcome.unwrap().unwrap();
+        assert_eq!(res.completion.values, vec!["semver".to_owned()]);
     }
 }
