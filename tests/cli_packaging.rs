@@ -479,6 +479,10 @@ fn install_sh_rewrites_allow_list_verifies_checksum_and_supports_dry_run() {
     );
     let run_out = String::from_utf8(run.stdout).unwrap();
     assert!(
+        !run_out.contains("file://"),
+        "file:// fetch must not print stray URLs to stdout:\n{run_out}"
+    );
+    assert!(
         run_out.contains("Changed: installed rust-docs-mcp"),
         "stdout:\n{run_out}"
     );

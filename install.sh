@@ -281,7 +281,7 @@ lookup_expected_sha256() {
 }
 
 # Downloads url to dest. Returns:
-#   0 on success (prints effective URL to stdout)
+#   0 on success
 #   2 when the asset does not exist (HTTP 404 or missing local file)
 #   1 on other download failures
 fetch_url() {
@@ -293,7 +293,6 @@ fetch_url() {
             return 2
         fi
         cp "${local_path}" "${dest}" || return 1
-        printf '%s' "${url}"
         return 0
     fi
 
