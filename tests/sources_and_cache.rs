@@ -3,6 +3,7 @@
 //! `cache_crate` (progress, cancellation, conditional MCP Tasks), `remove_crate`,
 //! and `cache_status`, plus `#[ignore]` live network checks.
 
+// Only the mock is shared here; `mod common` would leave its other helpers unused.
 #[path = "common/mock_http.rs"]
 mod mock_http;
 
@@ -986,6 +987,7 @@ fn git_workspace_selects_member_by_relative_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
+    use rust_docs_mcp::cache::write_atomic;
     use rust_docs_mcp::mcp::{GetItemParams, McpServer};
 
     let repo_dir = TempDir::new().unwrap();
@@ -1165,13 +1167,21 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
         "got: {text}"
     );
 
-    // A slot that records no full commit may hold another commit's tree: the fresh clone
-    // replaces it, and the full commit is recorded.
+    // A slot that records no full commit may hold another commit's tree and docs: it starts
+    // over from the fresh clone, and the full commit is recorded.
     meta["origin"]["full_commit"] = Value::Null;
     fs::write(&meta_path, meta.to_string()).unwrap();
     let lib_rs = url_dir.join(&sha2[..12]).join("source/src/lib.rs");
     fs::write(&lib_rs, "pub fn other_commit_fn() {}\n").unwrap();
+    let other_docs = url_dir
+        .join(&sha2[..12])
+        .join("variants/other-commit/docs.json");
+    write_atomic(&other_docs, b"{}").unwrap();
     cached_ok(cache_branch(&url));
+    assert!(
+        !other_docs.exists(),
+        "docs from the old tree must not survive"
+    );
     assert_eq!(
         fs::read_to_string(&lib_rs).unwrap(),
         "pub fn second_commit_fn() {}\n"
