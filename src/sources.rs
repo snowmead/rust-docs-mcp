@@ -699,7 +699,7 @@ async fn load_inner(
                 find_cargo_registry_source(name, &ver)
             {
                 let tmp = tempfile::tempdir().map_err(io_err(&env::temp_dir()))?;
-                copy_dir(&reg, tmp.path())?;
+                copy_tree(&reg, &reg, tmp.path(), &[]).map_err(io_err(&reg))?;
                 let bp = tmp.path().to_path_buf();
                 (
                     SourceOrigin::CargoRegistry { path: reg.clone() },
@@ -2210,16 +2210,33 @@ pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn copy_dir(src: &Path, dst: &Path) -> Result<(), SourceLoadError> {
-    fs::create_dir_all(dst).map_err(io_err(dst))?;
-    for entry in fs::read_dir(src).map_err(io_err(src))? {
-        let entry = entry.map_err(io_err(src))?;
+pub(crate) fn copy_tree(
+    root: &Path,
+    src: &Path,
+    dst: &Path,
+    skip_at_root: &[&str],
+) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        if src == root
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| skip_at_root.contains(&name))
+        {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let target = dst.join(entry.file_name());
-        let ft = entry.file_type().map_err(io_err(&entry.path()))?;
         if ft.is_dir() {
-            copy_dir(&entry.path(), &target)?;
+            copy_tree(root, &path, &target, skip_at_root)?;
         } else if ft.is_file() {
-            fs::copy(entry.path(), &target).map_err(io_err(&target))?;
+            fs::copy(&path, &target)?;
         }
     }
     Ok(())

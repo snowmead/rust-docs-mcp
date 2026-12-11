@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
-use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -641,7 +640,8 @@ async fn load_disk_metadata(
         tokio::task::spawn_blocking(
             move || -> Result<(Option<tempfile::TempDir>, PathBuf), String> {
                 let tmp = tempfile::tempdir().map_err(err)?;
-                copy_source_for_metadata(&src_dir, &src_dir, tmp.path()).map_err(err)?;
+                sources::copy_tree(&src_dir, &src_dir, tmp.path(), &["target", ".git"])
+                    .map_err(err)?;
                 let path = tmp.path().join("Cargo.toml");
                 Ok((Some(tmp), path))
             },
@@ -690,28 +690,6 @@ async fn local_metadata(
         ));
     }
     extract_cargo_metadata(&out.stdout, name, version)
-}
-
-fn copy_source_for_metadata(root: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path == root.join("target") || path == root.join(".git") {
-            continue;
-        }
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            continue;
-        }
-        let target = dst.join(entry.file_name());
-        if ft.is_dir() {
-            copy_source_for_metadata(root, &path, &target)?;
-        } else if ft.is_file() {
-            fs::copy(&path, &target)?;
-        }
-    }
-    Ok(())
 }
 
 fn parse_sparse_index_metadata(
@@ -900,6 +878,7 @@ fn format_deps(raw_deps: &[RawDep], resolved: &HashMap<&str, &str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn parse_sparse_index_merges_features2_and_normalizes_renamed_deps() {
