@@ -101,6 +101,23 @@ impl McpServer {
         );
         Ok(surface::markdown_result(rendered.markdown, vec![link]))
     }
+
+    /// Get a compact crate overview with its module tree (`structure`), `features`, direct `deps`, and local dependency `tree`.
+    #[tool(
+        title = "Get Rust Crate Overview",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn crate_overview(
+        &self,
+        Parameters(params): Parameters<crate::overview::CrateOverviewParams>,
+    ) -> Result<String, String> {
+        crate::overview::crate_overview(&self.cache, &self.source, params).await
+    }
 }
 
 struct RenderedItem {
