@@ -17,6 +17,7 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 20;
 
 const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_QUERY_TOKENS: usize = 16;
+const _: () = assert!(MAX_QUERY_TOKENS < 64);
 const MAX_SUMMARY_CHARS: usize = 120;
 
 /// Errors produced when validating search parameters.
@@ -349,17 +350,12 @@ impl SearchIndex {
                 q_tokens.push(t);
             }
         });
-        let tracked = q_tokens.len().min(64);
-        let full_mask = if tracked == 64 {
-            u64::MAX
-        } else {
-            (1u64 << tracked) - 1
-        };
+        let full_mask = (1u64 << q_tokens.len()) - 1;
         let n_docs = self.entries.len().max(1) as f64;
         let mut scores: HashMap<u32, ScoreAcc> = HashMap::new();
 
         for (qi, qt) in q_tokens.iter().enumerate() {
-            let bit = if qi < 64 { 1u64 << qi } else { 0 };
+            let bit = 1u64 << qi;
             let max_dist = if qt.len() <= 4 { 1 } else { 2 };
             for (tok, list) in &self.postings {
                 let Some(factor) = token_match_factor(qt, tok, req.mode, max_dist) else {
@@ -400,7 +396,7 @@ impl SearchIndex {
             } else {
                 0.0
             };
-            let bonus = f64::from(u8::from(tracked > 1 && acc.mask == full_mask)) * 15.0
+            let bonus = f64::from(u8::from(q_tokens.len() > 1 && acc.mask == full_mask)) * 15.0
                 + f64::from(u8::from(!matches!(
                     e.kind.as_str(),
                     "field" | "variant" | "re-export"
