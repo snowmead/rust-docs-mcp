@@ -1886,6 +1886,8 @@ fn hidden_install_subcommand_supports_legacy_updater() {
     assert!(ver.status.success());
 
     // Without --force, existing binary is preserved and command exits non-zero.
+    // Unlink first so Linux does not return ETXTBSY when writing to the just-executed inode.
+    fs::remove_file(&dest).unwrap();
     fs::write(&dest, b"sentinel").unwrap();
     let refused = Command::new(bin)
         .args(["install", "--target-dir"])

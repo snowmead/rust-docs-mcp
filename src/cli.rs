@@ -818,14 +818,13 @@ fn replace_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let perms = match std::fs::metadata(target) {
-            Ok(meta) => meta.permissions(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::Permissions::from_mode(0o755)
-            }
+        let mode = match std::fs::metadata(target) {
+            Ok(meta) => meta.permissions().mode() | 0o100,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o755,
             Err(err) => return Err(io_err(target)(err)),
         };
-        std::fs::set_permissions(&tmp_path, perms).map_err(io_err(&tmp_path))?;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(mode))
+            .map_err(io_err(&tmp_path))?;
     }
     #[cfg(windows)]
     let backup = target
