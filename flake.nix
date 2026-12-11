@@ -49,12 +49,41 @@
             || (pkgs.lib.hasInfix "/.github/workflows" path);
         };
 
+        # Nightly toolchain used only by check-time local rustdoc integration tests;
+        # the package itself builds on the stable toolchain from rust-toolchain.toml.
+        nightlyCheckToolchain = inputs'.fenix.packages.latest.withComponents [
+          "cargo"
+          "rustc"
+          "rust-std"
+        ];
+
+        rustupCheckShim = pkgs.writeShellScriptBin "rustup" ''
+          if [ "''${1:-}" = "toolchain" ] && [ "''${2:-}" = "list" ]; then
+            echo "nightly"
+            exit 0
+          fi
+          if [ "''${1:-}" = "run" ] && [ "''${2:-}" = "nightly" ]; then
+            shift 2
+            prog="$1"
+            shift
+            PATH="${nightlyCheckToolchain}/bin:$PATH" exec "${nightlyCheckToolchain}/bin/$prog" "$@"
+          fi
+          exit 1
+        '';
+
         commonArgs = {
           inherit (crateInfo) pname version;
           inherit src;
           strictDeps = true;
           nativeBuildInputs = [pkgs.cmake];
-          nativeCheckInputs = [pkgs.cacert pkgs.curl pkgs.python3 pkgs.jq];
+          nativeCheckInputs = [
+            pkgs.cacert
+            pkgs.curl
+            pkgs.git
+            pkgs.jq
+            pkgs.python3
+            rustupCheckShim
+          ];
           SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         };
 
