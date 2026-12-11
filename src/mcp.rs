@@ -321,12 +321,7 @@ impl McpServer {
                     .cache
                     .crate_json_path(&loaded.name, &loaded.version)
                     .with_file_name("source");
-                source::find_source_root(
-                    &cached,
-                    source::default_cargo_home().as_deref(),
-                    &loaded.name,
-                    &loaded.version,
-                )
+                source::find_source_root(&cached, None, &loaded.name, &loaded.version)
             })
             .flatten();
 

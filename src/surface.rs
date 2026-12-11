@@ -5,8 +5,8 @@ use crate::docs_rs::SourceError;
 use crate::domain::{CrateName, CrateVersion, ItemPath, VersionSpec};
 use crate::mcp::{GetItemParams, McpServer, ToolError};
 use crate::rustdoc::LOCAL_CRATE_ID;
-use crate::source::SourceReadError;
-use crate::sources::{self, CrateMetadata, VariantMetadata, read_json};
+use crate::source::{self, SourceReadError};
+use crate::sources::{CrateMetadata, VariantMetadata, read_json};
 use rmcp::handler::server::common::{reject_cursor, schema_for_output};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::IntoCallToolResult;
@@ -41,7 +41,6 @@ pub const SOURCE_RESOURCE_TEMPLATE: &str = "rustdoc://{crate}/{version}/source/{
 pub const IMMUTABLE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// Cache hint TTL for mutable version selectors (`latest` or ranges, 5 minutes in ms).
 pub const MUTABLE_VERSION_TTL_MS: u64 = 5 * 60 * 1_000;
-const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Declarative MCP metadata for one tool, shared across all slices (`mcp.md` §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,7 +550,11 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
         ToolError::Cache(_) => internal_err(err),
         ToolError::Search(_) => invalid_err(err),
         ToolError::SourceRead(src_err) => match src_err {
-            SourceReadError::UnsafeSpanPath { filename: _ } => invalid_err(err),
+            SourceReadError::UnsafeSpanPath { filename: _ }
+            | SourceReadError::FileTooLarge {
+                filename: _,
+                limit_bytes: _,
+            } => invalid_err(err),
             SourceReadError::MissingSpan | SourceReadError::Unavailable { reason: _ } => {
                 ErrorData::resource_not_found(err.to_string(), None)
             }
@@ -748,47 +751,33 @@ fn load_source_sync(
     version: &CrateVersion,
     rel_file: &Path,
 ) -> Result<(String, &'static str), ErrorData> {
-    let ver = version.to_string();
-    let mut roots = vec![
-        cache_root
-            .join("crates")
-            .join(crate_name.as_str())
-            .join(&ver)
-            .join("source"),
-    ];
-    roots.extend(sources::cargo_registry_source_dirs(crate_name, version));
-    for root in roots {
-        let Ok(croot) = fs::canonicalize(&root) else {
-            continue;
-        };
-        let cfile = match fs::canonicalize(root.join(rel_file)) {
-            Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(internal_err(e)),
-        };
-        if !cfile.starts_with(&croot) {
-            return Err(invalid_err("source path escapes crate source root"));
-        }
-        let meta = fs::metadata(&cfile).map_err(internal_err)?;
-        if !meta.is_file() {
-            continue;
-        }
-        if meta.len() > MAX_SOURCE_FILE_BYTES {
-            return Err(invalid_err("source file exceeds 4 MiB limit"));
-        }
-        let mime = match rel_file.extension().and_then(|e| e.to_str()) {
-            Some("rs") => "text/x-rust",
-            Some("toml") => "text/toml",
-            Some("md") => "text/markdown",
-            _ => "text/plain",
-        };
-        return Ok((fs::read_to_string(&cfile).map_err(invalid_err)?, mime));
-    }
-    let msg = format!(
-        "source `{}` not found for `{crate_name}` {ver}",
-        rel_file.display()
-    );
-    Err(ErrorData::resource_not_found(msg, None))
+    let roots = source::candidate_source_roots(cache_root, crate_name, version);
+    let text =
+        source::read_source_file(&roots, rel_file, crate_name, version).map_err(
+            |err| match err {
+                SourceReadError::UnsafeSpanPath { filename: _ }
+                | SourceReadError::FileTooLarge {
+                    filename: _,
+                    limit_bytes: _,
+                } => invalid_err(err),
+                SourceReadError::MissingSpan | SourceReadError::Unavailable { reason: _ } => {
+                    ErrorData::resource_not_found(err.to_string(), None)
+                }
+                SourceReadError::Io { path: _, source }
+                    if source.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    invalid_err(source)
+                }
+                SourceReadError::Io { path: _, source } => internal_err(source),
+            },
+        )?;
+    let mime = match rel_file.extension().and_then(|e| e.to_str()) {
+        Some("rs") => "text/x-rust",
+        Some("toml") => "text/toml",
+        Some("md") => "text/markdown",
+        _ => "text/plain",
+    };
+    Ok((text, mime))
 }
 
 fn decode_parse<T: FromStr>(raw: &str) -> Result<T, String>

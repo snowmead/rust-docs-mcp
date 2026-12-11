@@ -422,6 +422,32 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
     assert!(md.contains("7 | line7"), "got:\n{md}");
     assert!(!md.contains("2 | line2"), "got:\n{md}");
 
+    // Oversized files (> 4 MiB unified cap) are rejected cleanly.
+    let huge = reg_crate.join("src/huge.rs");
+    fs::write(
+        &huge,
+        vec![b'a'; (source::MAX_SOURCE_FILE_BYTES as usize) + 1],
+    )
+    .unwrap();
+    let huge_span: Span =
+        serde_json::from_str(r#"{"filename":"src/huge.rs","begin":[1,1],"end":[1,2]}"#).unwrap();
+    assert!(matches!(
+        source::read_item_source(Some(&reg_crate), Some(&huge_span), &name, &version, 0),
+        Err(SourceReadError::FileTooLarge {
+            filename: _,
+            limit_bytes: _
+        })
+    ));
+
+    // Per-batch SourceReader reads a shared file from disk only once across multiple spans.
+    let mut reader =
+        source::SourceReader::new(vec![reg_crate.clone()], name.clone(), version.clone());
+    let span2: Span =
+        serde_json::from_str(r#"{"filename":"src/lib.rs","begin":[1,1],"end":[2,1]}"#).unwrap();
+    assert!(reader.read_span(Some(&span), 1).is_ok());
+    assert!(reader.read_span(Some(&span2), 0).is_ok());
+    assert_eq!(reader.disk_reads(), 1);
+
     // Reject path traversal, absolute stdlib spans, empty paths, and symlink escapes.
     for bad in [
         "../Cargo.toml",
