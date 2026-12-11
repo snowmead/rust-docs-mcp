@@ -475,8 +475,16 @@ PY
             return 0
         fi
         if [[ "${DRY_RUN}" -eq 1 ]]; then
-            printf '[DRY-RUN] Would update Claude Code allow list in %s\n' "${settings_path}"
-            printf '%s\n' "${updated_json}"
+            printf '%s' "${current}" | jq -r --arg path "${settings_path}" --argjson updated "${updated_json}" '
+                (.permissions.allow // []) as $before |
+                ($updated.permissions.allow // []) as $after |
+                ($before | map(select(type == "string" and (. as $x | ($after | index($x)) == null)))) as $removed |
+                ($after | map(select(type == "string" and (. as $x | ($before | index($x)) == null)))) as $added |
+                ($before | map(select((type == "string" and startswith("mcp__rust-docs__")) | not))) as $kept |
+                "[DRY-RUN] Would update Claude Code allow list in \($path) (removed \($removed | length), added \($added | length), kept \($kept | length) other)",
+                ($removed[] | "  - \(.)"),
+                ($added[] | "  + \(.)")
+            '
         else
             if [[ ! -w "${real_target}" || ! -w "${real_dir}" ]]; then
                 warn "${real_target} is not writable; skipping allow-list update. Update permissions.allow manually:"

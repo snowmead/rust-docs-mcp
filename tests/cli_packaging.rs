@@ -983,3 +983,43 @@ fn install_sh_warns_on_invalid_json_or_jsonc_and_probes_python3() {
         json!(["mcp__rust-docs__crate_overview"])
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_jq_dry_run_prints_only_diff_never_whole_file() {
+    let tmp = TempDir::new().unwrap();
+    let install_dir = tmp.path().join("bin");
+    let settings = tmp.path().join("settings.json");
+    let secret = "sk-ant-super-secret-value-do-not-print";
+    fs::write(
+        &settings,
+        serde_json::to_string_pretty(&json!({
+            "env": { "ANTHROPIC_API_KEY": secret },
+            "permissions": {
+                "allow": ["Read", "mcp__rust-docs__structure"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let no_py_path = path_without_bins(tmp.path(), &["python3"]);
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &no_py_path)
+        .args(["--dry-run", "--install-dir"])
+        .arg(&install_dir)
+        .args(["--claude-settings"])
+        .arg(&settings)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("- mcp__rust-docs__structure"), "stdout:\n{stdout}");
+    assert!(stdout.contains("+ mcp__rust-docs__crate_overview"), "stdout:\n{stdout}");
+    assert!(
+        !stdout.contains(secret) && !stdout.contains("ANTHROPIC_API_KEY"),
+        "jq --dry-run must never print unrelated settings content:\n{stdout}"
+    );
+}
