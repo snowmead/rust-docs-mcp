@@ -85,9 +85,11 @@ fn mcp_stdio_get_item_and_errors_against_fixture() {
     );
     let list_resp = read_json_line(&mut stdout);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert!(tools.len() >= 3);
     for (name, title) in [
         ("get_item", "Get Rust Item Documentation"),
         ("search_items", "Search Crate Items"),
+        ("crate_overview", "Inspect Crate Overview"),
     ] {
         let tool = tools
             .iter()
