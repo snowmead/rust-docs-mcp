@@ -12,8 +12,13 @@ DOWNLOAD_BASE=""
 DRY_RUN=0
 TEMP_DIR=""
 STAGED_FILES=()
+PREV_BINARY_BACKUP=""
+PREV_BINARY_DEST=""
 
 cleanup() {
+    if [[ -n "${PREV_BINARY_BACKUP}" && -f "${PREV_BINARY_BACKUP}" && -n "${PREV_BINARY_DEST}" ]]; then
+        mv -f "${PREV_BINARY_BACKUP}" "${PREV_BINARY_DEST}" || true
+    fi
     if [[ "${#STAGED_FILES[@]}" -gt 0 ]]; then
         rm -f "${STAGED_FILES[@]}"
     fi
@@ -785,23 +790,24 @@ main() {
             download_verified_release "${asset}" "${DOWNLOAD_BASE}" || rc=$?
             if [[ "${rc}" -eq 0 ]]; then
                 local dest="${INSTALL_DIR}/${name}"
-                local had_prev=0
                 if [[ -f "${dest}" ]]; then
                     cp -p "${dest}" "${TEMP_DIR}/prev-binary"
-                    had_prev=1
+                    PREV_BINARY_BACKUP="${TEMP_DIR}/prev-binary"
+                    PREV_BINARY_DEST="${dest}"
                 fi
                 install_binary_file "${TEMP_DIR}/${asset}"
                 if "${dest}" --version >/dev/null 2>&1; then
+                    PREV_BINARY_BACKUP=""
+                    PREV_BINARY_DEST=""
                     info "Changed: installed ${name} to ${dest} (prebuilt ${asset})"
                 else
                     warn "Prebuilt binary ${dest} failed '--version' check; falling back to cargo"
                     rm -f "${dest}"
                     if command_exists cargo; then
                         fallback_cargo_install
+                        PREV_BINARY_BACKUP=""
+                        PREV_BINARY_DEST=""
                     else
-                        if [[ "${had_prev}" -eq 1 ]]; then
-                            mv -f "${TEMP_DIR}/prev-binary" "${dest}"
-                        fi
                         error "Prebuilt binary failed '--version' check and cargo is not installed"
                     fi
                 fi

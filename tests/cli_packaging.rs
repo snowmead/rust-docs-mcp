@@ -2761,6 +2761,49 @@ fn install_sh_falls_back_to_cargo_when_installed_binary_fails_version_check() {
     );
     let installed = fs::read_to_string(install_dir.join("rust-docs-mcp")).unwrap();
     assert!(installed.contains("cargo-fallback-ok"));
+
+    // If a previous binary existed and cargo fallback fails, restore the previous binary.
+    let restore_dir = tmp.path().join("restore-bin");
+    fs::create_dir_all(&restore_dir).unwrap();
+    let existing = restore_dir.join("rust-docs-mcp");
+    let prev_content = "#!/bin/sh\necho previous-working-binary\n";
+    fs::write(&existing, prev_content).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_cargo_dir = tmp.path().join("fail-cargo-bin");
+    fs::create_dir_all(&fail_cargo_dir).unwrap();
+    let fail_cargo = fail_cargo_dir.join("cargo");
+    fs::write(&fail_cargo, "#!/bin/sh\necho 'build failed' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&fail_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let fail_path = format!(
+        "{}:{}",
+        fail_cargo_dir.display(),
+        path_without_bins(tmp.path(), &["claude", "gh"])
+    );
+
+    let fail_out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &fail_path)
+        .args(["--install-dir"])
+        .arg(&restore_dir)
+        .args([
+            "--release-url",
+            &format!("file://{}", release_dir.display()),
+        ])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !fail_out.status.success(),
+        "failing cargo fallback must exit non-zero"
+    );
+    assert_eq!(
+        fs::read_to_string(&existing).unwrap(),
+        prev_content,
+        "previous binary must be restored when cargo fallback fails"
+    );
 }
 
 #[test]
