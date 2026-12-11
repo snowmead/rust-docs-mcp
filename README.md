@@ -30,7 +30,7 @@ The installer:
   such as musl Linux.
 - Renames old `mcp__rust-docs__*` entries in the `permissions.allow` list of
   `~/.claude/settings.json` to the 1.0 tool names, and saves a backup as
-  `settings.json.bak`.
+  `settings.json.bak`. This step needs `python3` or `jq`.
 - Offers to register the server with Claude Code.
 
 Prebuilt binaries exist for macOS (arm64, x86_64), Linux with glibc 2.35 or
@@ -86,16 +86,21 @@ cache a crate the first time you ask for it.
 | Tool | What it does |
 |---|---|
 | `get_item` | Returns the signature, docs, methods, and optional source of an item, by path (`serde::de::Deserialize`) or ID (`#75`). Takes up to 25 items per call. |
-| `search_items` | Searches the items of a crates.io crate, fuzzy or exact, with kind and path filters. Omit `query` to browse. |
-| `crate_overview` | Returns the module tree, Cargo features, and direct dependencies. For path and Git crates it can also return the full dependency tree. |
+| `search_items` | Searches the items of a crate, fuzzy or exact, with kind and path filters. Omit `query` to browse. |
+| `crate_overview` | Returns the module tree, Cargo features, and direct dependencies. Its `tree` section adds the full dependency tree when Cargo can resolve it offline. |
 | `cache_crate` | Caches docs ahead of time from crates.io, a Git repository, or a local path, including workspace members. |
 | `remove_crate` | Deletes one cached version of a crate, or all of them. |
 | `cache_status` | Lists cached crates, versions, workspace members, and disk use. |
 
-`get_item` and `crate_overview` read cached Git and path crates through their
-`source` and `member` parameters. Cached docs are also MCP resources under
-`rustdoc://cache`, `rustdoc://{crate}/{version}/item/{path}`, and
+`get_item`, `search_items`, and `crate_overview` read cached Git and path
+crates through their `source` and `member` parameters. Cached docs are also
+MCP resources under `rustdoc://cache`,
+`rustdoc://{crate}/{version}/item/{path}`, and
 `rustdoc://{crate}/{version}/source/{file}`.
+
+Some crates re-export their items from another crate: `clap::Command` comes
+from `clap_builder`. Those items are documented in the crate that defines
+them. A lookup that fails on such a path names the re-export.
 
 ## How it works
 
@@ -112,9 +117,10 @@ get_item / search_items / crate_overview
   error ──▶ run cache_crate ──▶ local nightly `cargo rustdoc` ──▶ cache
 ```
 
-- **Versions.** The crates.io sparse index resolves `latest` and semver
-  requirements to an exact, non-yanked release. The server keeps each
-  resolution for five minutes.
+- **Versions.** `latest` and semver requirements read the newest matching
+  version in the cache. If none is cached, the crates.io sparse index picks an
+  exact, non-yanked release, and the server keeps that answer for five
+  minutes. To move to a newer release, call `cache_crate` with `force: true`.
 - **docs.rs first.** docs.rs serves prebuilt rustdoc JSON for releases it
   built since 2025-05-23. A download needs no Rust toolchain.
 - **Local build as the fallback.** `cache_crate` builds the docs with nightly
