@@ -2799,6 +2799,26 @@ async fn read_tools_read_feature_variant_builds() {
     .await
     .unwrap();
     assert!(features_md.contains("`actix`"), "got:\n{features_md}");
+    // Conflicting options still fail, even though they select nothing here.
+    let conflict = crate_overview_structured(
+        &cache,
+        &docs_rs,
+        CrateOverviewParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            sections: Some(vec![OverviewSection::Features]),
+            max_depth: None,
+            focus: None,
+            source: Some(path_param.clone()),
+            member: None,
+            features: Some(vec!["axum".into()]),
+            no_default_features: None,
+            all_features: Some(true),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(conflict.contains("all_features"), "got: {conflict}");
 
     // Registry `reg-feat`: 0.1.0 holds automatic docs and `axum`; 0.2.0 holds `axum` and
     // `actix`. `reg-sole` 0.1.0 holds automatic docs; 0.2.0 holds only `axum`. `reg-pick`

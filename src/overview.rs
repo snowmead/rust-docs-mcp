@@ -128,14 +128,21 @@ pub async fn crate_overview_structured(
         OverviewSection::Deps,
     ];
     let sections = params.sections.as_deref().unwrap_or(&defaults);
-    // Feature options select only the docs that `structure` reads.
+    let flags = mcp::FeatureFlags {
+        features: params.features,
+        no_default_features: params.no_default_features,
+        all_features: params.all_features,
+    };
+    // Feature options select only the docs that `structure` reads, but are still validated.
     let flags = if sections.contains(&OverviewSection::Structure) {
-        mcp::FeatureFlags {
-            features: params.features,
-            no_default_features: params.no_default_features,
-            all_features: params.all_features,
-        }
+        flags
     } else {
+        sources::FeatureOptions::new(
+            flags.features,
+            flags.no_default_features,
+            flags.all_features,
+        )
+        .map_err(err)?;
         mcp::FeatureFlags::default()
     };
     let target = mcp::resolve_target(
