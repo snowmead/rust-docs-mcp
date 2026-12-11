@@ -1934,3 +1934,153 @@ if not sent:
         "expected claude mcp add call, got: {logged}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_detects_platforms_musl_and_windows_exe_fallback() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let probe = |os: &str, arch: &str, ldd_output: Option<&str>| -> Option<String> {
+        let shim = tmp.path().join(format!(
+            "uname-{os}-{arch}-{}",
+            ldd_output.unwrap_or("none").len()
+        ));
+        fs::create_dir_all(&shim).unwrap();
+        let fake_uname = shim.join("uname");
+        fs::write(
+            &fake_uname,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in\n\
+                   -s) echo '{os}' ;;\n\
+                   -m) echo '{arch}' ;;\n\
+                   *) echo '{os}' ;;\n\
+                 esac\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_ldd = shim.join("ldd");
+        let ldd_body = match ldd_output {
+            Some(text) => format!("#!/bin/sh\necho '{text}'\n"),
+            None => "#!/bin/sh\necho 'ldd (GNU libc) 2.35'\n".to_owned(),
+        };
+        fs::write(&fake_ldd, ldd_body).unwrap();
+        fs::set_permissions(&fake_ldd, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!(
+            "{}:{}",
+            shim.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = Command::new("bash")
+            .env("PATH", path)
+            .args([
+                "-c",
+                r#"eval "$(sed -n '/^command_exists()/,/^}/p; /^is_musl_linux()/,/^}/p; /^detect_asset()/,/^}/p' "$1")"; detect_asset"#,
+                "--",
+            ])
+            .arg(install_sh_path())
+            .output()
+            .unwrap();
+        if out.status.success() {
+            Some(String::from_utf8(out.stdout).unwrap().trim().to_owned())
+        } else {
+            None
+        }
+    };
+
+    assert_eq!(
+        probe("Darwin", "arm64", None).as_deref(),
+        Some("rust-docs-mcp-aarch64-apple-darwin")
+    );
+    assert_eq!(
+        probe("Darwin", "x86_64", None).as_deref(),
+        Some("rust-docs-mcp-x86_64-apple-darwin")
+    );
+    assert_eq!(
+        probe("Linux", "x86_64", None).as_deref(),
+        Some("rust-docs-mcp-x86_64-unknown-linux-gnu")
+    );
+    assert_eq!(
+        probe("Linux", "aarch64", None).as_deref(),
+        Some("rust-docs-mcp-aarch64-unknown-linux-gnu")
+    );
+    assert_eq!(
+        probe("Linux", "x86_64", Some("musl libc (x86_64)")),
+        None,
+        "musl Linux must not pick a glibc binary"
+    );
+    for win_os in ["MINGW64_NT-10.0", "MSYS_NT-10.0", "CYGWIN_NT-10.0"] {
+        assert_eq!(
+            probe(win_os, "x86_64", None).as_deref(),
+            Some("rust-docs-mcp-x86_64-pc-windows-msvc.exe")
+        );
+    }
+    assert_eq!(probe("FreeBSD", "x86_64", None), None);
+
+    // Windows shell cargo fallback copies `rust-docs-mcp.exe`.
+    let win_shim = tmp.path().join("win-fallback-shim");
+    fs::create_dir_all(&win_shim).unwrap();
+    let fake_uname = win_shim.join("uname");
+    fs::write(
+        &fake_uname,
+        "#!/bin/sh\ncase \"$1\" in -s) echo MINGW64_NT-10.0 ;; -m) echo aarch64 ;; esac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_cargo = win_shim.join("cargo");
+    fs::write(
+        &fake_cargo,
+        "#!/bin/sh\n\
+         root=\"\"\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = \"--root\" ]; then root=\"$2\"; shift 2; continue; fi\n\
+           shift\n\
+         done\n\
+         mkdir -p \"$root/bin\"\n\
+         printf 'win-exe-bytes' > \"$root/bin/rust-docs-mcp.exe\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let release_dir = tmp.path().join("win-release");
+    fs::create_dir_all(&release_dir).unwrap();
+    fs::write(
+        release_dir.join("SHA256SUMS.txt"),
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  other\n",
+    )
+    .unwrap();
+    let install_dir = tmp.path().join("win-bin");
+    let path = format!(
+        "{}:{}",
+        win_shim.display(),
+        path_without_bins(tmp.path(), &["claude"])
+    );
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", path)
+        .args(["--install-dir"])
+        .arg(&install_dir)
+        .args([
+            "--release-url",
+            &format!("file://{}", release_dir.display()),
+        ])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "windows cargo fallback failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(install_dir.join("rust-docs-mcp.exe")).unwrap(),
+        b"win-exe-bytes"
+    );
+}

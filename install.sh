@@ -47,6 +47,34 @@ Options:
 EOF
 }
 
+is_windows_shell() {
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+bin_name() {
+    if is_windows_shell; then
+        printf 'rust-docs-mcp.exe'
+    else
+        printf 'rust-docs-mcp'
+    fi
+}
+
+is_musl_linux() {
+    if [[ -f /etc/alpine-release ]]; then
+        return 0
+    fi
+    if compgen -G "/lib/ld-musl-*" >/dev/null 2>&1 || compgen -G "/usr/lib/ld-musl-*" >/dev/null 2>&1; then
+        return 0
+    fi
+    if command_exists ldd && ldd --version 2>&1 | grep -qi musl; then
+        return 0
+    fi
+    return 1
+}
+
 detect_asset() {
     local os arch
     os="$(uname -s)"
@@ -59,10 +87,19 @@ detect_asset() {
             printf 'rust-docs-mcp-x86_64-apple-darwin'
             ;;
         Linux:x86_64|Linux:amd64)
+            if is_musl_linux; then
+                return 1
+            fi
             printf 'rust-docs-mcp-x86_64-unknown-linux-gnu'
             ;;
         Linux:aarch64|Linux:arm64)
+            if is_musl_linux; then
+                return 1
+            fi
             printf 'rust-docs-mcp-aarch64-unknown-linux-gnu'
+            ;;
+        MINGW*:x86_64|MINGW*:amd64|MSYS*:x86_64|MSYS*:amd64|CYGWIN*:x86_64|CYGWIN*:amd64)
+            printf 'rust-docs-mcp-x86_64-pc-windows-msvc.exe'
             ;;
         *)
             return 1
@@ -319,11 +356,12 @@ download_verified_release() {
 
 install_binary_file() {
     local src="$1"
-    local dest="${INSTALL_DIR}/rust-docs-mcp"
-    local staged
+    local name dest staged
+    name="$(bin_name)"
+    dest="${INSTALL_DIR}/${name}"
 
     mkdir -p "${INSTALL_DIR}"
-    staged="$(mktemp "${INSTALL_DIR}/.rust-docs-mcp.XXXXXX")"
+    staged="$(mktemp "${INSTALL_DIR}/.${name}.XXXXXX")"
     STAGED_FILES+=("${staged}")
     cp "${src}" "${staged}"
     chmod 0755 "${staged}"
@@ -349,10 +387,12 @@ fallback_cargo_install() {
         warn "No prebuilt binary for this platform; falling back to cargo install --git ${REPO_URL}"
     fi
     local cargo_root="${TEMP_DIR}/cargo-root"
+    local name
+    name="$(bin_name)"
     cargo_args+=(--root "${cargo_root}" rust-docs-mcp)
     cargo "${cargo_args[@]}"
-    install_binary_file "${cargo_root}/bin/rust-docs-mcp"
-    info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (via cargo install --git fallback)"
+    install_binary_file "${cargo_root}/bin/${name}"
+    info "Changed: installed ${name} to ${INSTALL_DIR}/${name} (via cargo install --git fallback)"
 }
 
 resolve_path() {
@@ -699,14 +739,15 @@ main() {
     if [[ -n "${RELEASE_URL}" ]]; then
         validate_release_url "${RELEASE_URL}"
     fi
-    local base_url asset=""
+    local base_url asset="" name
     base_url="$(release_base_url)"
+    name="$(bin_name)"
 
     if asset="$(detect_asset)"; then
         if [[ "${DRY_RUN}" -eq 1 ]]; then
             printf '[DRY-RUN] Would download %s/%s and verify SHA-256 against %s/SHA256SUMS.txt\n' \
                 "${base_url}" "${asset}" "${base_url}"
-            printf '[DRY-RUN] Would install rust-docs-mcp to %s/rust-docs-mcp\n' "${INSTALL_DIR}"
+            printf '[DRY-RUN] Would install %s to %s/%s\n' "${name}" "${INSTALL_DIR}" "${name}"
         else
             if ! command_exists curl; then
                 error "curl is required to download release binaries"
@@ -723,7 +764,7 @@ main() {
             download_verified_release "${asset}" "${DOWNLOAD_BASE}" || rc=$?
             if [[ "${rc}" -eq 0 ]]; then
                 install_binary_file "${TEMP_DIR}/${asset}"
-                info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (prebuilt ${asset})"
+                info "Changed: installed ${name} to ${INSTALL_DIR}/${name} (prebuilt ${asset})"
             elif [[ "${rc}" -eq 2 ]]; then
                 fallback_cargo_install
             else
@@ -734,7 +775,7 @@ main() {
         if [[ "${DRY_RUN}" -eq 1 ]]; then
             printf '[DRY-RUN] No prebuilt binary for %s/%s; would fall back to cargo install --git %s\n' \
                 "$(uname -s)" "$(uname -m)" "${REPO_URL}"
-            printf '[DRY-RUN] Would install rust-docs-mcp to %s/rust-docs-mcp\n' "${INSTALL_DIR}"
+            printf '[DRY-RUN] Would install %s to %s/%s\n' "${name}" "${INSTALL_DIR}" "${name}"
         else
             if ! command_exists curl; then
                 error "curl is required to verify release metadata"
@@ -775,10 +816,10 @@ main() {
             printf '\n' >/dev/tty
         fi
         if [[ "${reply}" =~ ^[Yy]$ ]]; then
-            if claude mcp add rust-docs -s user "${INSTALL_DIR}/rust-docs-mcp" -t stdio; then
+            if claude mcp add rust-docs -s user "${INSTALL_DIR}/${name}" -t stdio; then
                 info "Changed: registered rust-docs MCP server in Claude Code"
             else
-                warn "Failed to register rust-docs in Claude Code; run manually: claude mcp add rust-docs -s user ${INSTALL_DIR}/rust-docs-mcp -t stdio"
+                warn "Failed to register rust-docs in Claude Code; run manually: claude mcp add rust-docs -s user ${INSTALL_DIR}/${name} -t stdio"
             fi
         fi
     fi
