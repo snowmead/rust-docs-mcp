@@ -173,7 +173,30 @@ pub async fn crate_overview_structured(
         .iter()
         .any(|s| !matches!(s, OverviewSection::Structure))
     {
-        let meta = load_metadata(cache, &target.slot, &target.name, &target.version).await?;
+        let want_tree = sections.contains(&OverviewSection::Tree);
+        if want_tree && let CacheSlot::Registry { name, version } = &target.slot {
+            let dir = cache.slot_dir(&target.slot);
+            let n = name.clone();
+            let v = version.clone();
+            let need_source = tokio::task::spawn_blocking(move || {
+                !dir.join("metadata.json").is_file()
+                    && local_manifest_in(&dir, Some((&n, &v))).is_none()
+            })
+            .await
+            .map_err(err)?;
+            if need_source {
+                let _ =
+                    sources::fetch_registry_source_if_missing(cache, source, name, version).await;
+            }
+        }
+        let meta = load_metadata(
+            cache,
+            &target.slot,
+            &target.name,
+            &target.version,
+            want_tree,
+        )
+        .await?;
         if sections.contains(&OverviewSection::Features) {
             let _ = writeln!(out, "\n## Features\n\n{}", meta.features);
             features_out = Some(meta.features);
@@ -524,8 +547,10 @@ async fn load_metadata(
     slot: &CacheSlot,
     name: &CrateName,
     version: &CrateVersion,
+    want_tree: bool,
 ) -> Result<CrateMetadata, String> {
-    load_metadata_with_index_base(cache, slot, name, version, SPARSE_INDEX_BASE_URL).await
+    load_metadata_with_index_base(cache, slot, name, version, want_tree, SPARSE_INDEX_BASE_URL)
+        .await
 }
 
 async fn load_metadata_with_index_base(
@@ -533,6 +558,7 @@ async fn load_metadata_with_index_base(
     slot: &CacheSlot,
     name: &CrateName,
     version: &CrateVersion,
+    want_tree: bool,
     index_base_url: &str,
 ) -> Result<CrateMetadata, String> {
     let is_registry = matches!(
@@ -545,10 +571,11 @@ async fn load_metadata_with_index_base(
     let crate_dir = cache.slot_dir(slot);
     let meta_path = crate_dir.join("metadata.json");
 
-    let local_state = match load_disk_metadata(&crate_dir, name, version, is_registry).await? {
-        DiskMetadata::Ready(meta) => return Ok(meta),
-        DiskMetadata::Missing { local_state } => local_state,
-    };
+    let local_state =
+        match load_disk_metadata(&crate_dir, name, version, is_registry, want_tree).await? {
+            DiskMetadata::Ready(meta) => return Ok(meta),
+            DiskMetadata::Missing { local_state } => local_state,
+        };
     if !is_registry {
         return Err(format!(
             "local source metadata unavailable for `{name}` {version}"
@@ -588,33 +615,46 @@ async fn load_metadata_with_index_base(
     Ok(meta)
 }
 
+fn local_manifest_in(
+    dir: &Path,
+    registry_fallback: Option<(&CrateName, &CrateVersion)>,
+) -> Option<PathBuf> {
+    sources::read_json::<SourceCrateMeta>(&dir.join("source.json"))
+        .and_then(|m| m.source_path)
+        .map(|p| if p.is_file() { p } else { p.join("Cargo.toml") })
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let fallback = dir.join("source").join("Cargo.toml");
+            fallback.is_file().then_some(fallback)
+        })
+        .or_else(|| {
+            let (name, version) = registry_fallback?;
+            let path = sources::find_cargo_registry_source(name, version)?.join("Cargo.toml");
+            path.is_file().then_some(path)
+        })
+}
+
 async fn load_disk_metadata(
     crate_dir: &Path,
     name: &CrateName,
     version: &CrateVersion,
     is_registry: bool,
+    want_tree: bool,
 ) -> Result<DiskMetadata, String> {
     let dir = crate_dir.to_path_buf();
+    let reg_probe = (is_registry && want_tree).then(|| (name.clone(), version.clone()));
     let (cached, manifest) =
         tokio::task::spawn_blocking(move || -> (Option<CrateMetadata>, Option<PathBuf>) {
             let cached = fs::read(dir.join("metadata.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<CrateMetadata>(&b).ok());
-            // Registry slots cached via `cache_crate` use the crates.io sparse index directly
-            // so we never touch `$CARGO_HOME/registry/src` or fail on missing dev-dependencies.
-            let manifest = if is_registry {
-                let fallback = dir.join("source").join("Cargo.toml");
-                (!dir.join("source.json").is_file() && fallback.is_file()).then_some(fallback)
-            } else {
-                sources::read_json::<SourceCrateMeta>(&dir.join("source.json"))
-                    .and_then(|m| m.source_path)
-                    .map(|p| if p.is_file() { p } else { p.join("Cargo.toml") })
-                    .filter(|p| p.is_file())
-                    .or_else(|| {
-                        let fallback = dir.join("source").join("Cargo.toml");
-                        fallback.is_file().then_some(fallback)
-                    })
-            };
+            // Only probe `$CARGO_HOME` when no cached docs.rs-only `metadata.json` already exists.
+            let probe = cached
+                .is_none()
+                .then_some(reg_probe.as_ref())
+                .flatten()
+                .map(|(n, v)| (n, v));
+            let manifest = local_manifest_in(&dir, probe);
             (cached, manifest)
         })
         .await
@@ -1062,7 +1102,7 @@ app 0.1.0
         fs::write(slot_dir.join("source.json"), src_meta.to_string()).unwrap();
 
         let base = format!("http://{addr}");
-        let meta = load_metadata_with_index_base(&cache, &slot, &name, &ver, &base)
+        let meta = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
             .await
             .expect("registry slot with source.json must fall back to sparse index");
         assert!(
@@ -1087,7 +1127,7 @@ app 0.1.0
         .unwrap();
         fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
 
-        let meta2 = load_metadata_with_index_base(&cache, &slot, &name, &ver, &base)
+        let meta2 = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
             .await
             .expect("unresolvable extracted registry source must fall back to sparse index");
         assert!(meta2.features.contains("- `default`: std"));
@@ -1134,14 +1174,14 @@ app 0.1.0
         fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
 
         let base = format!("http://{addr}");
-        let first = load_metadata_with_index_base(&cache, &slot, &name, &ver, &base)
+        let first = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
             .await
             .expect("first call falls back to sparse index");
         assert!(first.features.contains("- `default`: std"));
         server.join().unwrap();
 
         // Second call must hit cached metadata.json without re-running cargo metadata or fetching.
-        let second = load_metadata_with_index_base(&cache, &slot, &name, &ver, &base)
+        let second = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
             .await
             .expect("second call must reuse cached fallback metadata without network");
         assert_eq!(second.features, first.features);

@@ -708,3 +708,65 @@ async fn explicit_registry_source_uses_source_crate_for_load_and_labels() {
         "output leaked outer crate name:\n{item_md}"
     );
 }
+
+#[tokio::test]
+async fn registry_slot_with_source_json_renders_dependency_tree_offline() {
+    let dir = TempDir::new().unwrap();
+    let reg_src = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let source = DocsRsClient::new().unwrap();
+
+    write_multi_target_local_crate(reg_src.path());
+
+    // Seed a registry slot with `source.json` pointing to `reg_src` (the exact layout
+    // `cache_crate` writes when Cargo already has the crate unpacked in `$CARGO_HOME`).
+    let name: CrateName = "multi-app".parse().unwrap();
+    let ver = CrateVersion::new("0.1.0".parse().unwrap());
+    let json_path = cache.crate_json_path(&name, &ver);
+    write_atomic(&json_path, nested_fixture_json()).unwrap();
+    let slot_dir = json_path.parent().unwrap();
+    write_atomic(
+        &slot_dir.join("source.json"),
+        serde_json::json!({
+            "crate_name": "multi-app",
+            "version": "0.1.0",
+            "origin": { "kind": "docs_rs" },
+            "source_path": reg_src.path(),
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let (md, data) = crate_overview_structured(
+        &cache,
+        &source,
+        CrateOverviewParams {
+            crate_name: "multi-app".to_owned(),
+            version: Some("0.1.0".to_owned()),
+            sections: Some(vec![OverviewSection::Tree]),
+            max_depth: None,
+            focus: None,
+            source: None,
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        },
+    )
+    .await
+    .expect("registry slot with source.json source_path must render tree offline");
+
+    assert!(
+        data.tree.is_some(),
+        "expected dependency tree for registry slot with local source_path, got:\n{md}"
+    );
+    assert!(
+        md.contains("multi-app 0.1.0\n  helper-a 0.1.0\n    shared 0.2.0\n      leaf 0.3.0"),
+        "got:\n{md}"
+    );
+    assert!(
+        !reg_src.path().join("Cargo.lock").exists(),
+        "must never write Cargo.lock into external registry source dir"
+    );
+}
