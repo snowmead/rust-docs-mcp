@@ -791,3 +791,130 @@ async fn get_item_include_source_uses_git_and_path_slot_roots() {
     assert!(git_md.contains("GIT_SOURCE_MARKER"), "got:\n{git_md}");
     assert!(!git_md.contains("WRONG_REGISTRY_SOURCE"), "got:\n{git_md}");
 }
+
+#[tokio::test]
+async fn get_item_include_source_fetches_missing_registry_crate_archive() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use tar::{Builder, EntryType, Header};
+
+    // Build a valid `.crate` tar.gz containing `src/lib.rs` covering `Version`'s span (158..164).
+    let mut lines: Vec<String> = (1..=180).map(|n| format!("// line {n}")).collect();
+    lines[157] = "pub struct Version { /* FETCHED_CRATE_ARCHIVE */".to_owned();
+    lines[163] = "}".to_owned();
+    let lib_src = lines.join("\n");
+
+    let enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut builder = Builder::new(enc);
+    let add_file = |b: &mut Builder<GzEncoder<Vec<u8>>>, path: &str, body: &[u8]| {
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(body.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, path, body).unwrap();
+    };
+    add_file(
+        &mut builder,
+        "docs-rs-src-demo-0.1.0/Cargo.toml",
+        b"[package]\nname = \"docs-rs-src-demo\"\nversion = \"0.1.0\"\n",
+    );
+    add_file(
+        &mut builder,
+        "docs-rs-src-demo-0.1.0/src/lib.rs",
+        lib_src.as_bytes(),
+    );
+    let archive_bytes = builder.into_inner().unwrap().finish().unwrap();
+    let cksum: String = Sha256::digest(&archive_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let index_body = format!(
+        "{{\"name\":\"docs-rs-src-demo\",\"vers\":\"0.1.0\",\"cksum\":\"{cksum}\",\"yanked\":false}}\n"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let archive_clone = archive_bytes.clone();
+    let index_clone = index_body.clone();
+    let server_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let body: &[u8] = if req.contains(".crate") {
+                &archive_clone
+            } else {
+                index_clone.as_bytes()
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+
+    let cache_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let name: CrateName = "docs-rs-src-demo".parse().unwrap();
+    let version = CrateVersion::new("0.1.0".parse().unwrap());
+    let json_bytes = rustdoc::decode_bytes(SEMVER_V61).unwrap();
+    write_atomic(&cache.crate_json_path(&name, &version), &json_bytes).unwrap();
+
+    let base = format!("http://{addr}");
+    let docs_rs = DocsRsClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
+    let server = McpServer::new(cache, docs_rs);
+
+    let md = server
+        .lookup_item(GetItemParams {
+            crate_name: "docs-rs-src-demo".to_owned(),
+            version: Some("0.1.0".to_owned()),
+            path: Some("75".to_owned()),
+            items: None,
+            include: Some(vec![IncludeSection::Signature, IncludeSection::Source]),
+            context_lines: Some(0),
+            source: None,
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        md.contains("FETCHED_CRATE_ARCHIVE"),
+        "expected get_item to download and extract missing .crate source, got:\n{md}"
+    );
+    server_thread.join().unwrap();
+
+    // When download fails (server now closed), mixed-section request gives actionable per-item error.
+    let cache2 = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let name2: CrateName = "docs-rs-src-offline".parse().unwrap();
+    write_atomic(&cache2.crate_json_path(&name2, &version), &json_bytes).unwrap();
+    let offline_md = server
+        .lookup_item(GetItemParams {
+            crate_name: "docs-rs-src-offline".to_owned(),
+            version: Some("0.1.0".to_owned()),
+            path: Some("75".to_owned()),
+            items: None,
+            include: Some(vec![IncludeSection::Signature, IncludeSection::Source]),
+            context_lines: Some(0),
+            source: None,
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        offline_md.contains("cache_crate"),
+        "expected actionable hint on offline source failure, got:\n{offline_md}"
+    );
+}

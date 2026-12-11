@@ -9,6 +9,7 @@ use thiserror::Error;
 
 const INDEX_BASE_URL: &str = "https://index.crates.io";
 const DOCS_BASE_URL: &str = "https://docs.rs";
+const CRATE_ARCHIVE_BASE_URL: &str = "https://static.crates.io/crates";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
@@ -77,6 +78,9 @@ pub enum SourceError {
 #[derive(Clone)]
 pub struct DocsRsClient {
     client: reqwest::Client,
+    index_base: String,
+    docs_base: String,
+    archive_base: String,
 }
 
 impl DocsRsClient {
@@ -86,6 +90,23 @@ impl DocsRsClient {
     ///
     /// Returns [`SourceError::HttpClientInit`] if the TLS/HTTP client cannot be built.
     pub fn new() -> Result<Self, SourceError> {
+        Self::with_base_urls(
+            INDEX_BASE_URL.to_owned(),
+            DOCS_BASE_URL.to_owned(),
+            CRATE_ARCHIVE_BASE_URL.to_owned(),
+        )
+    }
+
+    /// Creates a client with custom base URLs for sparse index, docs.rs, and `.crate` archives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError::HttpClientInit`] if the TLS/HTTP client cannot be built.
+    pub fn with_base_urls(
+        index_base: String,
+        docs_base: String,
+        archive_base: String,
+    ) -> Result<Self, SourceError> {
         let user_agent = format!(
             "{}/{} (+{})",
             env!("CARGO_PKG_NAME"),
@@ -98,7 +119,17 @@ impl DocsRsClient {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(SourceError::HttpClientInit)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            index_base,
+            docs_base,
+            archive_base,
+        })
+    }
+
+    /// Returns the `.crate` archive download URL for `(name, version)`.
+    pub(crate) fn crate_archive_url(&self, name: &CrateName, version: &CrateVersion) -> String {
+        format!("{}/{name}/{name}-{version}.crate", self.archive_base)
     }
 
     /// Returns the underlying configured HTTP client for registry archive downloads.
@@ -116,7 +147,7 @@ impl DocsRsClient {
         name: &CrateName,
         spec: &VersionSpec,
     ) -> Result<CrateVersion, SourceError> {
-        let url = format!("{INDEX_BASE_URL}/{}", name.sparse_index_path());
+        let url = format!("{}/{}", self.index_base, name.sparse_index_path());
         let bytes = self
             .get_bytes(url, MAX_INDEX_BYTES, |status| {
                 (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
@@ -138,7 +169,7 @@ impl DocsRsClient {
         name: &CrateName,
         version: &CrateVersion,
     ) -> Result<String, SourceError> {
-        let url = format!("{INDEX_BASE_URL}/{}", name.sparse_index_path());
+        let url = format!("{}/{}", self.index_base, name.sparse_index_path());
         let bytes = self
             .get_bytes(url, MAX_INDEX_BYTES, |status| {
                 (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
@@ -160,7 +191,7 @@ impl DocsRsClient {
         name: &CrateName,
         version: &CrateVersion,
     ) -> Result<Vec<u8>, SourceError> {
-        let url = format!("{DOCS_BASE_URL}/crate/{name}/{version}/json");
+        let url = format!("{}/crate/{name}/{version}/json", self.docs_base);
         self.get_bytes(url, MAX_RUSTDOC_RESPONSE_BYTES, |status| {
             matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE).then(|| {
                 SourceError::DocsRsUnavailable {

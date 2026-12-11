@@ -708,18 +708,9 @@ async fn load_inner(
                     Some(tmp),
                 )
             } else {
-                let cached = cache.slot_dir(&slot).join("source");
-                if options.force || !cached.join("Cargo.toml").is_file() {
-                    let expected_cksum = docs_rs.fetch_crate_checksum(name, &ver).await?;
-                    let bytes = download_crate_archive(docs_rs.http_client(), name, &ver).await?;
-                    verify_sha256_hex(&bytes, &expected_cksum)?;
-                    let dest = cached.clone();
-                    tokio::task::spawn_blocking(move || {
-                        extract_crate_tar_gz(&bytes, &dest, MAX_EXTRACTED_BYTES)
-                    })
-                    .await
-                    .map_err(CacheError::from)??;
-                }
+                let cached =
+                    ensure_registry_source_locked(cache, docs_rs, &slot, name, &ver, options.force)
+                        .await?;
                 (SourceOrigin::CrateArchive, cached.clone(), cached, None)
             };
             let ws = inspect_manifest(&build_dir).await?;
@@ -1043,13 +1034,46 @@ fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), SourceLoadE
     Ok(())
 }
 
+pub(crate) async fn fetch_registry_source_if_missing(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    name: &CrateName,
+    version: &CrateVersion,
+) -> Result<PathBuf, SourceLoadError> {
+    let slot = CacheSlot::registry(name.clone(), version.clone());
+    let _slot_lock = cache.lock_slot(&slot).await?;
+    ensure_registry_source_locked(cache, docs_rs, &slot, name, version, false).await
+}
+
+async fn ensure_registry_source_locked(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    slot: &CacheSlot,
+    name: &CrateName,
+    version: &CrateVersion,
+    force: bool,
+) -> Result<PathBuf, SourceLoadError> {
+    let cached = cache.slot_dir(slot).join("source");
+    if !force && cached.join("Cargo.toml").is_file() {
+        return Ok(cached);
+    }
+    let expected_cksum = docs_rs.fetch_crate_checksum(name, version).await?;
+    let bytes = download_crate_archive(docs_rs, name, version).await?;
+    verify_sha256_hex(&bytes, &expected_cksum)?;
+    let dest = cached.clone();
+    tokio::task::spawn_blocking(move || extract_crate_tar_gz(&bytes, &dest, MAX_EXTRACTED_BYTES))
+        .await
+        .map_err(CacheError::from)??;
+    Ok(cached)
+}
+
 async fn download_crate_archive(
-    client: &reqwest::Client,
+    docs_rs: &DocsRsClient,
     name: &CrateName,
     version: &CrateVersion,
 ) -> Result<Vec<u8>, SourceLoadError> {
-    let url = format!("https://static.crates.io/crates/{name}/{name}-{version}.crate");
-    let mut resp = client.get(&url).send().await?;
+    let url = docs_rs.crate_archive_url(name, version);
+    let mut resp = docs_rs.http_client().get(&url).send().await?;
     if !resp.status().is_success() {
         return Err(SourceLoadError::Invalid(format!(
             "downloading `{url}` returned HTTP {}",

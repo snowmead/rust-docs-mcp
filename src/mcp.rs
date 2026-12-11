@@ -419,6 +419,34 @@ impl McpServer {
             .min(MAX_CONTEXT_LINES);
         let cache = Arc::clone(&self.cache);
 
+        let mut source_fetch_err = None;
+        if sections.contains(&IncludeSection::Source)
+            && let CacheSlot::Registry { name, version } = &loaded.target.slot
+        {
+            let root = self.cache.root().to_path_buf();
+            let n = name.clone();
+            let v = version.clone();
+            let has_local = tokio::task::spawn_blocking(move || {
+                source::candidate_source_roots(&root, &n, &v)
+                    .iter()
+                    .any(|p| p.is_dir())
+            })
+            .await?;
+            if !has_local
+                && let Err(err) = sources::fetch_registry_source_if_missing(
+                    &self.cache,
+                    &self.source,
+                    name,
+                    version,
+                )
+                .await
+            {
+                source_fetch_err = Some(format!(
+                    "failed to fetch source archive ({err}); run `cache_crate` when online or build locally with Cargo"
+                ));
+            }
+        }
+
         tokio::task::spawn_blocking(move || {
             render_targets_blocking(
                 loaded,
@@ -428,6 +456,7 @@ impl McpServer {
                 parsed_targets,
                 &sections,
                 ctx_lines,
+                source_fetch_err.as_deref(),
             )
         })
         .await?
@@ -607,6 +636,7 @@ async fn resolve_effective_variant(
     .await?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_targets_blocking(
     loaded: LoadedCrate,
     search_index: Option<&search::SearchIndex>,
@@ -615,6 +645,7 @@ fn render_targets_blocking(
     parsed_targets: Vec<Result<ItemSelector, DomainError>>,
     sections: &[IncludeSection],
     ctx_lines: usize,
+    source_fetch_err: Option<&str>,
 ) -> Result<RenderedItems, ToolError> {
     let want_source = sections.contains(&IncludeSection::Source);
     let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
@@ -658,7 +689,17 @@ fn render_targets_blocking(
                             sections,
                         );
                         if let Some(source_reader) = reader.as_mut() {
-                            match source_reader.read_span(resolved.item.span.as_ref(), ctx_lines) {
+                            let res = source_reader
+                                .read_span(resolved.item.span.as_ref(), ctx_lines)
+                                .map_err(|err| match (err, source_fetch_err) {
+                                    (SourceReadError::Unavailable { reason }, Some(hint)) => {
+                                        SourceReadError::Unavailable {
+                                            reason: format!("{reason}; {hint}"),
+                                        }
+                                    }
+                                    (err, _) => err,
+                                });
+                            match res {
                                 Ok(src) => md.push_str(&format!("\n\n{src}")),
                                 Err(err) if source_only => return Err(err.into()),
                                 Err(err) => md.push_str(&format!(
