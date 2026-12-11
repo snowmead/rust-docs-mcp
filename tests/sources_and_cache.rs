@@ -674,6 +674,89 @@ fn git_source_clones_branch_and_tag_offline_and_builds_docs() {
     assert!(found_tag, "expected default_handler in cached git tag docs");
 }
 
+#[cfg(unix)]
+#[test]
+fn git_workspace_selects_member_by_relative_path() {
+    let repo_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let helper_dir = TempDir::new().unwrap();
+    let fake_ssh = write_fake_ssh_script(helper_dir.path());
+    write_workspace_fixture(repo_dir.path());
+
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-m", "workspace"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(repo_dir.path())
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+
+    let url = format!("ssh://test@localhost{}", repo_dir.path().display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .env("GIT_SSH_COMMAND", &fake_ssh)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "git-ws-test", "version": "1.0" }
+            }
+        }),
+    );
+    let _ = read_json_line(&mut stdout);
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": {
+                    "source": { "type": "git", "url": url },
+                    "members": ["crates/alpha"]
+                }
+            }
+        }),
+    );
+    let resp = read_json_line(&mut stdout);
+    assert_ne!(resp["result"]["isError"], true, "got: {resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("ws-alpha"), "got:\n{text}");
+    assert!(!text.contains("ws-beta"), "got:\n{text}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
 #[test]
 fn build_script_does_not_receive_git_token_env_vars() {
     let src_dir = TempDir::new().unwrap();
