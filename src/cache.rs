@@ -73,19 +73,23 @@ pub(crate) fn is_single_normal_component(raw: &str) -> bool {
     matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
 }
 
+fn validate_segment<'a>(kind: &'static str, raw: &'a str) -> Result<&'a str, CacheError> {
+    if !is_single_normal_component(raw) {
+        return Err(CacheError::InvalidPathSegment {
+            kind,
+            value: raw.to_owned(),
+        });
+    }
+    Ok(raw)
+}
+
 /// Validates a workspace member name as a single normal path component.
 ///
 /// # Errors
 ///
 /// Returns [`CacheError::InvalidPathSegment`] if `raw` is empty, absolute, or contains traversal.
 pub(crate) fn validate_member_name(raw: &str) -> Result<&str, CacheError> {
-    if !is_single_normal_component(raw) {
-        return Err(CacheError::InvalidPathSegment {
-            kind: "member",
-            value: raw.to_owned(),
-        });
-    }
-    Ok(raw)
+    validate_segment("member", raw)
 }
 
 /// Returns the default versioned cache directory (`<native_cache>/rust-docs-mcp/v1`).
@@ -173,6 +177,26 @@ struct CacheKey {
     slot: CacheSlot,
     member: Option<String>,
     variant: Option<String>,
+}
+
+impl CacheKey {
+    fn new(
+        slot: CacheSlot,
+        member: Option<&str>,
+        variant: Option<&str>,
+    ) -> Result<Self, CacheError> {
+        let member = member
+            .map(|m| validate_segment("member", m).map(str::to_owned))
+            .transpose()?;
+        let variant = variant
+            .map(|v| validate_segment("variant", v).map(str::to_owned))
+            .transpose()?;
+        Ok(Self {
+            slot,
+            member,
+            variant,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -453,16 +477,7 @@ impl DocsCache {
         member: Option<&str>,
         variant: Option<&str>,
     ) -> Option<Arc<Docs>> {
-        if member.is_some_and(|m| !is_single_normal_component(m))
-            || variant.is_some_and(|v| !is_single_normal_component(v))
-        {
-            return None;
-        }
-        let key = CacheKey {
-            slot: slot.clone(),
-            member: member.map(str::to_owned),
-            variant: variant.map(str::to_owned),
-        };
+        let key = CacheKey::new(slot.clone(), member, variant).ok()?;
         self.read_cached_or_lru(&key, &self.slot_variant_json_path(slot, member, variant))
             .await
             .ok()
@@ -487,23 +502,7 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<u8>, E>>,
     {
-        if let Some(m) = member {
-            validate_member_name(m)?;
-        }
-        if let Some(v) = variant
-            && !is_single_normal_component(v)
-        {
-            return Err(CacheError::InvalidPathSegment {
-                kind: "variant",
-                value: v.to_owned(),
-            }
-            .into());
-        }
-        let key = CacheKey {
-            slot: slot.clone(),
-            member: member.map(str::to_owned),
-            variant: variant.map(str::to_owned),
-        };
+        let key = CacheKey::new(slot.clone(), member, variant)?;
         if !force && let Some(hit) = self.lru.lock().await.get(&key) {
             return Ok(hit);
         }
@@ -640,12 +639,9 @@ impl DocsCache {
         if let VersionSpec::Exact(ver) = spec {
             let exact = CrateVersion::new(ver.clone());
             let slot = CacheSlot::registry(name.clone(), exact.clone());
-            let key = CacheKey {
-                slot: slot.clone(),
-                member: None,
-                variant: variant_owned.clone(),
-            };
-            if self.lru.lock().await.get(&key).is_some() {
+            if let Ok(key) = CacheKey::new(slot.clone(), None, variant)
+                && self.lru.lock().await.get(&key).is_some()
+            {
                 return Ok(Some(exact));
             }
             let dir = self.slot_dir(&slot);
