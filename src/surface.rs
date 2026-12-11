@@ -114,6 +114,17 @@ pub struct StructuredResult<T> {
     pub links: Vec<Resource>,
 }
 
+impl<T> StructuredResult<T> {
+    /// Creates a structured tool result with no resource links.
+    pub fn new(text: String, data: T) -> Self {
+        Self {
+            text,
+            data,
+            links: Vec::new(),
+        }
+    }
+}
+
 impl<T: Serialize> IntoCallToolResult for StructuredResult<T> {
     fn into_call_tool_result(self) -> Result<CallToolResponse, ErrorData> {
         let mut res = markdown_result(self.text, self.links);

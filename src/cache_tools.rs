@@ -200,7 +200,7 @@ pub async fn handle_cache_crate(
             move |task_ctx| {
                 Box::pin(async move {
                     let cancel_ctx = task_ctx.clone();
-                    match run_with_progress(
+                    run_with_progress(
                         &cache,
                         &docs_rs,
                         &source,
@@ -210,17 +210,14 @@ pub async fn handle_cache_crate(
                         cancel_ctx.cancelled(),
                     )
                     .await
-                    {
-                        Some(Ok(loaded)) => Ok(text_result(false, format_loaded(&loaded))),
-                        Some(Err(err)) => Ok(text_result(true, format_error_chain(&err))),
-                        None => Err(TaskExit::Cancelled),
-                    }
+                    .map(load_outcome_result)
+                    .ok_or(TaskExit::Cancelled)
                 })
             },
         );
         return CallToolResponse::Task(CreateTaskResult::new(task));
     }
-    let result = match run_with_progress(
+    let result = run_with_progress(
         &cache,
         &docs_rs,
         &source,
@@ -230,12 +227,18 @@ pub async fn handle_cache_crate(
         context.ct.cancelled(),
     )
     .await
-    {
-        Some(Ok(loaded)) => text_result(false, format_loaded(&loaded)),
-        Some(Err(err)) => text_result(true, format_error_chain(&err)),
-        None => text_result(true, "cache_crate cancelled"),
-    };
+    .map_or_else(
+        || text_result(true, "cache_crate cancelled"),
+        load_outcome_result,
+    );
     CallToolResponse::Complete(result)
+}
+
+fn load_outcome_result(outcome: Result<LoadedCrate, SourceLoadError>) -> CallToolResult {
+    match outcome {
+        Ok(loaded) => text_result(false, format_loaded(&loaded)),
+        Err(err) => text_result(true, format_error_chain(&err)),
+    }
 }
 
 async fn run_with_progress<C: Future<Output = ()>>(

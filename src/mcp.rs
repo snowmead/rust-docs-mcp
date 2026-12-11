@@ -157,11 +157,7 @@ impl McpServer {
     ) -> Result<surface::StructuredResult<crate::overview::CrateOverviewOutput>, String> {
         let (text, data) =
             crate::overview::crate_overview(&self.cache, &self.source, params).await?;
-        Ok(surface::StructuredResult {
-            text,
-            data,
-            links: Vec::new(),
-        })
+        Ok(surface::StructuredResult::new(text, data))
     }
 
     /// Search or browse items in a crate using an in-memory fuzzy/exact index; caches crates.io misses on first use.
@@ -174,11 +170,7 @@ impl McpServer {
             .run_search_structured(params)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(surface::StructuredResult {
-            text,
-            data,
-            links: Vec::new(),
-        })
+        Ok(surface::StructuredResult::new(text, data))
     }
 
     /// Cache rustdoc JSON for a crates.io crate, Git repository, or local path (with optional workspace members and Cargo features). Explicit features, Git, and path sources build locally with nightly `cargo rustdoc`, which runs the crate's build code.
@@ -218,11 +210,7 @@ impl McpServer {
         let data = cache_tools::cache_status(&self.cache, params)
             .await
             .map_err(|err| cache_tools::format_error_chain(&err))?;
-        Ok(surface::StructuredResult {
-            text: data.to_compact_text(),
-            data,
-            links: Vec::new(),
-        })
+        Ok(surface::StructuredResult::new(data.to_compact_text(), data))
     }
 }
 
