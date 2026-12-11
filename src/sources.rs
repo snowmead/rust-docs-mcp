@@ -1915,20 +1915,40 @@ pub(crate) fn resolve_cached_source(
                     .map(|(c, _, _)| c.clone())
             };
             let picked = match reference {
-                GitRef::Rev(r) => candidates
-                    .iter()
-                    .find(|(c, _, _)| {
-                        c == r || c.starts_with(r.as_str()) || r.starts_with(c.as_str())
-                    })
-                    .map(|(c, _, _)| c.clone())
-                    .or_else(|| {
-                        refs_index
-                            .refs
-                            .get(&label)
-                            .filter(|e| has_commit(&e.commit))
-                            .map(|e| e.commit.clone())
-                    })
-                    .or_else(|| newest_matching_meta(&label)),
+                GitRef::Rev(r) => {
+                    let is_hex = r.bytes().all(|b| b.is_ascii_hexdigit());
+                    if let Some((c, _, _)) = candidates.iter().find(|(c, _, _)| {
+                        c == r || (is_hex && r.len() > c.len() && r.starts_with(c.as_str()))
+                    }) {
+                        Some(c.clone())
+                    } else if let Some(c) = refs_index
+                        .refs
+                        .get(&label)
+                        .filter(|e| has_commit(&e.commit))
+                        .map(|e| e.commit.clone())
+                        .or_else(|| newest_matching_meta(&label))
+                    {
+                        Some(c)
+                    } else if is_hex && r.len() >= 4 {
+                        let matches: Vec<&str> = candidates
+                            .iter()
+                            .filter(|(c, _, _)| c.starts_with(r.as_str()))
+                            .map(|(c, _, _)| c.as_str())
+                            .collect();
+                        match matches.as_slice() {
+                            [] => None,
+                            [only] => Some((*only).to_owned()),
+                            many => {
+                                return Err(SourceLoadError::Invalid(format!(
+                                    "ambiguous git rev `{r}` matches multiple cached commits ({}); pass a longer commit hash",
+                                    many.join(", ")
+                                )));
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
                 GitRef::Branch(_) | GitRef::Tag(_) => refs_index
                     .refs
                     .get(&label)
@@ -2530,6 +2550,59 @@ beta-aarch64-apple-darwin
             fingerprint_source_tree_with_limits(root, 100, 1024, 4096)
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn git_rev_rejects_ambiguous_or_too_short_prefix_and_matches_unique_or_full_sha() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), crate::cache::DEFAULT_LRU_CAPACITY);
+        let url = GitUrl::parse("https://github.com/example/demo.git").unwrap();
+        let crate_name: CrateName = "demo".parse().unwrap();
+
+        for commit in ["deadbeef0001", "deadbeef0002", "cafebabe0001"] {
+            let slot = CacheSlot::git(url.as_str(), commit.to_owned());
+            let slot_dir = cache.slot_dir(&slot);
+            fs::create_dir_all(&slot_dir).unwrap();
+            fs::write(slot_dir.join("docs.json"), b"{}").unwrap();
+        }
+
+        let resolve = |rev: &str| {
+            let src = Source::Git {
+                url: url.clone(),
+                reference: GitRef::Rev(rev.to_owned()),
+                name: None,
+            };
+            resolve_cached_source(&cache, &src, &crate_name, None)
+        };
+
+        // Ambiguous prefix matching two cached commits MUST error instead of picking the first.
+        let ambig = resolve("deadbeef").unwrap_err().to_string();
+        assert!(
+            ambig.contains("ambiguous"),
+            "expected ambiguous rev error, got: {ambig}"
+        );
+
+        // Prefix shorter than 4 hex chars must not match.
+        assert!(resolve("caf").is_err());
+
+        // Unique 4+ char prefix matches.
+        let (slot_uniq, _, _) = resolve("cafebabe").unwrap();
+        assert_eq!(
+            slot_uniq,
+            CacheSlot::git(url.as_str(), "cafebabe0001".into())
+        );
+
+        // Exact 12-char and full 40-char SHA match.
+        let (slot_exact, _, _) = resolve("deadbeef0002").unwrap();
+        assert_eq!(
+            slot_exact,
+            CacheSlot::git(url.as_str(), "deadbeef0002".into())
+        );
+        let (slot_full, _, _) = resolve("deadbeef00020123456789abcdef0123456789ab").unwrap();
+        assert_eq!(
+            slot_full,
+            CacheSlot::git(url.as_str(), "deadbeef0002".into())
         );
     }
 }
