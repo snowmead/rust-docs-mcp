@@ -73,6 +73,9 @@ pub async fn crate_overview(
     params: CrateOverviewParams,
 ) -> Result<String, String> {
     let name: CrateName = params.crate_name.parse().map_err(err)?;
+    if let Some(m) = params.member.as_deref() {
+        cache::validate_member_name(m).map_err(err)?;
+    }
     let focus: Option<ItemPath> = params
         .focus
         .as_deref()

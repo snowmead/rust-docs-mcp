@@ -219,6 +219,9 @@ impl McpServer {
     ) -> Result<RenderedItem, ToolError> {
         let crate_name: CrateName = params.crate_name.parse()?;
         let path: ItemPath = params.path.parse()?;
+        if let Some(m) = params.member.as_deref() {
+            crate::cache::validate_member_name(m)?;
+        }
         let explicit = params
             .source
             .map(cache_tools::parse_source_param)

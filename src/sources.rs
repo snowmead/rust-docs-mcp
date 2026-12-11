@@ -1933,6 +1933,7 @@ pub(crate) fn resolve_cached_source(
     };
     let slot_dir = cache.slot_dir(&slot);
     let resolved_member = if let Some(m) = member {
+        crate::cache::validate_member_name(m)?;
         Some(m.to_owned())
     } else if slot_dir.join("docs.json").is_file() {
         None

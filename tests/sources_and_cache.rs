@@ -1226,6 +1226,96 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
 }
 
 #[tokio::test]
+async fn member_validation_rejects_traversal_and_absolute_paths() {
+    use rust_docs_mcp::cache::{CacheError, CacheSlot};
+    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::overview::{CrateOverviewParams, crate_overview};
+
+    let src_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(src_dir.path(), "member-check");
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+
+    let source = Source::Path {
+        path: src_dir.path().to_path_buf(),
+        name: None,
+    };
+    sources::load(&cache, &docs_rs, &source, &LoadOptions::default(), None)
+        .await
+        .unwrap();
+
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new().unwrap(),
+    );
+    let slot = CacheSlot::path(&fs::canonicalize(src_dir.path()).unwrap());
+
+    for bad_member in ["..", "/etc/passwd", "a/b", ".", ""] {
+        let slot_err = cache
+            .get_or_load_slot::<CacheError, _, _>(&slot, Some(bad_member), None, false, || async {
+                Ok(Vec::new())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                slot_err,
+                CacheError::InvalidPathSegment {
+                    kind: "member",
+                    value: _
+                }
+            ),
+            "expected InvalidPathSegment for `{bad_member}`, got: {slot_err}"
+        );
+
+        let item_err = server
+            .lookup_item(GetItemParams {
+                crate_name: "member-check".into(),
+                version: None,
+                path: "default_handler".into(),
+                include: None,
+                source: Some(SourceParam::Path {
+                    path: src_dir.path().to_string_lossy().into_owned(),
+                    crate_name: None,
+                }),
+                member: Some(bad_member.into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            item_err
+                .to_string()
+                .contains("single normal path component"),
+            "get_item should reject member `{bad_member}`, got: {item_err}"
+        );
+
+        let ov_err = crate_overview(
+            &cache,
+            &docs_rs,
+            CrateOverviewParams {
+                crate_name: "member-check".into(),
+                version: None,
+                sections: None,
+                max_depth: None,
+                focus: None,
+                source: Some(SourceParam::Path {
+                    path: src_dir.path().to_string_lossy().into_owned(),
+                    crate_name: None,
+                }),
+                member: Some(bad_member.into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            ov_err.contains("single normal path component"),
+            "crate_overview should reject member `{bad_member}`, got: {ov_err}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn task_ttl_covers_load_deadline_and_load_enforces_deadline() {
     let opts = cache_task_options(LOAD_DEADLINE);
     let min_ms = u64::try_from(LOAD_DEADLINE.as_millis()).unwrap();

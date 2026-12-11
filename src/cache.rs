@@ -52,6 +52,38 @@ pub enum CacheError {
     /// Cached or fetched rustdoc JSON failed to decode or parse.
     #[error(transparent)]
     Rustdoc(#[from] RustdocError),
+    /// A member or variant path segment failed single-component validation.
+    #[error("invalid {kind} `{value}`: must be a single normal path component")]
+    InvalidPathSegment {
+        /// Segment role (`"member"` or `"variant"`).
+        kind: &'static str,
+        /// Rejected raw input.
+        value: String,
+    },
+}
+
+/// Returns `true` if `raw` is exactly one [`std::path::Component::Normal`] segment.
+pub(crate) fn is_single_normal_component(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains(['\0', '/', '\\']) {
+        return false;
+    }
+    let mut comps = Path::new(raw).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Validates a workspace member name as a single normal path component.
+///
+/// # Errors
+///
+/// Returns [`CacheError::InvalidPathSegment`] if `raw` is empty, absolute, or contains traversal.
+pub(crate) fn validate_member_name(raw: &str) -> Result<&str, CacheError> {
+    if !is_single_normal_component(raw) {
+        return Err(CacheError::InvalidPathSegment {
+            kind: "member",
+            value: raw.to_owned(),
+        });
+    }
+    Ok(raw)
 }
 
 /// Returns the default versioned cache directory (`<native_cache>/rust-docs-mcp/v1`).
@@ -348,6 +380,11 @@ impl DocsCache {
         member: Option<&str>,
         variant: Option<&str>,
     ) -> Option<Arc<Crate>> {
+        if member.is_some_and(|m| !is_single_normal_component(m))
+            || variant.is_some_and(|v| !is_single_normal_component(v))
+        {
+            return None;
+        }
         let key = CacheKey {
             slot: slot.clone(),
             member: member.map(str::to_owned),
@@ -406,6 +443,18 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<u8>, E>>,
     {
+        if let Some(m) = member {
+            validate_member_name(m)?;
+        }
+        if let Some(v) = variant
+            && !is_single_normal_component(v)
+        {
+            return Err(CacheError::InvalidPathSegment {
+                kind: "variant",
+                value: v.to_owned(),
+            }
+            .into());
+        }
         let key = CacheKey {
             slot: slot.clone(),
             member: member.map(str::to_owned),
