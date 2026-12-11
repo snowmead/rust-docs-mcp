@@ -366,6 +366,14 @@ async fn multi_target_local_fixture_overview_works_end_to_end_offline() {
         ),
         "got:\n{full}"
     );
+    assert!(
+        !json_path
+            .parent()
+            .unwrap()
+            .join("source/Cargo.lock")
+            .exists(),
+        "crate_overview must never write Cargo.lock into the source tree"
+    );
 
     // Empty sections returns header only.
     let header_only = crate_overview(

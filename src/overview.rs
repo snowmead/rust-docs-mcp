@@ -501,20 +501,41 @@ impl<'a> StructureCtx<'a> {
     }
 }
 
+const SPARSE_INDEX_BASE_URL: &str = "https://index.crates.io";
+
 async fn load_metadata(
     cache: &DocsCache,
     slot: &CacheSlot,
     name: &CrateName,
     version: &CrateVersion,
-    allow_sparse_index: bool,
+    is_registry: bool,
+) -> Result<CrateMetadata, String> {
+    load_metadata_with_index_base(
+        cache,
+        slot,
+        name,
+        version,
+        is_registry,
+        SPARSE_INDEX_BASE_URL,
+    )
+    .await
+}
+
+async fn load_metadata_with_index_base(
+    cache: &DocsCache,
+    slot: &CacheSlot,
+    name: &CrateName,
+    version: &CrateVersion,
+    is_registry: bool,
+    index_base_url: &str,
 ) -> Result<CrateMetadata, String> {
     let crate_dir = cache.slot_dir(slot);
     let meta_path = crate_dir.join("metadata.json");
 
-    if let Some(meta) = load_disk_metadata(&crate_dir, name, version).await? {
+    if let Some(meta) = load_disk_metadata(&crate_dir, name, version, is_registry).await? {
         return Ok(meta);
     }
-    if !allow_sparse_index {
+    if !is_registry {
         return Err(format!(
             "local source metadata unavailable for `{name}` {version}"
         ));
@@ -534,7 +555,7 @@ async fn load_metadata(
         })
         .await
         .map_err(err)?;
-    let url = format!("https://index.crates.io/{}", name.sparse_index_path());
+    let url = format!("{index_base_url}/{}", name.sparse_index_path());
     let resp = client.get(&url).send().await.map_err(err)?;
     let body = match resp.status() {
         StatusCode::NOT_FOUND => return Err(format!("crate `{name}` was not found on crates.io")),
@@ -556,21 +577,29 @@ async fn load_disk_metadata(
     crate_dir: &Path,
     name: &CrateName,
     version: &CrateVersion,
+    is_registry: bool,
 ) -> Result<Option<CrateMetadata>, String> {
     let dir = crate_dir.to_path_buf();
     let (cached, manifest) =
         tokio::task::spawn_blocking(move || -> (Option<CrateMetadata>, Option<PathBuf>) {
-            let manifest = sources::read_json::<SourceCrateMeta>(&dir.join("source.json"))
-                .and_then(|m| m.source_path)
-                .map(|p| if p.is_file() { p } else { p.join("Cargo.toml") })
-                .filter(|p| p.is_file())
-                .or_else(|| {
-                    let fallback = dir.join("source").join("Cargo.toml");
-                    fallback.is_file().then_some(fallback)
-                });
             let cached = fs::read(dir.join("metadata.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<CrateMetadata>(&b).ok());
+            // Registry slots cached via `cache_crate` use the crates.io sparse index directly
+            // so we never touch `$CARGO_HOME/registry/src` or fail on missing dev-dependencies.
+            let manifest = if is_registry {
+                let fallback = dir.join("source").join("Cargo.toml");
+                (!dir.join("source.json").is_file() && fallback.is_file()).then_some(fallback)
+            } else {
+                sources::read_json::<SourceCrateMeta>(&dir.join("source.json"))
+                    .and_then(|m| m.source_path)
+                    .map(|p| if p.is_file() { p } else { p.join("Cargo.toml") })
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        let fallback = dir.join("source").join("Cargo.toml");
+                        fallback.is_file().then_some(fallback)
+                    })
+            };
             (cached, manifest)
         })
         .await
@@ -585,28 +614,64 @@ async fn load_disk_metadata(
     let Some(manifest) = manifest else {
         return Ok(None);
     };
-    let mut cmd = Command::new("cargo");
-    cmd.args([
-        "metadata",
-        "--format-version",
-        "1",
-        "--offline",
-        "--manifest-path",
-    ])
-    .arg(&manifest)
-    .env("CARGO_TERM_COLOR", "never");
-    sources::sanitize_cargo_env(&mut cmd);
-    let out = sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata")
+
+    // Never write a `Cargo.lock` into the source tree: use `--locked` when a lockfile already
+    // exists, or run `cargo metadata` against a temporary copy of the source tree otherwise.
+    let manifest_dir = manifest
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let has_lockfile = manifest_dir.join("Cargo.lock").is_file();
+    let (_tmp_copy, run_manifest) = if has_lockfile {
+        (None, manifest)
+    } else {
+        let src_dir = manifest_dir.clone();
+        let copy_res = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, String> {
+            let tmp = tempfile::tempdir().map_err(err)?;
+            copy_source_for_metadata(&src_dir, &src_dir, tmp.path()).map_err(err)?;
+            Ok(tmp)
+        })
         .await
         .map_err(err)?;
+        match copy_res {
+            Ok(tmp) => {
+                let path = tmp.path().join("Cargo.toml");
+                (Some(tmp), path)
+            }
+            Err(_) if is_registry => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    };
+
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version", "1", "--offline"]);
+    if has_lockfile {
+        cmd.arg("--locked");
+    }
+    cmd.arg("--manifest-path")
+        .arg(&run_manifest)
+        .env("CARGO_TERM_COLOR", "never");
+    sources::sanitize_cargo_env(&mut cmd);
+    let out = match sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata").await {
+        Ok(out) => out,
+        Err(_) if is_registry => return Ok(None),
+        Err(e) => return Err(err(e)),
+    };
     if !out.status.success() {
+        if is_registry {
+            return Ok(None);
+        }
         return Err(format!(
             "`cargo metadata` failed (exit {:?}): {}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let meta = extract_cargo_metadata(&out.stdout, name, version)?;
+    let meta = match extract_cargo_metadata(&out.stdout, name, version) {
+        Ok(meta) => meta,
+        Err(_) if is_registry => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let bytes = serde_json::to_vec(&meta).map_err(err)?;
     let meta_path = crate_dir.join("metadata.json");
     tokio::task::spawn_blocking(move || cache::write_atomic(&meta_path, &bytes))
@@ -614,6 +679,28 @@ async fn load_disk_metadata(
         .map_err(err)?
         .map_err(err)?;
     Ok(Some(meta))
+}
+
+fn copy_source_for_metadata(root: &Path, src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == root.join("target") || path == root.join(".git") {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_source_for_metadata(root, &path, &target)?;
+        } else if ft.is_file() {
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
 }
 
 fn parse_sparse_index_metadata(
@@ -889,5 +976,91 @@ app 0.1.0
   dev-cycle 0.1.0 [dev]
     app 0.1.0 (*)";
         assert_eq!(tree, expected);
+    }
+
+    #[tokio::test]
+    async fn registry_slot_with_unresolvable_offline_deps_falls_back_to_sparse_index() {
+        use crate::cache::DEFAULT_LRU_CAPACITY;
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"name":"demo","vers":"1.0.0","deps":[{"name":"serde","req":"^1.0","features":[],"optional":false,"default_features":true,"target":null,"kind":"normal"}],"features":{"default":["std"],"std":[]}}"#;
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let cache_dir = tempfile::TempDir::new().unwrap();
+        let fake_reg = tempfile::TempDir::new().unwrap();
+        fs::create_dir_all(fake_reg.path().join("src")).unwrap();
+        fs::write(
+            fake_reg.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[dev-dependencies]\nunresolvable-offline-dep-xyz = \"99.9.9\"\n",
+        )
+        .unwrap();
+        fs::write(fake_reg.path().join("src/lib.rs"), "").unwrap();
+
+        let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let name: CrateName = "demo".parse().unwrap();
+        let ver = CrateVersion::new("1.0.0".parse().unwrap());
+        let slot = CacheSlot::registry(name.clone(), ver.clone());
+        let slot_dir = cache.slot_dir(&slot);
+        fs::create_dir_all(&slot_dir).unwrap();
+
+        // Case 1: Registry slot cached via `cache_crate` with `source.json` pointing to a Cargo registry dir.
+        let src_meta = serde_json::json!({
+            "crate_name": "demo",
+            "version": "1.0.0",
+            "origin": { "kind": "docs_rs" },
+            "source_path": fake_reg.path()
+        });
+        fs::write(slot_dir.join("source.json"), src_meta.to_string()).unwrap();
+
+        let base = format!("http://{addr}");
+        let meta = load_metadata_with_index_base(&cache, &slot, &name, &ver, true, &base)
+            .await
+            .expect("registry slot with source.json must fall back to sparse index");
+        assert!(
+            meta.features.contains("- `default`: std"),
+            "got: {}",
+            meta.features
+        );
+        assert!(meta.deps.contains("- `serde` `^1.0`"), "got: {}", meta.deps);
+        assert!(
+            !fake_reg.path().join("Cargo.lock").exists(),
+            "must never write Cargo.lock into external registry source dir"
+        );
+
+        // Case 2: Registry slot with extracted `source/Cargo.toml` whose deps cannot resolve offline.
+        let _ = fs::remove_file(slot_dir.join("metadata.json"));
+        let _ = fs::remove_file(slot_dir.join("source.json"));
+        fs::create_dir_all(slot_dir.join("source/src")).unwrap();
+        fs::write(
+            slot_dir.join("source/Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[dev-dependencies]\nunresolvable-offline-dep-xyz = \"99.9.9\"\n",
+        )
+        .unwrap();
+        fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
+
+        let meta2 = load_metadata_with_index_base(&cache, &slot, &name, &ver, true, &base)
+            .await
+            .expect("unresolvable extracted registry source must fall back to sparse index");
+        assert!(meta2.features.contains("- `default`: std"));
+        assert!(meta2.deps.contains("- `serde` `^1.0`"));
+        assert!(
+            !slot_dir.join("source/Cargo.lock").exists(),
+            "must never write Cargo.lock into cached source tree"
+        );
+        server.join().unwrap();
     }
 }
