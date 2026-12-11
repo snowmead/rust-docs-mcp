@@ -1,251 +1,480 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
-
-# Configuration
-REPO_URL="https://github.com/snowmead/rust-docs-mcp.git"
-TEMP_DIR=""
+REPO_SLUG="snowmead/rust-docs-mcp"
+REPO_URL="https://github.com/${REPO_SLUG}.git"
 INSTALL_DIR="${HOME}/.local/bin"
+CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
+CLAUDE_SETTINGS_EXPLICIT=0
+RELEASE_URL="${RUST_DOCS_MCP_RELEASE_URL:-}"
+VERSION="latest"
+DRY_RUN=0
+TEMP_DIR=""
 
-# Cleanup function
 cleanup() {
     if [[ -n "${TEMP_DIR}" && -d "${TEMP_DIR}" ]]; then
-        echo -e "${BLUE}Cleaning up temporary files...${NC}"
         rm -rf "${TEMP_DIR}"
     fi
 }
 trap cleanup EXIT
 
-# Helper functions
-info() { echo -e "${BLUE}[INFO]${NC} $1"; }
-success() { echo -e "${GREEN}[SUCCESS]${NC} $1"; }
-warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
-error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
+info() { printf '[INFO] %s\n' "$1"; }
+warn() { printf '[WARN] %s\n' "$1" >&2; }
+error() { printf '[ERROR] %s\n' "$1" >&2; exit 1; }
 
-# Check if command exists
 command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
-# Install Rust if not present
-install_rust() {
-    if command_exists rustc && command_exists cargo; then
-        info "Rust is already installed ($(rustc --version))"
-        
-        # Check if nightly toolchain is available
-        if rustup toolchain list | grep -q nightly; then
-            info "Rust nightly toolchain is already available"
-        else
-            info "Installing Rust nightly toolchain..."
-            if ! rustup toolchain install nightly; then
-                error "Failed to install Rust nightly toolchain"
-            fi
-            success "Rust nightly toolchain installed"
+usage() {
+    cat <<EOF
+rust-docs-mcp installer
+
+Usage: $0 [OPTIONS]
+
+Options:
+  --install-dir DIR        Install directory (default: ~/.local/bin)
+  --version TAG            Release tag to install (default: latest)
+  --claude-settings PATH   Claude Code settings.json path (default: ~/.claude/settings.json)
+  --release-url URL        Override release base URL (for mirrors or local testing)
+  --dry-run                Show planned install and allow-list changes without modifying files
+  --help, -h               Show this help
+EOF
+}
+
+detect_asset() {
+    local os arch
+    os="$(uname -s)"
+    arch="$(uname -m)"
+    case "${os}:${arch}" in
+        Darwin:arm64|Darwin:aarch64)
+            printf 'rust-docs-mcp-aarch64-apple-darwin'
+            ;;
+        Darwin:x86_64)
+            printf 'rust-docs-mcp-x86_64-apple-darwin'
+            ;;
+        Linux:x86_64|Linux:amd64)
+            printf 'rust-docs-mcp-x86_64-unknown-linux-gnu'
+            ;;
+        Linux:aarch64|Linux:arm64)
+            printf 'rust-docs-mcp-aarch64-unknown-linux-gnu'
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+release_base_url() {
+    if [[ -n "${RELEASE_URL}" ]]; then
+        printf '%s' "${RELEASE_URL%/}"
+    elif [[ "${VERSION}" == "latest" ]]; then
+        printf 'https://github.com/%s/releases/latest/download' "${REPO_SLUG}"
+    else
+        printf 'https://github.com/%s/releases/download/%s' "${REPO_SLUG}" "${VERSION}"
+    fi
+}
+
+compute_sha256() {
+    local file="$1"
+    if command_exists sha256sum; then
+        sha256sum "${file}" | awk '{print tolower($1)}'
+    elif command_exists shasum; then
+        shasum -a 256 "${file}" | awk '{print tolower($1)}'
+    elif command_exists openssl; then
+        openssl dgst -sha256 "${file}" | awk '{print tolower($NF)}'
+    else
+        error "No SHA-256 tool found (need sha256sum, shasum, or openssl)"
+    fi
+}
+
+lookup_expected_sha256() {
+    local sums_file="$1"
+    local asset="$2"
+    awk -v target="${asset}" '
+        NF >= 2 {
+            digest = tolower($1)
+            name = $2
+            sub(/^\*/, "", name)
+            sub(/^\.\//, "", name)
+            if (name == target && digest ~ /^[0-9a-f]{64}$/) {
+                print digest
+                exit 0
+            }
+        }
+    ' "${sums_file}"
+}
+
+# Downloads url to dest. Returns:
+#   0 on success (prints effective URL to stdout)
+#   2 when the asset does not exist (HTTP 404 or missing local file)
+#   1 on other download failures
+fetch_url() {
+    local url="$1"
+    local dest="$2"
+    if [[ "${url}" == file://* ]]; then
+        local local_path="${url#file://}"
+        if [[ ! -f "${local_path}" ]]; then
+            return 2
         fi
+        curl -fsSL -o "${dest}" "${url}" || return 1
+        printf '%s' "${url}"
         return 0
     fi
-    
-    info "Installing Rust..."
-    if ! curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable; then
-        error "Failed to install Rust"
-    fi
-    
-    # Source the environment
-    if [[ -f "${HOME}/.cargo/env" ]]; then
-        # shellcheck source=/dev/null
-        source "${HOME}/.cargo/env"
-    fi
-    
-    if ! command_exists cargo; then
-        error "Rust installation failed - cargo not found in PATH"
-    fi
-    
-    success "Rust installed successfully"
-    
-    # Install nightly toolchain
-    info "Installing Rust nightly toolchain..."
-    if ! rustup toolchain install nightly; then
-        error "Failed to install Rust nightly toolchain"
-    fi
-    success "Rust nightly toolchain installed"
-}
 
-# Main installation function
-main() {
-    echo -e "${GREEN}🦀 rust-docs-mcp Installer${NC}"
-    echo "========================================="
-    
-    # Check for required tools
-    if ! command_exists git; then
-        error "git is required but not installed"
+    local meta http_code effective_url
+    if ! meta="$(curl -sSL -w '%{http_code} %{url_effective}' -o "${dest}" "${url}")"; then
+        return 1
     fi
-    
-    if ! command_exists curl; then
-        error "curl is required but not installed"
-    fi
-    
-    # Install Rust if needed
-    install_rust
-    
-    # Create temporary directory
-    TEMP_DIR=$(mktemp -d)
-    info "Using temporary directory: ${TEMP_DIR}"
-    
-    # Clone repository
-    info "Cloning rust-docs-mcp repository..."
-    if ! git clone --depth 1 "${REPO_URL}" "${TEMP_DIR}/rust-docs-mcp"; then
-        error "Failed to clone repository"
-    fi
-    
-    # Build and install
-    info "Building rust-docs-mcp in release mode (this may take a few minutes)..."
-    cd "${TEMP_DIR}/rust-docs-mcp"
-    
-    if ! cargo build --release -p rust-docs-mcp; then
-        error "Failed to build rust-docs-mcp"
-    fi
-    
-    # Install using the built-in install command
-    info "Installing rust-docs-mcp to ${INSTALL_DIR}..."
-    if ! "${TEMP_DIR}/rust-docs-mcp/target/release/rust-docs-mcp" install --target-dir "${INSTALL_DIR}" --force; then
-        error "Failed to install rust-docs-mcp"
-    fi
-    
-    # Handle macOS code signing to prevent Gatekeeper from killing the binary
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        info "Signing binary for macOS..."
-        # Remove any quarantine attributes
-        xattr -cr "${INSTALL_DIR}/rust-docs-mcp" 2>/dev/null || true
-        # Ad-hoc sign the binary
-        if codesign --force --deep -s - "${INSTALL_DIR}/rust-docs-mcp" 2>/dev/null; then
-            success "Binary signed successfully"
-        else
-            warn "Could not sign binary - you may need to run: codesign --force --deep -s - ${INSTALL_DIR}/rust-docs-mcp"
-        fi
-    fi
-    
-    success "rust-docs-mcp installed successfully!"
-    
-    # Check if install directory is in PATH
-    if [[ ":${PATH}:" != *":${INSTALL_DIR}:"* ]]; then
-        warn "${INSTALL_DIR} is not in your PATH"
-        echo
-        echo -e "${YELLOW}Add this line to your shell configuration file (.bashrc, .zshrc, etc.):${NC}"
-        echo -e "${BLUE}export PATH=\"${INSTALL_DIR}:\$PATH\"${NC}"
-        echo
-        echo -e "${YELLOW}Then reload your shell or run:${NC}"
-        echo -e "${BLUE}source ~/.bashrc  # or ~/.zshrc${NC}"
+    http_code="${meta%% *}"
+    effective_url="${meta#* }"
+    if [[ "${http_code}" == "200" ]]; then
+        printf '%s' "${effective_url}"
+        return 0
+    elif [[ "${http_code}" == "404" ]]; then
+        return 2
     else
-        echo
-        echo -e "${GREEN}✅ You can now run 'rust-docs-mcp' from anywhere!${NC}"
+        warn "Download ${url} returned HTTP ${http_code}"
+        return 1
     fi
-    
-    # Check if Claude Code is installed and ask about MCP server setup
-    if command_exists claude && claude --version >/dev/null 2>&1; then
-        echo
-        echo -e "${BLUE}Would you like to add rust-docs-mcp to Claude Code as an MCP server?${NC}"
-        echo -e "${YELLOW}This will enable you to use Rust documentation features directly in Claude Code.${NC}"
-        echo
-        
-        # Try to read user input - handle both direct execution and piped execution
-        REPLY="n"
-        
-        # Check if script is being piped
-        if [ ! -t 0 ]; then
-            # We're being piped - try to open /dev/tty directly
-            if [ -e /dev/tty ]; then
-                # Use a subshell to read from /dev/tty
-                REPLY=$(bash -c 'read -p "Add to Claude Code? [y/N] " -n 1 -r REPLY < /dev/tty > /dev/tty 2>&1 && echo "$REPLY"') || REPLY="n"
-                echo > /dev/tty
-            else
-                # No terminal available
-                echo -e "${YELLOW}Running in non-interactive mode (piped execution detected).${NC}"
-                echo -e "${YELLOW}To enable interactive prompts, download and run the installer directly:${NC}"
-                echo
-                echo -e "${BLUE}  curl -sSL ${REPO_URL%.git}/raw/main/install.sh -o install.sh${NC}"
-                echo -e "${BLUE}  bash install.sh${NC}"
-                echo
-                REPLY="n"
-            fi
-        else
-            # Direct execution - normal read should work
-            read -p "Add to Claude Code? [y/N] " -n 1 -r REPLY || REPLY="n"
-            echo
-        fi
-        
-        if [[ $REPLY =~ ^[Yy]$ ]]; then
-            info "Adding rust-docs-mcp to Claude Code..."
-            
-            # Add the MCP server to Claude Code
-            if claude mcp add rust-docs -s user "${INSTALL_DIR}/rust-docs-mcp" -t stdio; then
-                success "rust-docs-mcp added to Claude Code!"
-                echo
-                echo -e "${GREEN}You can now use Rust documentation features in Claude Code!${NC}"
-                echo
-                echo -e "${YELLOW}To enable all rust-docs tools, add these to your Claude settings allow list:${NC}"
-                echo -e "${BLUE}(~/.claude/settings.json or your project/local settings)${NC}"
-                echo
-                echo -e "${GREEN}
-      \"mcp__rust-docs__cache_crate\",
-      \"mcp__rust-docs__remove_crate\",
-      \"mcp__rust-docs__list_cached_crates\",
-      \"mcp__rust-docs__list_crate_versions\",
-      \"mcp__rust-docs__get_crates_metadata\",
-      \"mcp__rust-docs__cache_operations\",
-      \"mcp__rust-docs__list_crate_items\",
-      \"mcp__rust-docs__search_items\",
-      \"mcp__rust-docs__search_items_preview\",
-      \"mcp__rust-docs__get_item_details\",
-      \"mcp__rust-docs__get_item_docs\",
-      \"mcp__rust-docs__get_item_source\",
-      \"mcp__rust-docs__get_dependencies\",
-      \"mcp__rust-docs__structure\",
-      \"mcp__rust-docs__search_items_fuzzy\"${NC}"
-            else
-                warn "Failed to add rust-docs-mcp to Claude Code"
-                echo
-                echo -e "${YELLOW}You can try adding it manually with:${NC}"
-                echo -e "${BLUE}claude mcp add rust-docs -s user ${INSTALL_DIR}/rust-docs-mcp -t stdio${NC}"
-            fi
-        else
-            echo
-            echo -e "${YELLOW}You can add rust-docs-mcp to Claude Code later with:${NC}"
-            echo -e "${BLUE}claude mcp add rust-docs -s user ${INSTALL_DIR}/rust-docs-mcp -t stdio${NC}"
-        fi
-    fi
-    
-    echo
-    echo -e "${BLUE}Usage:${NC}"
-    echo -e "  ${GREEN}rust-docs-mcp${NC}                # Start MCP server"
-    echo -e "  ${GREEN}rust-docs-mcp install${NC}        # Install/update to PATH"
-    echo -e "  ${GREEN}rust-docs-mcp --help${NC}         # Show help"
 }
 
-# Parse command line arguments
+# Downloads and verifies the prebuilt binary into TEMP_DIR/<asset>.
+# Returns 0 if verified, 2 if no prebuilt binary exists (eligible for cargo fallback).
+# Exits 1 immediately on checksum mismatch or missing checksum entry.
+download_verified_release() {
+    local asset="$1"
+    local base_url="$2"
+    local sums_file="${TEMP_DIR}/SHA256SUMS.txt"
+    local bin_file="${TEMP_DIR}/${asset}"
+    local sums_url="${base_url}/SHA256SUMS.txt"
+    local effective_sums rc=0
+
+    effective_sums="$(fetch_url "${sums_url}" "${sums_file}")" || rc=$?
+    if [[ "${rc}" -eq 2 ]]; then
+        return 2
+    elif [[ "${rc}" -ne 0 ]]; then
+        error "Failed to download ${sums_url}"
+    fi
+
+    local asset_base="${base_url}"
+    if [[ "${effective_sums}" == */SHA256SUMS.txt ]]; then
+        asset_base="${effective_sums%/SHA256SUMS.txt}"
+    fi
+
+    local asset_url="${asset_base}/${asset}"
+    rc=0
+    fetch_url "${asset_url}" "${bin_file}" >/dev/null || rc=$?
+    if [[ "${rc}" -eq 2 ]]; then
+        return 2
+    elif [[ "${rc}" -ne 0 ]]; then
+        error "Failed to download ${asset_url}"
+    fi
+
+    local expected actual
+    expected="$(lookup_expected_sha256 "${sums_file}" "${asset}")"
+    if [[ -z "${expected}" ]]; then
+        error "Checksum for ${asset} not found in SHA256SUMS.txt; refusing to install"
+    fi
+
+    actual="$(compute_sha256 "${bin_file}")"
+    if [[ "${actual}" != "${expected}" ]]; then
+        error "Checksum mismatch for ${asset}: expected ${expected}, got ${actual}; refusing to install"
+    fi
+
+    info "Verified SHA-256 for ${asset}: ${actual}"
+    return 0
+}
+
+install_binary_file() {
+    local src="$1"
+    local dest="${INSTALL_DIR}/rust-docs-mcp"
+    local staged="${INSTALL_DIR}/.rust-docs-mcp.tmp.$$"
+
+    mkdir -p "${INSTALL_DIR}"
+    cp "${src}" "${staged}"
+    chmod 0755 "${staged}"
+    mv -f "${staged}" "${dest}"
+
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        xattr -d com.apple.quarantine "${dest}" 2>/dev/null || true
+        if command_exists codesign; then
+            codesign --force -s - "${dest}" 2>/dev/null || warn "Ad-hoc codesign failed for ${dest}"
+        fi
+    fi
+}
+
+fallback_cargo_install() {
+    if ! command_exists cargo; then
+        error "No prebuilt binary is available for this platform and cargo is not installed"
+    fi
+    warn "No prebuilt release binary found; falling back to cargo install --git ${REPO_URL}"
+    local cargo_root="${TEMP_DIR}/cargo-root"
+    cargo install --git "${REPO_URL}" --locked --root "${cargo_root}" rust-docs-mcp
+    install_binary_file "${cargo_root}/bin/rust-docs-mcp"
+    info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (via cargo install --git fallback)"
+}
+
+rewrite_claude_allow_list() {
+    local settings_path="$1"
+    local parent_dir
+    parent_dir="$(dirname "${settings_path}")"
+
+    if [[ ! -f "${settings_path}" ]]; then
+        if [[ "${CLAUDE_SETTINGS_EXPLICIT}" -eq 0 && ! -d "${parent_dir}" ]]; then
+            info "Claude Code settings not found at ${settings_path}; skipping allow-list update"
+            return 0
+        fi
+    fi
+
+    if command_exists python3; then
+        python3 - "${settings_path}" "${DRY_RUN}" <<'PY'
+import json
+import os
+import sys
+import tempfile
+
+settings_path = sys.argv[1]
+dry_run = sys.argv[2] == "1"
+
+OLD_TOOLS = {
+    "mcp__rust-docs__cache_crate",
+    "mcp__rust-docs__remove_crate",
+    "mcp__rust-docs__list_cached_crates",
+    "mcp__rust-docs__list_crate_versions",
+    "mcp__rust-docs__get_crates_metadata",
+    "mcp__rust-docs__cache_operations",
+    "mcp__rust-docs__list_crate_items",
+    "mcp__rust-docs__search_items",
+    "mcp__rust-docs__search_items_preview",
+    "mcp__rust-docs__get_item_details",
+    "mcp__rust-docs__get_item_docs",
+    "mcp__rust-docs__get_item_source",
+    "mcp__rust-docs__get_dependencies",
+    "mcp__rust-docs__structure",
+    "mcp__rust-docs__search_items_fuzzy",
+}
+
+NEW_TOOLS = [
+    "mcp__rust-docs__search_items",
+    "mcp__rust-docs__get_item",
+    "mcp__rust-docs__crate_overview",
+    "mcp__rust-docs__cache_status",
+    "mcp__rust-docs__cache_crate",
+    "mcp__rust-docs__remove_crate",
+]
+
+existed = os.path.exists(settings_path)
+if existed:
+    with open(settings_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        sys.stderr.write(f"[ERROR] {settings_path} must contain a JSON object\n")
+        sys.exit(1)
+else:
+    data = {}
+
+permissions = data.get("permissions")
+if permissions is None:
+    permissions = {}
+elif not isinstance(permissions, dict):
+    sys.stderr.write(f"[ERROR] permissions in {settings_path} must be a JSON object\n")
+    sys.exit(1)
+
+before = permissions.get("allow")
+if before is None:
+    before = []
+elif not isinstance(before, list):
+    sys.stderr.write(f"[ERROR] permissions.allow in {settings_path} must be a JSON array\n")
+    sys.exit(1)
+
+new_set = set(NEW_TOOLS)
+kept = [entry for entry in before if entry not in OLD_TOOLS and entry not in new_set]
+updated = kept + list(NEW_TOOLS)
+
+before_set = set(before)
+updated_set = set(updated)
+removed = [entry for entry in before if entry not in updated_set]
+added = [entry for entry in updated if entry not in before_set]
+
+if existed and before == updated:
+    print(f"[INFO] Claude Code allow list ({settings_path}): already up to date (no changes)")
+    sys.exit(0)
+
+prefix = "[DRY-RUN] Would update" if dry_run else "[INFO] Changed:"
+print(
+    f"{prefix} Claude Code allow list in {settings_path} "
+    f"(removed {len(removed)}, added {len(added)}, kept {len(kept)} other)"
+)
+for entry in removed:
+    print(f"  - {entry}")
+for entry in added:
+    print(f"  + {entry}")
+
+if dry_run:
+    sys.exit(0)
+
+permissions["allow"] = updated
+data["permissions"] = permissions
+
+parent = os.path.dirname(os.path.abspath(settings_path))
+os.makedirs(parent, exist_ok=True)
+fd, tmp_path = tempfile.mkstemp(prefix=".settings.", dir=parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, settings_path)
+except Exception:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+    raise
+PY
+    elif command_exists jq; then
+        local existed=0
+        local current="{}"
+        if [[ -f "${settings_path}" ]]; then
+            existed=1
+            current="$(cat "${settings_path}")"
+        fi
+        local updated_json
+        updated_json="$(printf '%s' "${current}" | jq '
+            def old_tools: [
+                "mcp__rust-docs__cache_crate",
+                "mcp__rust-docs__remove_crate",
+                "mcp__rust-docs__list_cached_crates",
+                "mcp__rust-docs__list_crate_versions",
+                "mcp__rust-docs__get_crates_metadata",
+                "mcp__rust-docs__cache_operations",
+                "mcp__rust-docs__list_crate_items",
+                "mcp__rust-docs__search_items",
+                "mcp__rust-docs__search_items_preview",
+                "mcp__rust-docs__get_item_details",
+                "mcp__rust-docs__get_item_docs",
+                "mcp__rust-docs__get_item_source",
+                "mcp__rust-docs__get_dependencies",
+                "mcp__rust-docs__structure",
+                "mcp__rust-docs__search_items_fuzzy"
+            ];
+            def new_tools: [
+                "mcp__rust-docs__search_items",
+                "mcp__rust-docs__get_item",
+                "mcp__rust-docs__crate_overview",
+                "mcp__rust-docs__cache_status",
+                "mcp__rust-docs__cache_crate",
+                "mcp__rust-docs__remove_crate"
+            ];
+            .permissions = (.permissions // {}) |
+            .permissions.allow = (
+                ((.permissions.allow // []) | map(select(. as $x | ((old_tools + new_tools) | index($x)) == null))) + new_tools
+            )
+        ')"
+        if [[ "${DRY_RUN}" -eq 1 ]]; then
+            printf '[DRY-RUN] Would update Claude Code allow list in %s\n' "${settings_path}"
+            printf '%s\n' "${updated_json}"
+        else
+            mkdir -p "${parent_dir}"
+            local tmp_settings="${parent_dir}/.settings.tmp.$$"
+            printf '%s\n' "${updated_json}" > "${tmp_settings}"
+            mv -f "${tmp_settings}" "${settings_path}"
+            if [[ "${existed}" -eq 1 ]]; then
+                info "Changed: updated Claude Code allow list in ${settings_path}"
+            else
+                info "Changed: created Claude Code allow list in ${settings_path}"
+            fi
+        fi
+    else
+        warn "Neither python3 nor jq is available; skipping Claude Code allow-list rewrite in ${settings_path}"
+    fi
+}
+
+main() {
+    local base_url asset=""
+    base_url="$(release_base_url)"
+
+    if asset="$(detect_asset)"; then
+        if [[ "${DRY_RUN}" -eq 1 ]]; then
+            printf '[DRY-RUN] Would download %s/%s and verify SHA-256 against %s/SHA256SUMS.txt\n' \
+                "${base_url}" "${asset}" "${base_url}"
+            printf '[DRY-RUN] Would install rust-docs-mcp to %s/rust-docs-mcp\n' "${INSTALL_DIR}"
+        else
+            if ! command_exists curl; then
+                error "curl is required to download release binaries"
+            fi
+            TEMP_DIR="$(mktemp -d)"
+            local rc=0
+            download_verified_release "${asset}" "${base_url}" || rc=$?
+            if [[ "${rc}" -eq 0 ]]; then
+                install_binary_file "${TEMP_DIR}/${asset}"
+                info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (prebuilt ${asset})"
+            elif [[ "${rc}" -eq 2 ]]; then
+                fallback_cargo_install
+            else
+                exit 1
+            fi
+        fi
+    else
+        if [[ "${DRY_RUN}" -eq 1 ]]; then
+            printf '[DRY-RUN] No prebuilt binary for %s/%s; would fall back to cargo install --git %s\n' \
+                "$(uname -s)" "$(uname -m)" "${REPO_URL}"
+            printf '[DRY-RUN] Would install rust-docs-mcp to %s/rust-docs-mcp\n' "${INSTALL_DIR}"
+        else
+            TEMP_DIR="$(mktemp -d)"
+            fallback_cargo_install
+        fi
+    fi
+
+    rewrite_claude_allow_list "${CLAUDE_SETTINGS}"
+
+    if [[ "${DRY_RUN}" -eq 0 && ":${PATH}:" != *":${INSTALL_DIR}:"* ]]; then
+        warn "${INSTALL_DIR} is not in your PATH; add: export PATH=\"${INSTALL_DIR}:\$PATH\""
+    fi
+
+    if [[ "${DRY_RUN}" -eq 0 && -t 0 ]] && command_exists claude && claude --version >/dev/null 2>&1; then
+        local reply="n"
+        read -r -p "Register rust-docs-mcp with Claude Code (claude mcp add)? [y/N] " -n 1 reply || reply="n"
+        printf '\n'
+        if [[ "${reply}" =~ ^[Yy]$ ]]; then
+            if claude mcp add rust-docs -s user "${INSTALL_DIR}/rust-docs-mcp" -t stdio; then
+                info "Changed: registered rust-docs MCP server in Claude Code"
+            else
+                warn "Failed to register rust-docs in Claude Code; run manually: claude mcp add rust-docs -s user ${INSTALL_DIR}/rust-docs-mcp -t stdio"
+            fi
+        fi
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
-    case $1 in
+    case "$1" in
         --install-dir)
+            [[ $# -ge 2 ]] || error "--install-dir requires a value"
             INSTALL_DIR="$2"
             shift 2
             ;;
+        --version)
+            [[ $# -ge 2 ]] || error "--version requires a value"
+            VERSION="$2"
+            shift 2
+            ;;
+        --claude-settings)
+            [[ $# -ge 2 ]] || error "--claude-settings requires a value"
+            CLAUDE_SETTINGS="$2"
+            CLAUDE_SETTINGS_EXPLICIT=1
+            shift 2
+            ;;
+        --release-url)
+            [[ $# -ge 2 ]] || error "--release-url requires a value"
+            RELEASE_URL="$2"
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
         --help|-h)
-            echo "rust-docs-mcp installer"
-            echo
-            echo "Usage: $0 [OPTIONS]"
-            echo
-            echo "Options:"
-            echo "  --install-dir DIR    Install directory (default: ~/.local/bin)"
-            echo "  --help, -h           Show this help"
-            echo
-            echo "Example:"
-            echo "  curl -sSL https://raw.githubusercontent.com/snowmead/rust-docs-mcp/main/install.sh | bash"
-            echo "  curl -sSL https://raw.githubusercontent.com/snowmead/rust-docs-mcp/main/install.sh | bash -s -- --install-dir /usr/local/bin"
+            usage
             exit 0
             ;;
         *)
@@ -254,8 +483,4 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Ensure install directory exists
-mkdir -p "${INSTALL_DIR}"
-
-# Run main installation
 main
