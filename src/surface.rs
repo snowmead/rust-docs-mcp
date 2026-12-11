@@ -1,6 +1,6 @@
 //! MCP surface metadata, structured output helpers, resources, and completions.
 
-use crate::cache::{CacheError, DocsCache};
+use crate::cache::{CacheSlot, DocsCache};
 use crate::docs_rs::SourceError;
 use crate::domain::{CrateName, CrateVersion, ItemPath, VersionSpec};
 use crate::mcp::{GetItemParams, McpServer, ToolError};
@@ -486,26 +486,11 @@ async fn complete_item_paths(
     let Ok(spec) = raw_ver.map_or(Ok(VersionSpec::Latest), str::parse::<VersionSpec>) else {
         return Vec::new();
     };
-    let dir = cache.root().join("crates").join(name.as_str());
-    let Ok(Some(ver)) = blocking(move || {
-        let picked = spec.select(&cached_versions_in(&dir))?;
-        dir.join(picked.to_string())
-            .join("docs.json")
-            .is_file()
-            .then_some(picked)
-    })
-    .await
-    else {
+    let Ok(Some(ver)) = cache.find_cached_version(&name, &spec).await else {
         return Vec::new();
     };
-    let not_found = || async {
-        Err(CacheError::Io {
-            path: PathBuf::new(),
-            source: std::io::ErrorKind::NotFound.into(),
-        })
-    };
-    let Ok(krate) = cache
-        .get_or_load::<CacheError, _, _>(&name, &ver, not_found)
+    let Some(krate) = cache
+        .get_cached_slot(&CacheSlot::registry(name, ver), None, None)
         .await
     else {
         return Vec::new();

@@ -601,7 +601,7 @@ impl DocsCache {
         );
     }
 
-    async fn find_cached_version(
+    pub(crate) async fn find_cached_version(
         &self,
         name: &CrateName,
         spec: &VersionSpec,

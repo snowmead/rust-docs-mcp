@@ -546,6 +546,49 @@ fn completions_for_crate_version_and_item_path_work_offline() {
 }
 
 #[test]
+fn item_path_completion_skips_source_only_newer_version() {
+    let dir = TempDir::new().unwrap();
+    seed_semver(dir.path(), "1.0.27");
+    let source_only = dir.path().join("crates/semver/1.0.28/source/src/lib.rs");
+    write_atomic(&source_only, b"pub struct Version;\n").unwrap();
+
+    let mut client = StdioClient::spawn(dir.path());
+    let _init = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "comp-client", "version": "1.0.0" }
+        }
+    }));
+    client.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let resp = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+            "argument": { "name": "path", "value": "Ver" },
+            "context": { "arguments": { "crate": "semver", "version": "latest" } }
+        }
+    }));
+    let vals: Vec<&str> = resp["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        vals.contains(&"semver::Version"),
+        "expected item completions from 1.0.27 with docs.json, got {vals:?}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn annotations_and_structured_output_registry_covers_all_six_tools() {
     let mut router: ToolRouter<()> = ToolRouter::new();
     let empty_schema = rmcp::handler::server::common::schema_for_empty_input();
