@@ -85,8 +85,11 @@ fn mcp_stdio_get_item_and_errors_against_fixture() {
     );
     let list_resp = read_json_line(&mut stdout);
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    let tool = &tools[0];
+    assert!(tools.len() >= 2);
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "get_item")
+        .expect("get_item should be registered");
     assert_eq!(tool["name"], "get_item");
     assert_eq!(tool["title"], "Get Rust Item Documentation");
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
