@@ -330,6 +330,20 @@ impl McpServer {
             })
             .flatten();
 
+        let search_index = if selectors
+            .iter()
+            .any(|selector| matches!(selector, ItemSelector::Id(_)))
+        {
+            Some(
+                self.search
+                    .get_or_build_async(Arc::clone(&loaded.krate), loaded.name.clone())
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let id_paths = search_index.as_deref().map(search::SearchIndex::id_paths);
+
         let is_batch = selectors.len() > 1;
         let mut blocks = Vec::with_capacity(selectors.len());
         let mut canonical_paths = Vec::with_capacity(selectors.len());
@@ -337,39 +351,51 @@ impl McpServer {
         let mut any_ok = false;
 
         for selector in &selectors {
-            let res: Result<(String, String), ToolError> =
-                query::resolve_selector(&loaded.krate, &loaded.name, &loaded.version, selector)
-                    .map_err(ToolError::from)
-                    .and_then(|resolved| {
-                        let mut md = query::render_item(
-                            &loaded.krate,
+            let res: Result<Vec<(String, String)>, ToolError> = query::resolve_selector_all(
+                &loaded.krate,
+                &loaded.name,
+                &loaded.version,
+                selector,
+                id_paths,
+            )
+            .map_err(ToolError::from)
+            .and_then(|resolved_items| {
+                let mut rendered = Vec::with_capacity(resolved_items.len());
+                for resolved in resolved_items {
+                    let mut md = query::render_item(
+                        &loaded.krate,
+                        &loaded.name,
+                        &loaded.version,
+                        &resolved,
+                        sections,
+                    );
+                    if want_source {
+                        match source::read_item_source(
+                            source_root.as_deref(),
+                            resolved.item.span.as_ref(),
                             &loaded.name,
                             &loaded.version,
-                            &resolved,
-                            sections,
-                        );
-                        if want_source {
-                            match source::read_item_source(
-                                source_root.as_deref(),
-                                resolved.item.span.as_ref(),
-                                &loaded.name,
-                                &loaded.version,
-                                ctx_lines,
-                            ) {
-                                Ok(src) => md.push_str(&format!("\n\n{src}")),
-                                Err(err) if source_only => return Err(err.into()),
-                                Err(err) => md.push_str(&format!(
-                                    "\n\n## Source\n\n*Source unavailable: {err}*"
-                                )),
-                            }
+                            ctx_lines,
+                        ) {
+                            Ok(src) => md.push_str(&format!("\n\n{src}")),
+                            Err(err) if source_only => return Err(err.into()),
+                            Err(err) => md
+                                .push_str(&format!("\n\n## Source\n\n*Source unavailable: {err}*")),
                         }
-                        Ok((resolved.path, md))
-                    });
+                    }
+                    rendered.push((resolved.path, md));
+                }
+                Ok(rendered)
+            });
             match res {
-                Ok((path, md)) => {
+                Ok(items) => {
                     any_ok = true;
-                    canonical_paths.push(path);
-                    blocks.push(md);
+                    for (path, md) in items {
+                        if !canonical_paths.contains(&path) {
+                            canonical_paths.push(path);
+                        }
+                        blocks.push(md);
+                    }
                 }
                 Err(err) if !is_batch => return Err(err),
                 Err(err) => {

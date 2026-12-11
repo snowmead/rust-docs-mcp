@@ -6,7 +6,7 @@ use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion};
 use rust_docs_mcp::mcp::{GetItemParams, McpServer, ToolError};
-use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector};
+use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector, resolve_selector_all};
 use rust_docs_mcp::rustdoc::{self, Span};
 use rust_docs_mcp::search::{
     DEFAULT_SEARCH_LIMIT, ItemKindFilter, SearchError, SearchIndex, SearchItemsParams, SearchMode,
@@ -262,6 +262,123 @@ fn lookup_by_id_and_struct_field_resolves_canonical_paths() {
     let resolved_field = resolve_selector(&krate, &name, &version, &field_sel).unwrap();
     assert_eq!(resolved_field.item.name.as_deref(), Some("major"));
     assert_eq!(resolved_field.item.kind_tag(), "field");
+}
+
+#[test]
+fn id_lookup_reuses_public_reexport_path_and_deterministic_owner_fallback() {
+    // Re-export from a private module: `krate.paths` has the private path,
+    // while `SearchIndex` discovers the public re-export path.
+    let json = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": { "id": 0, "name": "tok", "inner": { "module": { "items": [1] } } },
+            "1": { "id": 1, "name": "fs", "inner": { "module": { "items": [2] } } },
+            "2": { "id": 2, "inner": { "use": { "source": "dir_builder::DirBuilder", "name": "DirBuilder", "id": 130, "is_glob": false } } },
+            "130": { "id": 130, "name": "DirBuilder", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } }
+        },
+        "paths": {
+            "130": { "crate_id": 0, "path": ["tok", "fs", "dir_builder", "DirBuilder"], "kind": "struct" }
+        }
+    }"#;
+    let krate = rustdoc::parse_bytes(json).unwrap();
+    let name: CrateName = "tok".parse().unwrap();
+    let version = CrateVersion::new("1.0.0".parse().unwrap());
+    let index = SearchIndex::build(&krate, &name);
+
+    let hits = index
+        .search(&SearchQuery {
+            query: Some("DirBuilder"),
+            mode: SearchMode::Exact,
+            kind: Some(ItemKindFilter::Struct),
+            path_filter: None,
+            limit: 5,
+        })
+        .unwrap();
+    assert_eq!(hits.hits[0].path, "tok::fs::DirBuilder");
+
+    let resolved = resolve_selector_all(
+        &krate,
+        &name,
+        &version,
+        &"#130".parse().unwrap(),
+        Some(index.id_paths()),
+    )
+    .unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].path, "tok::fs::DirBuilder");
+
+    // Deterministic owner fallback for blanket/trait impl items shared across owners (`#25` in semver).
+    let (semver_krate, semver_name, semver_ver) = semver_crate();
+    let id_sel: ItemSelector = "#25".parse().unwrap();
+    let first_path = resolve_selector(&semver_krate, &semver_name, &semver_ver, &id_sel)
+        .unwrap()
+        .path;
+    for _ in 0..8 {
+        let reparsed = rustdoc::parse_bytes(SEMVER_V61).unwrap();
+        let next_path = resolve_selector(&reparsed, &semver_name, &semver_ver, &id_sel)
+            .unwrap()
+            .path;
+        assert_eq!(next_path, first_path);
+    }
+    assert_eq!(first_path, "semver::BuildMetadata::borrow");
+}
+
+#[test]
+fn path_lookup_returns_both_method_and_field_on_name_collision() {
+    let json = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": { "id": 0, "name": "demo", "inner": { "module": { "items": [1] } } },
+            "1": {
+                "id": 1,
+                "name": "Widget",
+                "inner": {
+                    "struct": {
+                        "kind": { "plain": { "fields": [2], "has_stripped_fields": false } },
+                        "generics": {},
+                        "impls": [3]
+                    }
+                }
+            },
+            "2": { "id": 2, "name": "value", "docs": "Public field.", "inner": { "struct_field": { "primitive": "u32" } } },
+            "3": {
+                "id": 3,
+                "inner": {
+                    "impl": {
+                        "generics": {},
+                        "for": { "resolved_path": { "path": "Widget", "id": 1 } },
+                        "items": [4]
+                    }
+                }
+            },
+            "4": {
+                "id": 4,
+                "name": "value",
+                "docs": "Inherent getter method.",
+                "inner": {
+                    "function": {
+                        "sig": { "inputs": [], "output": { "primitive": "u32" } },
+                        "generics": {},
+                        "header": {}
+                    }
+                }
+            }
+        },
+        "paths": {
+            "1": { "crate_id": 0, "path": ["demo", "Widget"], "kind": "struct" }
+        }
+    }"#;
+    let krate = rustdoc::parse_bytes(json).unwrap();
+    let name: CrateName = "demo".parse().unwrap();
+    let version = CrateVersion::new("0.1.0".parse().unwrap());
+    let sel: ItemSelector = "demo::Widget::value".parse().unwrap();
+
+    let all = resolve_selector_all(&krate, &name, &version, &sel, None).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].item.kind_tag(), "fn");
+    assert_eq!(all[1].item.kind_tag(), "field");
 }
 
 #[test]
