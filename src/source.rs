@@ -208,7 +208,20 @@ impl SourceReader {
                 Path::new(&span.filename),
                 &self.crate_name,
                 &self.version,
-            );
+            )
+            .map_err(|err| match err {
+                // Batch reads report an unreadable file as unavailable source.
+                SourceReadError::Io { path: _, source: _ } => SourceReadError::Unavailable {
+                    reason: err.to_string(),
+                },
+                SourceReadError::MissingSpan
+                | SourceReadError::UnsafeSpanPath { filename: _ }
+                | SourceReadError::FileTooLarge {
+                    filename: _,
+                    limit_bytes: _,
+                }
+                | SourceReadError::Unavailable { reason: _ } => err,
+            });
             if loaded.is_ok() {
                 self.disk_reads += 1;
             }

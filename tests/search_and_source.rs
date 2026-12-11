@@ -488,6 +488,36 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
     }
 }
 
+#[test]
+fn source_reader_caches_failed_reads_as_unavailable() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/invalid_utf8.rs"), [0xff, 0xfe]).unwrap();
+    let mut reader = source::SourceReader::new(
+        vec![dir.path().to_path_buf()],
+        "demo".parse().unwrap(),
+        CrateVersion::new("0.1.0".parse().unwrap()),
+    );
+    for file in ["src/invalid_utf8.rs", "src/missing.rs"] {
+        let span: Span = serde_json::from_value(serde_json::json!({
+            "filename": file,
+            "begin": [1, 1],
+            "end": [1, 2]
+        }))
+        .unwrap();
+        let first = reader.read_span(Some(&span), 0);
+        assert!(
+            matches!(first, Err(SourceReadError::Unavailable { reason: _ })),
+            "{file}: {first:?}"
+        );
+        // The failure is cached for the batch, so a now-readable file is not re-read.
+        fs::write(dir.path().join(file), "pub fn readable() {}\n").unwrap();
+        let second = reader.read_span(Some(&span), 0);
+        assert_eq!(format!("{second:?}"), format!("{first:?}"));
+    }
+    assert_eq!(reader.disk_reads(), 0);
+}
+
 #[tokio::test]
 async fn get_item_source_inclusion_and_target_validation() {
     let cache_dir = TempDir::new().unwrap();
