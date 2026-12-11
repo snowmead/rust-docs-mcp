@@ -1670,3 +1670,97 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
     );
     assert_eq!(fs::read(&target).unwrap(), payload);
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_cargo_fallback_passes_tag_and_errors_on_404_explicit_version() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let stub_bin = tmp.path().join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let cargo_log = tmp.path().join("cargo-args.log");
+
+    // Stubbed cargo records arguments and creates <root>/bin/rust-docs-mcp.
+    let fake_cargo = stub_bin.join("cargo");
+    fs::write(
+        &fake_cargo,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"{}\"\n\
+             root=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"--root\" ]; then root=\"$2\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             mkdir -p \"$root/bin\"\n\
+             printf '#!/bin/sh\\necho built-from-cargo\\n' > \"$root/bin/rust-docs-mcp\"\n\
+             chmod 0755 \"$root/bin/rust-docs-mcp\"\n",
+            cargo_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let shim_path = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Server: v2.0.0 exists (SHA256SUMS.txt 200) without this platform's asset (404);
+    // v9.9.9 does not exist at all (SHA256SUMS.txt 404).
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/releases/download/v2.0.0/SHA256SUMS.txt".to_owned(),
+        MockHttpResponse::Ok(
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  other-platform\n"
+                .to_vec(),
+        ),
+    );
+    let server = LocalHttpServer::start(routes);
+    let releases_url = format!("{}/releases", server.base_url);
+
+    // 1. Explicit version 404 is an error and must NOT invoke cargo.
+    let bad_dir = tmp.path().join("bad-bin");
+    let bad = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &shim_path)
+        .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
+        .args(["--version", "v9.9.9", "--install-dir"])
+        .arg(&bad_dir)
+        .args(["--release-url", &releases_url])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "explicit 404 version must fail");
+    assert!(!cargo_log.exists(), "cargo must not run when release 404s");
+
+    // 2. Existing release with missing platform asset falls back to cargo with `--tag v2.0.0`.
+    let ok_dir = tmp.path().join("ok-bin");
+    let ok = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &shim_path)
+        .env("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP", "1")
+        .args(["--version", "v2.0.0", "--install-dir"])
+        .arg(&ok_dir)
+        .args(["--release-url", &releases_url])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "fallback should succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let logged = fs::read_to_string(&cargo_log).unwrap();
+    assert!(
+        logged.contains("--tag v2.0.0"),
+        "expected --tag v2.0.0 in cargo invocation: {logged}"
+    );
+    assert!(ok_dir.join("rust-docs-mcp").exists());
+}

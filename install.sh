@@ -7,6 +7,8 @@ INSTALL_DIR="${HOME}/.local/bin"
 CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
 RELEASE_URL="${RUST_DOCS_MCP_RELEASE_URL:-}"
 VERSION="latest"
+RESOLVED_TAG=""
+DOWNLOAD_BASE=""
 DRY_RUN=0
 TEMP_DIR=""
 STAGED_FILES=()
@@ -169,9 +171,11 @@ release_base_url() {
     fi
 }
 
-# Resolves the single download base URL (resolving /releases/latest once without redirect follow).
-# Returns 0 (prints base URL), 2 if no release exists, 1 on error.
+# Resolves DOWNLOAD_BASE and RESOLVED_TAG once (resolving /releases/latest without redirect follow).
+# Returns 0 on success, 2 if no release exists, 1 on other errors.
 resolve_download_base() {
+    RESOLVED_TAG=""
+    DOWNLOAD_BASE=""
     local root=""
     if [[ -z "${RELEASE_URL}" ]]; then
         root="https://github.com/${REPO_SLUG}/releases"
@@ -182,7 +186,10 @@ resolve_download_base() {
         elif [[ "${trimmed}" == */releases/latest ]]; then
             root="${trimmed%/latest}"
         else
-            printf '%s' "${trimmed}"
+            DOWNLOAD_BASE="${trimmed}"
+            if [[ "${VERSION}" != "latest" ]]; then
+                RESOLVED_TAG="${VERSION}"
+            fi
             return 0
         fi
     fi
@@ -193,9 +200,11 @@ resolve_download_base() {
         if [[ "${rc}" -ne 0 ]]; then
             return "${rc}"
         fi
-        printf '%s/download/%s' "${root}" "${tag}"
+        RESOLVED_TAG="${tag}"
+        DOWNLOAD_BASE="${root}/download/${tag}"
     else
-        printf '%s/download/%s' "${root}" "${VERSION}"
+        RESOLVED_TAG="${VERSION}"
+        DOWNLOAD_BASE="${root}/download/${VERSION}"
     fi
 }
 
@@ -266,8 +275,9 @@ fetch_url() {
 }
 
 # Downloads and verifies the prebuilt binary into TEMP_DIR/<asset>.
-# Returns 0 if verified, 2 if no prebuilt binary exists (eligible for cargo fallback).
-# Exits 1 immediately on checksum mismatch or missing checksum entry.
+# Returns 0 if verified, 2 if the release exists but has no asset for this platform.
+# Exits 1 immediately if the release itself is missing (404), on HTTP errors,
+# or on checksum mismatch / missing checksum entry.
 download_verified_release() {
     local asset="$1"
     local base_url="$2"
@@ -278,7 +288,7 @@ download_verified_release() {
 
     fetch_url "${sums_url}" "${sums_file}" || rc=$?
     if [[ "${rc}" -eq 2 ]]; then
-        return 2
+        error "Release ${RESOLVED_TAG:-${VERSION}} not found (HTTP 404 for ${sums_url})"
     elif [[ "${rc}" -ne 0 ]]; then
         error "Failed to download ${sums_url}"
     fi
@@ -331,9 +341,16 @@ fallback_cargo_install() {
     if ! command_exists cargo; then
         error "No prebuilt binary is available for this platform and cargo is not installed"
     fi
-    warn "No prebuilt release binary found; falling back to cargo install --git ${REPO_URL}"
+    local -a cargo_args=(install --git "${REPO_URL}" --locked)
+    if [[ -n "${RESOLVED_TAG}" ]]; then
+        cargo_args+=(--tag "${RESOLVED_TAG}")
+        warn "No prebuilt binary for this platform in ${RESOLVED_TAG}; falling back to cargo install --git ${REPO_URL} --tag ${RESOLVED_TAG}"
+    else
+        warn "No prebuilt binary for this platform; falling back to cargo install --git ${REPO_URL}"
+    fi
     local cargo_root="${TEMP_DIR}/cargo-root"
-    cargo install --git "${REPO_URL}" --locked --root "${cargo_root}" rust-docs-mcp
+    cargo_args+=(--root "${cargo_root}" rust-docs-mcp)
+    cargo "${cargo_args[@]}"
     install_binary_file "${cargo_root}/bin/rust-docs-mcp"
     info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (via cargo install --git fallback)"
 }
@@ -695,11 +712,15 @@ main() {
                 error "curl is required to download release binaries"
             fi
             TEMP_DIR="$(mktemp -d)"
-            local resolved_base="" rc=0
-            resolved_base="$(resolve_download_base)" || rc=$?
-            if [[ "${rc}" -eq 0 ]]; then
-                download_verified_release "${asset}" "${resolved_base}" || rc=$?
+            local rc=0
+            resolve_download_base || rc=$?
+            if [[ "${rc}" -eq 2 ]]; then
+                error "No published release found for ${VERSION}"
+            elif [[ "${rc}" -ne 0 ]]; then
+                error "Failed to resolve release ${VERSION}"
             fi
+            rc=0
+            download_verified_release "${asset}" "${DOWNLOAD_BASE}" || rc=$?
             if [[ "${rc}" -eq 0 ]]; then
                 install_binary_file "${TEMP_DIR}/${asset}"
                 info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (prebuilt ${asset})"
@@ -715,7 +736,24 @@ main() {
                 "$(uname -s)" "$(uname -m)" "${REPO_URL}"
             printf '[DRY-RUN] Would install rust-docs-mcp to %s/rust-docs-mcp\n' "${INSTALL_DIR}"
         else
+            if ! command_exists curl; then
+                error "curl is required to verify release metadata"
+            fi
             TEMP_DIR="$(mktemp -d)"
+            local rc=0
+            resolve_download_base || rc=$?
+            if [[ "${rc}" -eq 2 ]]; then
+                error "No published release found for ${VERSION}"
+            elif [[ "${rc}" -ne 0 ]]; then
+                error "Failed to resolve release ${VERSION}"
+            fi
+            rc=0
+            fetch_url "${DOWNLOAD_BASE}/SHA256SUMS.txt" "${TEMP_DIR}/SHA256SUMS.txt" || rc=$?
+            if [[ "${rc}" -eq 2 ]]; then
+                error "Release ${RESOLVED_TAG:-${VERSION}} not found (HTTP 404 for ${DOWNLOAD_BASE}/SHA256SUMS.txt)"
+            elif [[ "${rc}" -ne 0 ]]; then
+                error "Failed to verify release ${RESOLVED_TAG:-${VERSION}}"
+            fi
             fallback_cargo_install
         fi
     fi
