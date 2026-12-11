@@ -7,13 +7,13 @@ use crate::doctor::{self, SystemProbe};
 use crate::mcp::{self, McpError, McpServer};
 use clap::{Parser, Subcommand};
 use reqwest::StatusCode;
-use semver::Version;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest, ContentBlock,
     RequestId, ServerJsonRpcMessage, ServerResult,
 };
 use rmcp::service::serve_directly;
 use rmcp::transport::OneshotTransport;
+use semver::Version;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
@@ -143,7 +143,9 @@ pub enum CliError {
         path: PathBuf,
     },
     /// Target path is a symlink or inside a package-managed directory.
-    #[error("refusing to overwrite `{path}` ({reason}); upgrade via your package manager or pass a non-symlink --target")]
+    #[error(
+        "refusing to overwrite `{path}` ({reason}); upgrade via your package manager or pass a non-symlink --target"
+    )]
     PackageManagedTarget {
         /// Refused target path.
         path: PathBuf,
@@ -450,10 +452,7 @@ pub fn ensure_updatable_target(target: &Path) -> Result<(), CliError> {
     {
         return Err(CliError::PackageManagedTarget {
             path: target.to_path_buf(),
-            reason: format!(
-                "resolves to package-managed path `{}`",
-                canonical.display()
-            ),
+            reason: format!("resolves to package-managed path `{}`", canonical.display()),
         });
     }
     Ok(())
@@ -480,9 +479,8 @@ pub fn validate_release_tag(tag: &str) -> Result<(), CliError> {
         None => (rest, None),
     };
     let mut parts = core.split('.');
-    let valid_part = |p: Option<&str>| {
-        p.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-    };
+    let valid_part =
+        |p: Option<&str>| p.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
     if !(valid_part(parts.next())
         && valid_part(parts.next())
         && valid_part(parts.next())

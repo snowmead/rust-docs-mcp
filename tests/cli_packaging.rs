@@ -632,7 +632,11 @@ fn install_sh_checksum_lookup_avoids_interval_regex() {
             .arg(asset)
             .output()
             .unwrap();
-        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
 
@@ -655,7 +659,11 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
     let payload = b"#!/bin/sh\necho rust-docs-mcp-fixture\n";
     let sum = sha256_hex(payload);
     fs::write(release_dir.join(asset), payload).unwrap();
-    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    fs::write(
+        release_dir.join("SHA256SUMS.txt"),
+        format!("{sum}  {asset}\n"),
+    )
+    .unwrap();
     let release_url = format!("file://{}", release_dir.display());
 
     // 1. No prior rust-docs entries: leave settings untouched and print suggested list.
@@ -670,9 +678,16 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
         .args(["--release-url", &release_url])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("Suggested Claude Code permissions.allow"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("Suggested Claude Code permissions.allow"),
+        "stdout:\n{stdout}"
+    );
     assert_eq!(fs::read_to_string(&no_prior).unwrap(), no_prior_raw);
 
     // 2. Single old entry maps to single new entry; never adds remove_crate or unrelated tools.
@@ -690,7 +705,11 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
         .args(["--release-url", &release_url])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let updated: Value = serde_json::from_str(&fs::read_to_string(&single).unwrap()).unwrap();
     assert_eq!(
         updated["permissions"]["allow"],
@@ -718,7 +737,11 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
         .args(["--release-url", &release_url])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let updated: Value = serde_json::from_str(&fs::read_to_string(&no_remove).unwrap()).unwrap();
     let allow: Vec<&str> = updated["permissions"]["allow"]
         .as_array()
@@ -789,7 +812,11 @@ fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
     let payload = b"#!/bin/sh\necho rust-docs-mcp-fixture\n";
     let sum = sha256_hex(payload);
     fs::write(release_dir.join(asset), payload).unwrap();
-    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    fs::write(
+        release_dir.join("SHA256SUMS.txt"),
+        format!("{sum}  {asset}\n"),
+    )
+    .unwrap();
     let release_url = format!("file://{}", release_dir.display());
 
     let no_py_path = path_without_bins(tmp.path(), &["python3", "claude", "gh"]);
@@ -806,8 +833,7 @@ fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
 
         let real_settings = real_dir.join("settings.json");
         let link_settings = link_dir.join("settings.json");
-        let orig_content =
-            "{\n  \"note\": \"café 🦀\",\n  \"permissions\": {\n    \"allow\": [\"Read\", \"mcp__rust-docs__get_item_docs\"]\n  }\n}\n";
+        let orig_content = "{\n  \"note\": \"café 🦀\",\n  \"permissions\": {\n    \"allow\": [\"Read\", \"mcp__rust-docs__get_item_docs\"]\n  }\n}\n";
         fs::write(&real_settings, orig_content).unwrap();
         fs::set_permissions(&real_settings, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&real_settings, &link_settings).unwrap();
@@ -859,7 +885,10 @@ fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
             "[{label}] backup content mismatch"
         );
         let bak_mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(bak_mode, 0o600, "[{label}] backup mode 0600 must be preserved");
+        assert_eq!(
+            bak_mode, 0o600,
+            "[{label}] backup mode 0600 must be preserved"
+        );
 
         // Read-only target is skipped cleanly and prints suggested/migrated entries.
         let ro_dir = case_dir.join("readonly");
@@ -907,7 +936,11 @@ fn install_sh_warns_on_invalid_json_or_jsonc_and_probes_python3() {
     let payload = b"#!/bin/sh\necho rust-docs-mcp-fixture\n";
     let sum = sha256_hex(payload);
     fs::write(release_dir.join(asset), payload).unwrap();
-    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    fs::write(
+        release_dir.join("SHA256SUMS.txt"),
+        format!("{sum}  {asset}\n"),
+    )
+    .unwrap();
     let release_url = format!("file://{}", release_dir.display());
 
     // Failing python3 stub (like macOS Xcode CLT stub) must fall back to jq.
@@ -947,7 +980,10 @@ fn install_sh_warns_on_invalid_json_or_jsonc_and_probes_python3() {
                 String::from_utf8_lossy(&out.stderr)
             );
             let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(stderr.contains("[WARN]"), "[{branch}/{name}] stderr: {stderr}");
+            assert!(
+                stderr.contains("[WARN]"),
+                "[{branch}/{name}] stderr: {stderr}"
+            );
             assert_eq!(fs::read_to_string(&settings).unwrap(), *content);
         }
     }
@@ -970,7 +1006,11 @@ fn install_sh_warns_on_invalid_json_or_jsonc_and_probes_python3() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let parsed: Value = serde_json::from_str(&fs::read_to_string(&valid).unwrap()).unwrap();
     assert_eq!(
         parsed["permissions"]["allow"],
@@ -1008,10 +1048,20 @@ fn install_sh_jq_dry_run_prints_only_diff_never_whole_file() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("- mcp__rust-docs__structure"), "stdout:\n{stdout}");
-    assert!(stdout.contains("+ mcp__rust-docs__crate_overview"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("- mcp__rust-docs__structure"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("+ mcp__rust-docs__crate_overview"),
+        "stdout:\n{stdout}"
+    );
     assert!(
         !stdout.contains(secret) && !stdout.contains("ANTHROPIC_API_KEY"),
         "jq --dry-run must never print unrelated settings content:\n{stdout}"
@@ -1029,7 +1079,11 @@ fn install_sh_jq_leaves_empty_settings_file_untouched() {
     let payload = b"#!/bin/sh\necho rust-docs-mcp-fixture\n";
     let sum = sha256_hex(payload);
     fs::write(release_dir.join(asset), payload).unwrap();
-    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    fs::write(
+        release_dir.join("SHA256SUMS.txt"),
+        format!("{sum}  {asset}\n"),
+    )
+    .unwrap();
     let release_url = format!("file://{}", release_dir.display());
 
     let no_py_path = path_without_bins(tmp.path(), &["python3", "claude", "gh"]);
@@ -1094,7 +1148,11 @@ fn install_sh_uses_mktemp_for_staging_and_cleans_up_on_failure() {
     let payload = b"#!/bin/sh\necho ok\n";
     let sum = sha256_hex(payload);
     fs::write(release_dir.join(asset), payload).unwrap();
-    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    fs::write(
+        release_dir.join("SHA256SUMS.txt"),
+        format!("{sum}  {asset}\n"),
+    )
+    .unwrap();
 
     let out = Command::new("bash")
         .arg(install_sh_path())
@@ -1110,7 +1168,10 @@ fn install_sh_uses_mktemp_for_staging_and_cleans_up_on_failure() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(!out.status.success(), "install should fail when chmod fails");
+    assert!(
+        !out.status.success(),
+        "install should fail when chmod fails"
+    );
 
     let leftover: Vec<_> = fs::read_dir(&install_dir)
         .unwrap()
@@ -1138,7 +1199,11 @@ fn install_sh_resolves_relative_install_dir_to_absolute_path() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8(out.stdout).unwrap();
     let expected = canonical_tmp.join("rel-bin/rust-docs-mcp");
     assert!(
@@ -1151,7 +1216,10 @@ fn install_sh_resolves_relative_install_dir_to_absolute_path() {
 #[test]
 fn version_tag_validation_accepts_semver_tags_and_rejects_invalid_strings() {
     for valid in ["v0.1.0", "v1.2.3", "v10.20.30-rc.1", "v1.0.0-alpha-1.2"] {
-        assert!(cli::validate_release_tag(valid).is_ok(), "{valid} should be valid");
+        assert!(
+            cli::validate_release_tag(valid).is_ok(),
+            "{valid} should be valid"
+        );
     }
     for invalid in [
         "",
@@ -1459,7 +1527,9 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
 
     let reqs = server.requests();
     assert_eq!(
-        reqs.iter().filter(|r| r.as_str() == "/releases/latest").count(),
+        reqs.iter()
+            .filter(|r| r.as_str() == "/releases/latest")
+            .count(),
         1
     );
     assert!(reqs.contains(&"/releases/download/v2.0.0/SHA256SUMS.txt".to_owned()));
@@ -1505,7 +1575,11 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
     );
     let err_server = LocalHttpServer::start(err_routes);
 
-    for (path, label) in [("/missing", "404"), ("/err500", "500"), ("/trunc", "truncated")] {
+    for (path, label) in [
+        ("/missing", "404"),
+        ("/err500", "500"),
+        ("/trunc", "truncated"),
+    ] {
         let url = format!("{}{path}", err_server.base_url);
         let target = tmp.path().join(format!("err-{label}"));
         let res = cli::run_update_with_options(
@@ -1522,7 +1596,10 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
         )
         .await;
         assert!(res.is_err(), "CLI update should fail on {label}");
-        assert!(!target.exists(), "CLI target must not be written on {label}");
+        assert!(
+            !target.exists(),
+            "CLI target must not be written on {label}"
+        );
 
         #[cfg(unix)]
         if label != "404" {
@@ -1851,7 +1928,11 @@ fn install_sh_reads_claude_registration_prompt_from_dev_tty_when_piped() {
     let payload = b"#!/bin/sh\necho ok\n";
     let sum = sha256_hex(payload);
     fs::write(release_dir.join(asset), payload).unwrap();
-    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    fs::write(
+        release_dir.join("SHA256SUMS.txt"),
+        format!("{sum}  {asset}\n"),
+    )
+    .unwrap();
 
     let fake_claude = stub_bin.join("claude");
     fs::write(
@@ -2118,13 +2199,7 @@ async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_
     ] {
         let err = cli::ensure_updatable_target(Path::new(managed)).unwrap_err();
         assert!(
-            matches!(
-                err,
-                CliError::PackageManagedTarget {
-                    path: _,
-                    reason: _
-                }
-            ),
+            matches!(err, CliError::PackageManagedTarget { path: _, reason: _ }),
             "expected PackageManagedTarget for {managed}, got {err:?}"
         );
     }
@@ -2141,13 +2216,7 @@ async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_
 
         let err = cli::install_verified_binary(&sums, asset, payload, &link_bin).unwrap_err();
         assert!(
-            matches!(
-                err,
-                CliError::PackageManagedTarget {
-                    path: _,
-                    reason: _
-                }
-            ),
+            matches!(err, CliError::PackageManagedTarget { path: _, reason: _ }),
             "expected PackageManagedTarget for symlink, got {err:?}"
         );
         assert!(
@@ -2164,7 +2233,10 @@ async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_
         fs::set_permissions(&mode_target, fs::Permissions::from_mode(0o700)).unwrap();
         cli::install_verified_binary(&sums, asset, payload, &mode_target).unwrap();
         let mode = fs::metadata(&mode_target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "update must preserve original binary permissions");
+        assert_eq!(
+            mode, 0o700,
+            "update must preserve original binary permissions"
+        );
     }
 
     // 4. Slow/stalled connection is bounded by read/total timeouts.
@@ -2216,8 +2288,14 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
     let sums_body = format!("{sum}  {asset}\n").into_bytes();
 
     let mut routes = HashMap::new();
-    routes.insert("/direct/SHA256SUMS.txt".to_owned(), MockHttpResponse::Ok(sums_body));
-    routes.insert(format!("/direct/{asset}"), MockHttpResponse::Ok(payload.clone()));
+    routes.insert(
+        "/direct/SHA256SUMS.txt".to_owned(),
+        MockHttpResponse::Ok(sums_body),
+    );
+    routes.insert(
+        format!("/direct/{asset}"),
+        MockHttpResponse::Ok(payload.clone()),
+    );
     let server = LocalHttpServer::start(routes);
     let direct_url = format!("{}/direct", server.base_url);
 
@@ -2297,7 +2375,13 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
     .await
     .unwrap_err();
     assert!(
-        matches!(err, CliError::AttestationFailed { asset: _, detail: _ }),
+        matches!(
+            err,
+            CliError::AttestationFailed {
+                asset: _,
+                detail: _
+            }
+        ),
         "expected AttestationFailed, got {err:?}"
     );
     assert_eq!(fs::read(&cli_fail).unwrap(), b"keep-old");
@@ -2346,7 +2430,11 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
@@ -2366,7 +2454,10 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(!out.status.success(), "failing gh attestation must refuse install");
+    assert!(
+        !out.status.success(),
+        "failing gh attestation must refuse install"
+    );
     assert!(!sh_fail_dir.join("rust-docs-mcp").exists());
 
     let sh_fallback_dir = tmp.path().join("sh-fallback");
@@ -2382,13 +2473,20 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         String::from_utf8(out.stdout)
             .unwrap()
             .contains("gh not installed; verified SHA-256 checksum only")
     );
-    assert_eq!(fs::read(sh_fallback_dir.join("rust-docs-mcp")).unwrap(), payload);
+    assert_eq!(
+        fs::read(sh_fallback_dir.join("rust-docs-mcp")).unwrap(),
+        payload
+    );
 }
 
 #[test]
@@ -2463,7 +2561,11 @@ fn install_sh_falls_back_to_cargo_when_installed_binary_fails_version_check() {
     let broken_payload = b"#!/bin/sh\nexit 127\n";
     let sum = sha256_hex(broken_payload);
     fs::write(release_dir.join(asset), broken_payload).unwrap();
-    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    fs::write(
+        release_dir.join("SHA256SUMS.txt"),
+        format!("{sum}  {asset}\n"),
+    )
+    .unwrap();
 
     let fake_cargo = stub_bin.join("cargo");
     fs::write(
@@ -2510,7 +2612,10 @@ fn install_sh_falls_back_to_cargo_when_installed_binary_fails_version_check() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(cargo_log.exists(), "cargo fallback should have been invoked");
+    assert!(
+        cargo_log.exists(),
+        "cargo fallback should have been invoked"
+    );
     let installed = fs::read_to_string(install_dir.join("rust-docs-mcp")).unwrap();
     assert!(installed.contains("cargo-fallback-ok"));
 }
@@ -2569,9 +2674,7 @@ fn release_matrix_assets_match_cli_and_installer() {
             let fake_uname = shim.join("uname");
             fs::write(
                 &fake_uname,
-                format!(
-                    "#!/bin/sh\ncase \"$1\" in -s) echo '{os}' ;; -m) echo '{arch}' ;; esac\n"
-                ),
+                format!("#!/bin/sh\ncase \"$1\" in -s) echo '{os}' ;; -m) echo '{arch}' ;; esac\n"),
             )
             .unwrap();
             fs::set_permissions(&fake_uname, fs::Permissions::from_mode(0o755)).unwrap();
