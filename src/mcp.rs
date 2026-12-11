@@ -404,7 +404,7 @@ impl McpServer {
             crate::cache::validate_member_name(m)?;
         }
         let explicit = source.map(cache_tools::parse_source_param).transpose()?;
-        let (version, krate) = match explicit {
+        let (name, version, krate) = match explicit {
             Some(
                 ref src @ (Source::Git {
                     url: _,
@@ -424,7 +424,7 @@ impl McpServer {
                             "cached docs not found for `{name}` in requested source; call `cache_crate` first"
                         ))
                     })?;
-                (ver, krate)
+                (name, ver, krate)
             }
             Some(Source::Registry {
                 name: reg_name,
@@ -440,7 +440,7 @@ impl McpServer {
                             .map_err(ToolError::from)
                     })
                     .await?;
-                (ver, krate)
+                (reg_name, ver, krate)
             }
             None => {
                 let spec: VersionSpec = raw_version.map_or(Ok(VersionSpec::Latest), str::parse)?;
@@ -454,7 +454,7 @@ impl McpServer {
                             .map_err(ToolError::from)
                     })
                     .await?;
-                (ver, krate)
+                (name, ver, krate)
             }
         };
         Ok(LoadedCrate {

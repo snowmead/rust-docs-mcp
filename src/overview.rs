@@ -127,7 +127,7 @@ pub async fn crate_overview_structured(
         .transpose()
         .map_err(err)?;
 
-    let (slot, member, ver, is_registry) = match explicit {
+    let (name, slot, member, ver, is_registry) = match explicit {
         Some(
             ref src @ (Source::Git {
                 url: _,
@@ -139,7 +139,7 @@ pub async fn crate_overview_structured(
             let (slot, member, ver) =
                 sources::resolve_cached_source(cache, src, &name, params.member.as_deref())
                     .map_err(err)?;
-            (slot, member, ver, false)
+            (name, slot, member, ver, false)
         }
         Some(Source::Registry {
             name: reg_name,
@@ -154,7 +154,8 @@ pub async fn crate_overview_structured(
                 })
                 .await
                 .map_err(err)?;
-            (CacheSlot::registry(reg_name, ver.clone()), None, ver, true)
+            let slot = CacheSlot::registry(reg_name.clone(), ver.clone());
+            (reg_name, slot, None, ver, true)
         }
         None => {
             let spec: VersionSpec = params
@@ -171,12 +172,8 @@ pub async fn crate_overview_structured(
                 })
                 .await
                 .map_err(err)?;
-            (
-                CacheSlot::registry(name.clone(), ver.clone()),
-                None,
-                ver,
-                true,
-            )
+            let slot = CacheSlot::registry(name.clone(), ver.clone());
+            (name, slot, None, ver, true)
         }
     };
 

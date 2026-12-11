@@ -3,11 +3,15 @@
 //! MCP stdio registration.
 
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
+use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion, ItemPath};
+use rust_docs_mcp::mcp::{GetItemParams, McpServer};
 use rust_docs_mcp::overview::{
-    CrateOverviewParams, OverviewSection, crate_overview, render_structure,
+    CrateOverviewParams, OverviewSection, crate_overview, crate_overview_structured,
+    render_structure,
 };
+use rust_docs_mcp::query::IncludeSection;
 use rust_docs_mcp::rustdoc;
 use serde_json::{Value, json};
 use std::fs;
@@ -611,5 +615,75 @@ async fn live_docs_rs_crate_overview_clap() {
     assert!(
         elapsed_ms < 50.0,
         "warm clap structure took {elapsed_ms:.2} ms"
+    );
+}
+
+#[tokio::test]
+async fn explicit_registry_source_uses_source_crate_for_load_and_labels() {
+    let dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let source = DocsRsClient::new().unwrap();
+
+    let name: CrateName = "semver".parse().unwrap();
+    let ver = CrateVersion::new(semver::Version::new(1, 0, 28));
+    write_atomic(&cache.crate_json_path(&name, &ver), SEMVER_V61).unwrap();
+    let slot_dir = cache
+        .crate_json_path(&name, &ver)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    write_atomic(
+        &slot_dir.join("metadata.json"),
+        br#"{"features":"- `std`","deps":"*None.*","tree":null}"#,
+    )
+    .unwrap();
+
+    let reg_source = SourceParam::Registry {
+        crate_name: "semver".to_owned(),
+        version: Some("1.0.28".to_owned()),
+    };
+
+    let (md, data) = crate_overview_structured(
+        &cache,
+        &source,
+        CrateOverviewParams {
+            crate_name: "other_crate".to_owned(),
+            version: None,
+            sections: Some(vec![OverviewSection::Structure, OverviewSection::Features]),
+            max_depth: Some(1),
+            focus: None,
+            source: Some(reg_source.clone()),
+            member: None,
+        },
+    )
+    .await
+    .expect("explicit registry source should load semver, not other_crate");
+    assert!(md.starts_with("# semver 1.0.28\n"), "got:\n{md}");
+    assert_eq!(data.crate_name, "semver");
+    assert_eq!(data.version, "1.0.28");
+    assert!(md.contains("pub struct Version"), "got:\n{md}");
+    assert!(md.contains("- `std`"), "got:\n{md}");
+
+    let server = McpServer::new(cache, source);
+    let item_md = server
+        .lookup_item(GetItemParams {
+            crate_name: "other_crate".to_owned(),
+            version: None,
+            path: Some("Version".to_owned()),
+            items: None,
+            include: Some(vec![IncludeSection::Signature]),
+            context_lines: None,
+            source: Some(reg_source),
+            member: None,
+        })
+        .await
+        .expect("lookup_item should resolve explicit registry crate");
+    assert!(
+        item_md.contains("semver 1.0.28") && item_md.contains("semver::Version"),
+        "expected semver label, got:\n{item_md}"
+    );
+    assert!(
+        !item_md.contains("other_crate"),
+        "output leaked outer crate name:\n{item_md}"
     );
 }
