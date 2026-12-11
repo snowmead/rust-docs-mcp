@@ -4,12 +4,13 @@
 
 mod common;
 
+use common::fixtures::get_item_params;
 use common::stdio::{read_json_line, send_json};
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion, ItemPath};
-use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+use rust_docs_mcp::mcp::McpServer;
 use rust_docs_mcp::overview::{
     CrateOverviewParams, OverviewSection, crate_overview, render_structure,
 };
@@ -672,20 +673,11 @@ async fn explicit_registry_source_uses_source_crate_for_load_and_labels() {
     assert!(md.contains("- `std`"), "got:\n{md}");
 
     let server = McpServer::new(cache, source);
+    let mut p = get_item_params("other_crate", "Version");
+    p.include = Some(vec![IncludeSection::Signature]);
+    p.source = Some(reg_source);
     let item_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "other_crate".to_owned(),
-            version: None,
-            path: Some("Version".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Signature]),
-            context_lines: None,
-            source: Some(reg_source),
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
+        .lookup_item(p)
         .await
         .expect("lookup_item should resolve explicit registry crate");
     assert!(

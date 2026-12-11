@@ -1,12 +1,15 @@
 //! Offline tests for `search_items`, warm search latency, batch/ID `get_item`,
 //! and safe cached/registry source reading.
 
+mod common;
+
+use common::fixtures::{SEMVER_V61, get_item_params};
 use rmcp::handler::server::wrapper::Parameters;
 use rust_docs_mcp::cache::{CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion};
-use rust_docs_mcp::mcp::{GetItemParams, MAX_BATCH_ITEMS, McpServer, ToolError};
+use rust_docs_mcp::mcp::{MAX_BATCH_ITEMS, McpServer, ToolError};
 use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector_all};
 use rust_docs_mcp::rustdoc::{self, Span};
 use rust_docs_mcp::search::{
@@ -17,8 +20,6 @@ use rust_docs_mcp::source::{self, SourceReadError};
 use std::fs;
 use std::sync::Arc;
 use tempfile::TempDir;
-
-const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
 
 fn semver_crate() -> (Arc<rustdoc::Crate>, CrateName, CrateVersion) {
     let krate = Arc::new(rustdoc::parse_bytes(SEMVER_V61).unwrap());
@@ -507,22 +508,11 @@ async fn get_item_source_inclusion_and_target_validation() {
     fs::write(&src_file, lines.join("\n")).unwrap();
 
     let server = McpServer::new(cache, DocsRsClient::new().unwrap());
-    let md = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Signature, IncludeSection::Source]),
-            context_lines: Some(2),
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("semver", "75");
+    p.version = Some("1.0.28".to_owned());
+    p.include = Some(vec![IncludeSection::Signature, IncludeSection::Source]);
+    p.context_lines = Some(2);
+    let md = server.lookup_item(p).await.unwrap();
     assert!(md.contains("pub struct Version"), "got:\n{md}");
     assert!(
         md.contains("## Source (`src/lib.rs:158-164`)"),
@@ -533,103 +523,49 @@ async fn get_item_source_inclusion_and_target_validation() {
     assert!(md.contains("166 | // line 166"), "got:\n{md}");
 
     // Specifying both `path` and `items`, or neither, fails cleanly.
-    let both_err = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: Some("semver::Version".to_owned()),
-            items: Some(vec!["semver::Op".to_owned()]),
-            include: None,
-            context_lines: None,
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap_err();
+    let mut p = get_item_params("semver", "semver::Version");
+    p.version = Some("1.0.28".to_owned());
+    p.items = Some(vec!["semver::Op".to_owned()]);
+    let both_err = server.lookup_item(p).await.unwrap_err();
     assert!(matches!(both_err, ToolError::Query(_)));
 
-    let empty_err = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: None,
-            items: Some(Vec::new()),
-            include: None,
-            context_lines: None,
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap_err();
+    let mut p = get_item_params("semver", "");
+    p.version = Some("1.0.28".to_owned());
+    p.path = None;
+    p.items = Some(Vec::new());
+    let empty_err = server.lookup_item(p).await.unwrap_err();
     assert!(matches!(empty_err, ToolError::Query(_)));
 
     // Malformed entry inside a batch fails only that entry instead of aborting the batch.
-    let partial = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: None,
-            items: Some(vec![
-                "semver::Version".to_owned(),
-                "a::::b".to_owned(),
-                "semver::Op".to_owned(),
-            ]),
-            include: Some(vec![IncludeSection::Signature]),
-            context_lines: None,
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("semver", "");
+    p.version = Some("1.0.28".to_owned());
+    p.path = None;
+    p.items = Some(vec![
+        "semver::Version".to_owned(),
+        "a::::b".to_owned(),
+        "semver::Op".to_owned(),
+    ]);
+    p.include = Some(vec![IncludeSection::Signature]);
+    let partial = server.lookup_item(p).await.unwrap();
     assert!(partial.contains("pub struct Version"), "got:\n{partial}");
     assert!(partial.contains("# a::::b\n\n*Error:"), "got:\n{partial}");
     assert!(partial.contains("pub enum Op"), "got:\n{partial}");
 
     // Batch size cap rejects requests exceeding MAX_BATCH_ITEMS.
-    let too_many = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: None,
-            items: Some(vec!["semver::Version".to_owned(); MAX_BATCH_ITEMS + 1]),
-            include: Some(vec![IncludeSection::Signature]),
-            context_lines: None,
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap_err();
+    let mut p = get_item_params("semver", "");
+    p.version = Some("1.0.28".to_owned());
+    p.path = None;
+    p.items = Some(vec!["semver::Version".to_owned(); MAX_BATCH_ITEMS + 1]);
+    p.include = Some(vec![IncludeSection::Signature]);
+    let too_many = server.lookup_item(p).await.unwrap_err();
     assert!(matches!(too_many, ToolError::Query(_)));
 
     // context_lines is capped at MAX_CONTEXT_LINES even if caller requests 10_000.
-    let capped_src = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: Some("1.0.28".to_owned()),
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Source]),
-            context_lines: Some(10_000),
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("semver", "75");
+    p.version = Some("1.0.28".to_owned());
+    p.include = Some(vec![IncludeSection::Source]);
+    p.context_lines = Some(10_000);
+    let capped_src = server.lookup_item(p).await.unwrap();
     // Span starts at line 158; MAX_CONTEXT_LINES=50 caps start at line 108, not line 1.
     assert!(
         capped_src.contains("108 | // line 108"),
@@ -742,53 +678,31 @@ async fn get_item_include_source_uses_git_and_path_slot_roots() {
 
     let server = McpServer::new(cache, DocsRsClient::new().unwrap());
 
-    let path_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: None,
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Source]),
-            context_lines: Some(0),
-            source: Some(SourceParam::Path {
-                path: canon_local.display().to_string(),
-                crate_name: None,
-            }),
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("semver", "75");
+    p.include = Some(vec![IncludeSection::Source]);
+    p.context_lines = Some(0);
+    p.source = Some(SourceParam::Path {
+        path: canon_local.display().to_string(),
+        crate_name: None,
+    });
+    let path_md = server.lookup_item(p).await.unwrap();
     assert!(path_md.contains("PATH_SOURCE_MARKER"), "got:\n{path_md}");
     assert!(
         !path_md.contains("WRONG_REGISTRY_SOURCE"),
         "got:\n{path_md}"
     );
 
-    let git_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "semver".to_owned(),
-            version: None,
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Source]),
-            context_lines: Some(0),
-            source: Some(SourceParam::Git {
-                url: git_url.to_owned(),
-                branch: None,
-                tag: None,
-                rev: Some("abcdef012345".to_owned()),
-                crate_name: None,
-            }),
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("semver", "75");
+    p.include = Some(vec![IncludeSection::Source]);
+    p.context_lines = Some(0);
+    p.source = Some(SourceParam::Git {
+        url: git_url.to_owned(),
+        branch: None,
+        tag: None,
+        rev: Some("abcdef012345".to_owned()),
+        crate_name: None,
+    });
+    let git_md = server.lookup_item(p).await.unwrap();
     assert!(git_md.contains("GIT_SOURCE_MARKER"), "got:\n{git_md}");
     assert!(!git_md.contains("WRONG_REGISTRY_SOURCE"), "got:\n{git_md}");
 }
@@ -872,22 +786,11 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
     let docs_rs = DocsRsClient::with_base_urls(base.clone(), base.clone(), base).unwrap();
     let server = McpServer::new(cache, docs_rs);
 
-    let md = server
-        .lookup_item(GetItemParams {
-            crate_name: "docs-rs-src-demo".to_owned(),
-            version: Some("0.1.0".to_owned()),
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Signature, IncludeSection::Source]),
-            context_lines: Some(0),
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("docs-rs-src-demo", "75");
+    p.version = Some("0.1.0".to_owned());
+    p.include = Some(vec![IncludeSection::Signature, IncludeSection::Source]);
+    p.context_lines = Some(0);
+    let md = server.lookup_item(p).await.unwrap();
     assert!(
         md.contains("FETCHED_CRATE_ARCHIVE"),
         "expected get_item to download and extract missing .crate source, got:\n{md}"
@@ -898,22 +801,11 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
     let cache2 = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
     let name2: CrateName = "docs-rs-src-offline".parse().unwrap();
     write_atomic(&cache2.crate_json_path(&name2, &version), &json_bytes).unwrap();
-    let offline_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "docs-rs-src-offline".to_owned(),
-            version: Some("0.1.0".to_owned()),
-            path: Some("75".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Signature, IncludeSection::Source]),
-            context_lines: Some(0),
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut p = get_item_params("docs-rs-src-offline", "75");
+    p.version = Some("0.1.0".to_owned());
+    p.include = Some(vec![IncludeSection::Signature, IncludeSection::Source]);
+    p.context_lines = Some(0);
+    let offline_md = server.lookup_item(p).await.unwrap();
     assert!(
         offline_md.contains("cache_crate"),
         "expected actionable hint on offline source failure, got:\n{offline_md}"

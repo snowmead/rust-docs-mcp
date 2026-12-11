@@ -3,11 +3,11 @@
 
 mod common;
 
-use common::fixtures::seed_semver;
+use common::fixtures::{get_item_params, seed_semver};
 use common::stdio::{read_json_line, send_json};
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache};
 use rust_docs_mcp::docs_rs::{DocsRsClient, SourceError};
-use rust_docs_mcp::mcp::{GetItemParams, McpServer, ToolError};
+use rust_docs_mcp::mcp::{McpServer, ToolError};
 use rust_docs_mcp::query::IncludeSection;
 use rust_docs_mcp::surface::TOOL_SPECS;
 use serde_json::json;
@@ -354,19 +354,7 @@ async fn live_docs_rs_get_item_serde_deserialize() {
     );
 
     let md = server
-        .lookup_item(GetItemParams {
-            crate_name: "serde".to_owned(),
-            version: None,
-            path: Some("serde::de::Deserialize".to_owned()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
+        .lookup_item(get_item_params("serde", "serde::de::Deserialize"))
         .await
         .unwrap();
 
@@ -375,22 +363,10 @@ async fn live_docs_rs_get_item_serde_deserialize() {
     assert!(md.contains("fn deserialize"));
 
     // Pre-2025-05-23 release should return a clear DocsRsUnavailable error.
-    let err = server
-        .lookup_item(GetItemParams {
-            crate_name: "serde".to_owned(),
-            version: Some("1.0.200".to_owned()),
-            path: Some("serde::de::Deserialize".to_owned()),
-            items: None,
-            include: Some(vec![IncludeSection::Signature]),
-            context_lines: None,
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap_err();
+    let mut old_params = get_item_params("serde", "serde::de::Deserialize");
+    old_params.version = Some("1.0.200".to_owned());
+    old_params.include = Some(vec![IncludeSection::Signature]);
+    let err = server.lookup_item(old_params).await.unwrap_err();
     assert!(matches!(
         err,
         ToolError::Source(SourceError::DocsRsUnavailable {

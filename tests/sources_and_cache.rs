@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::fixtures::get_item_params;
 use common::stdio::{read_json_line, send_json};
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -974,7 +975,7 @@ fn git_workspace_selects_member_by_relative_path() {
 #[cfg(unix)]
 #[tokio::test]
 async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
-    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::mcp::McpServer;
 
     let repo_dir = TempDir::new().unwrap();
     let cache_dir = TempDir::new().unwrap();
@@ -1082,53 +1083,27 @@ async fn git_read_tool_picks_newest_branch_commit_and_matches_full_sha() {
     );
 
     // Reading by branch `main` MUST resolve the newest commit (commit 2).
-    let branch_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "git-ref-demo".into(),
-            version: None,
-            path: Some("git_ref_demo::second_commit_fn".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: Some(SourceParam::Git {
-                url: url.clone(),
-                branch: Some("main".into()),
-                tag: None,
-                rev: None,
-                crate_name: None,
-            }),
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut branch_p = get_item_params("git-ref-demo", "git_ref_demo::second_commit_fn");
+    branch_p.source = Some(SourceParam::Git {
+        url: url.clone(),
+        branch: Some("main".into()),
+        tag: None,
+        rev: None,
+        crate_name: None,
+    });
+    let branch_md = server.lookup_item(branch_p).await.unwrap();
     assert!(branch_md.contains("second_commit_fn"), "got:\n{branch_md}");
 
     // Reading by full 40-char SHA of commit 1 MUST match `r.starts_with(c)`.
-    let rev_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "git-ref-demo".into(),
-            version: None,
-            path: Some("git_ref_demo::first_commit_fn".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: Some(SourceParam::Git {
-                url,
-                branch: None,
-                tag: None,
-                rev: Some(sha1),
-                crate_name: None,
-            }),
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut rev_p = get_item_params("git-ref-demo", "git_ref_demo::first_commit_fn");
+    rev_p.source = Some(SourceParam::Git {
+        url,
+        branch: None,
+        tag: None,
+        rev: Some(sha1),
+        crate_name: None,
+    });
+    let rev_md = server.lookup_item(rev_p).await.unwrap();
     assert!(rev_md.contains("first_commit_fn"), "got:\n{rev_md}");
 }
 
@@ -1208,7 +1183,7 @@ fn build_script_does_not_receive_git_token_env_vars() {
 #[tokio::test]
 async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
     use rust_docs_mcp::cache::write_atomic;
-    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::mcp::McpServer;
 
     let cache_dir = TempDir::new().unwrap();
     let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
@@ -1365,25 +1340,12 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
         DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
         DocsRsClient::new().unwrap(),
     );
-    let md_a = server
-        .lookup_item(GetItemParams {
-            crate_name: "same-crate".into(),
-            version: None,
-            path: Some("same_crate::only_in_a".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: Some(SourceParam::Path {
-                path: dir_a.to_string_lossy().into_owned(),
-                crate_name: None,
-            }),
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap();
+    let mut p_a = get_item_params("same-crate", "same_crate::only_in_a");
+    p_a.source = Some(SourceParam::Path {
+        path: dir_a.to_string_lossy().into_owned(),
+        crate_name: None,
+    });
+    let md_a = server.lookup_item(p_a).await.unwrap();
     assert!(md_a.contains("only_in_a"));
 
     // Editing the Path crate triggers an automatic rebuild!
@@ -1404,7 +1366,7 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
 #[tokio::test]
 async fn member_validation_rejects_traversal_and_absolute_paths() {
     use rust_docs_mcp::cache::{CacheError, CacheSlot};
-    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::mcp::McpServer;
     use rust_docs_mcp::overview::{CrateOverviewParams, crate_overview};
 
     let src_dir = TempDir::new().unwrap();
@@ -1445,25 +1407,13 @@ async fn member_validation_rejects_traversal_and_absolute_paths() {
             "expected InvalidPathSegment for `{bad_member}`, got: {slot_err}"
         );
 
-        let item_err = server
-            .lookup_item(GetItemParams {
-                crate_name: "member-check".into(),
-                version: None,
-                path: Some("default_handler".into()),
-                items: None,
-                include: None,
-                context_lines: None,
-                source: Some(SourceParam::Path {
-                    path: src_dir.path().to_string_lossy().into_owned(),
-                    crate_name: None,
-                }),
-                member: Some(bad_member.into()),
-                features: None,
-                no_default_features: None,
-                all_features: None,
-            })
-            .await
-            .unwrap_err();
+        let mut item_p = get_item_params("member-check", "default_handler");
+        item_p.source = Some(SourceParam::Path {
+            path: src_dir.path().to_string_lossy().into_owned(),
+            crate_name: None,
+        });
+        item_p.member = Some(bad_member.into());
+        let item_err = server.lookup_item(item_p).await.unwrap_err();
         assert!(
             item_err
                 .to_string()
@@ -2604,7 +2554,7 @@ async fn path_build_does_not_mark_concurrent_source_edit_as_fresh_but_absorbs_ca
 #[tokio::test]
 async fn read_tools_read_feature_variant_builds() {
     use rmcp::handler::server::wrapper::Parameters;
-    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::mcp::McpServer;
     use rust_docs_mcp::overview::{CrateOverviewParams, OverviewSection, crate_overview};
     use rust_docs_mcp::search::SearchItemsParams;
 
@@ -2681,43 +2631,20 @@ async fn read_tools_read_feature_variant_builds() {
     let server = McpServer::new(cache, docs_rs);
 
     // 2. With two variants cached and no default docs.json, omitting features returns a clear error.
-    let ambig_err = server
-        .lookup_item(GetItemParams {
-            crate_name: "feat-read".into(),
-            version: None,
-            path: Some("axum_handler".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: Some(path_param.clone()),
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
-        .await
-        .unwrap_err()
-        .to_string();
+    let mut p = get_item_params("feat-read", "axum_handler");
+    p.source = Some(path_param.clone());
+    let ambig_err = server.lookup_item(p).await.unwrap_err().to_string();
     assert!(
         ambig_err.contains("multiple feature variants"),
         "expected ambiguity error, got: {ambig_err}"
     );
 
     // 3. Explicit `features` selects the exact variant across get_item, search_items, and crate_overview.
+    let mut p = get_item_params("feat-read", "axum_handler");
+    p.source = Some(path_param.clone());
+    p.features = Some(vec!["axum".into()]);
     let axum_md = server
-        .lookup_item(GetItemParams {
-            crate_name: "feat-read".into(),
-            version: None,
-            path: Some("axum_handler".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: Some(path_param.clone()),
-            member: None,
-            features: Some(vec!["axum".into()]),
-            no_default_features: None,
-            all_features: None,
-        })
+        .lookup_item(p)
         .await
         .expect("get_item with features=[axum] should succeed");
     assert!(axum_md.contains("axum_handler"), "got:\n{axum_md}");
@@ -2775,19 +2702,7 @@ async fn read_tools_read_feature_variant_builds() {
     );
 
     let reg_item = server
-        .lookup_item(GetItemParams {
-            crate_name: "reg-feat".into(),
-            version: None,
-            path: Some("axum_handler".into()),
-            items: None,
-            include: None,
-            context_lines: None,
-            source: None,
-            member: None,
-            features: None,
-            no_default_features: None,
-            all_features: None,
-        })
+        .lookup_item(get_item_params("reg-feat", "axum_handler"))
         .await
         .expect("registry get_item should read sole cached feature variant offline");
     assert!(reg_item.contains("axum_handler"), "got:\n{reg_item}");
