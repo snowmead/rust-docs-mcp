@@ -9,19 +9,16 @@ use crate::mcp;
 use crate::query;
 use crate::rustdoc::{Crate, Item, ItemId, ItemKind, Lenient, Visibility};
 use crate::sources::{self, CrateMetadata as SourceCrateMeta};
-use reqwest::StatusCode;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
-use tokio::sync::OnceCell;
-
-static HTTP_CLIENT: OnceCell<reqwest::Client> = OnceCell::const_new();
 
 /// Sections that [`crate_overview`] can include in its Markdown output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -179,6 +176,7 @@ pub async fn crate_overview(
             &target.name,
             &target.version,
             want_tree,
+            || async { source.index_body(&target.name).await.map_err(err) },
         )
         .await?;
         if sections.contains(&OverviewSection::Features) {
@@ -524,27 +522,18 @@ impl<'a> StructureCtx<'a> {
     }
 }
 
-const SPARSE_INDEX_BASE_URL: &str = "https://index.crates.io";
-
-async fn load_metadata(
+async fn load_metadata<F, Fut>(
     cache: &DocsCache,
     slot: &CacheSlot,
     name: &CrateName,
     version: &CrateVersion,
     want_tree: bool,
-) -> Result<CrateMetadata, String> {
-    load_metadata_with_index_base(cache, slot, name, version, want_tree, SPARSE_INDEX_BASE_URL)
-        .await
-}
-
-async fn load_metadata_with_index_base(
-    cache: &DocsCache,
-    slot: &CacheSlot,
-    name: &CrateName,
-    version: &CrateVersion,
-    want_tree: bool,
-    index_base_url: &str,
-) -> Result<CrateMetadata, String> {
+    fetch_index: F,
+) -> Result<CrateMetadata, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<String, String>>,
+{
     let is_registry = matches!(
         slot,
         CacheSlot::Registry {
@@ -566,29 +555,7 @@ async fn load_metadata_with_index_base(
         ));
     }
 
-    let client = HTTP_CLIENT
-        .get_or_try_init(|| async {
-            reqwest::Client::builder()
-                .user_agent(concat!(
-                    env!("CARGO_PKG_NAME"),
-                    "/",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(60))
-                .build()
-        })
-        .await
-        .map_err(err)?;
-    let url = format!("{index_base_url}/{}", name.sparse_index_path());
-    let resp = client.get(&url).send().await.map_err(err)?;
-    let body = match resp.status() {
-        StatusCode::NOT_FOUND => return Err(format!("crate `{name}` was not found on crates.io")),
-        s if s.is_success() => {
-            String::from_utf8_lossy(&resp.bytes().await.map_err(err)?).into_owned()
-        }
-        s => return Err(format!("HTTP request to `{url}` returned status {s}")),
-    };
+    let body = fetch_index().await?;
     let mut meta = parse_sparse_index_metadata(&body, name, version)?;
     meta.local_metadata = local_state;
     let bytes = serde_json::to_vec(&meta).map_err(err)?;
@@ -1040,24 +1007,8 @@ app 0.1.0
     #[tokio::test]
     async fn registry_slot_with_unresolvable_offline_deps_falls_back_to_sparse_index() {
         use crate::cache::DEFAULT_LRU_CAPACITY;
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let body = r#"{"name":"demo","vers":"1.0.0","deps":[{"name":"serde","req":"^1.0","features":[],"optional":false,"default_features":true,"target":null,"kind":"normal"}],"features":{"default":["std"],"std":[]}}"#;
-        let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut req = [0u8; 1024];
-                let _ = stream.read(&mut req);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-            }
-        });
 
         let cache_dir = tempfile::TempDir::new().unwrap();
         let fake_reg = tempfile::TempDir::new().unwrap();
@@ -1085,10 +1036,11 @@ app 0.1.0
         });
         fs::write(slot_dir.join("source.json"), src_meta.to_string()).unwrap();
 
-        let base = format!("http://{addr}");
-        let meta = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
-            .await
-            .expect("registry slot with source.json must fall back to sparse index");
+        let meta = load_metadata(&cache, &slot, &name, &ver, false, || async {
+            Ok(body.to_owned())
+        })
+        .await
+        .expect("registry slot with source.json must fall back to sparse index");
         assert!(
             meta.features.contains("- `default`: std"),
             "got: {}",
@@ -1111,37 +1063,24 @@ app 0.1.0
         .unwrap();
         fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
 
-        let meta2 = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
-            .await
-            .expect("unresolvable extracted registry source must fall back to sparse index");
+        let meta2 = load_metadata(&cache, &slot, &name, &ver, false, || async {
+            Ok(body.to_owned())
+        })
+        .await
+        .expect("unresolvable extracted registry source must fall back to sparse index");
         assert!(meta2.features.contains("- `default`: std"));
         assert!(meta2.deps.contains("- `serde` `^1.0`"));
         assert!(
             !slot_dir.join("source/Cargo.lock").exists(),
             "must never write Cargo.lock into cached source tree"
         );
-        server.join().unwrap();
     }
 
     #[tokio::test]
     async fn registry_slot_caches_sparse_index_fallback_after_failed_local_metadata() {
         use crate::cache::DEFAULT_LRU_CAPACITY;
-        use std::io::{Read as _, Write as _};
-        use std::net::TcpListener;
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let body = r#"{"name":"demo","vers":"1.0.0","deps":[{"name":"serde","req":"^1.0","features":[],"optional":false,"default_features":true,"target":null,"kind":"normal"}],"features":{"default":["std"],"std":[]}}"#;
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(resp.as_bytes()).unwrap();
-        });
 
         let cache_dir = tempfile::TempDir::new().unwrap();
         let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
@@ -1157,17 +1096,19 @@ app 0.1.0
         .unwrap();
         fs::write(slot_dir.join("source/src/lib.rs"), "").unwrap();
 
-        let base = format!("http://{addr}");
-        let first = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
-            .await
-            .expect("first call falls back to sparse index");
+        let first = load_metadata(&cache, &slot, &name, &ver, false, || async {
+            Ok(body.to_owned())
+        })
+        .await
+        .expect("first call falls back to sparse index");
         assert!(first.features.contains("- `default`: std"));
-        server.join().unwrap();
 
         // Second call must hit cached metadata.json without re-running cargo metadata or fetching.
-        let second = load_metadata_with_index_base(&cache, &slot, &name, &ver, false, &base)
-            .await
-            .expect("second call must reuse cached fallback metadata without network");
+        let second = load_metadata(&cache, &slot, &name, &ver, false, || async {
+            Err("unexpected sparse index fetch on warm cache".to_owned())
+        })
+        .await
+        .expect("second call must reuse cached fallback metadata without network");
         assert_eq!(second.features, first.features);
         assert_eq!(second.deps, first.deps);
     }

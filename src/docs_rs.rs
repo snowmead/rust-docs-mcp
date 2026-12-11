@@ -137,6 +137,19 @@ impl DocsRsClient {
         &self.client
     }
 
+    /// Fetches the raw crates.io sparse-index body for `name`.
+    pub(crate) async fn index_body(&self, name: &CrateName) -> Result<String, SourceError> {
+        let url = format!("{}/{}", self.index_base, name.sparse_index_path());
+        let bytes = self
+            .get_bytes(url, MAX_INDEX_BYTES, |status| {
+                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
+                    crate_name: name.clone(),
+                })
+            })
+            .await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
     ///
     /// # Errors
@@ -147,15 +160,7 @@ impl DocsRsClient {
         name: &CrateName,
         spec: &VersionSpec,
     ) -> Result<CrateVersion, SourceError> {
-        let url = format!("{}/{}", self.index_base, name.sparse_index_path());
-        let bytes = self
-            .get_bytes(url, MAX_INDEX_BYTES, |status| {
-                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
-                    crate_name: name.clone(),
-                })
-            })
-            .await?;
-        let body = String::from_utf8_lossy(&bytes);
+        let body = self.index_body(name).await?;
         resolve_from_index_lines(&body, spec, name)
     }
 
@@ -169,15 +174,7 @@ impl DocsRsClient {
         name: &CrateName,
         version: &CrateVersion,
     ) -> Result<String, SourceError> {
-        let url = format!("{}/{}", self.index_base, name.sparse_index_path());
-        let bytes = self
-            .get_bytes(url, MAX_INDEX_BYTES, |status| {
-                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
-                    crate_name: name.clone(),
-                })
-            })
-            .await?;
-        let body = String::from_utf8_lossy(&bytes);
+        let body = self.index_body(name).await?;
         parse_checksum_from_index(&body, name, version)
     }
 
