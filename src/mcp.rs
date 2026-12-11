@@ -11,7 +11,9 @@ use crate::rustdoc::Crate;
 use crate::search::{
     self, DEFAULT_SEARCH_LIMIT, SearchCache, SearchError, SearchItemsParams, SearchQuery,
 };
-use crate::source::{self, DEFAULT_CONTEXT_LINES, SourceReadError};
+use crate::source::{
+    self, DEFAULT_CONTEXT_LINES, MAX_CONTEXT_LINES, SourceReadError, SourceReader,
+};
 use crate::sources::{self, Source, SourceLoadError};
 use crate::surface;
 use rmcp::ErrorData;
@@ -31,6 +33,9 @@ use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_ro
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Maximum number of item targets accepted in a single batch `get_item` call.
+pub const MAX_BATCH_ITEMS: usize = 25;
 
 /// Errors returned while running the MCP stdio server.
 #[derive(Debug, Error)]
@@ -83,11 +88,11 @@ pub struct GetItemParams {
     pub version: Option<String>,
     /// Rust item path (for example `"serde::de::Deserialize"`) or item ID (`"75"` / `"#75"`). Mutually exclusive with `items`.
     pub path: Option<String>,
-    /// Batch of Rust item paths or item IDs to look up in one call. Mutually exclusive with `path`.
+    /// Batch of Rust item paths or item IDs to look up in one call (max: `25`). Mutually exclusive with `path`.
     pub items: Option<Vec<String>>,
     /// Sections to include (`"signature"`, `"docs"`, `"methods"`, `"source"`). Defaults to `["signature", "docs", "methods"]`.
     pub include: Option<Vec<IncludeSection>>,
-    /// Extra context lines before and after the item when `"source"` is included (default: `3`).
+    /// Extra context lines before and after the item when `"source"` is included (default: `3`, max: `50`).
     pub context_lines: Option<usize>,
     /// Optional explicit source (`registry`, `git`, or `path`) to address cached Git or Path entries.
     #[serde(default)]
@@ -283,6 +288,12 @@ impl McpServer {
     ) -> Result<RenderedItems, ToolError> {
         let raw_targets = match (params.path, params.items) {
             (Some(single), None) => vec![single],
+            (None, Some(batch)) if batch.len() > MAX_BATCH_ITEMS => {
+                return Err(QueryError::InvalidTarget {
+                    reason: "batch `items` exceeds maximum of 25 items per call",
+                }
+                .into());
+            }
             (None, Some(batch)) if !batch.is_empty() => batch,
             (Some(_), Some(_)) => {
                 return Err(QueryError::InvalidTarget {
@@ -297,10 +308,18 @@ impl McpServer {
                 .into());
             }
         };
-        let selectors: Vec<ItemSelector> = raw_targets
+        let is_batch = raw_targets.len() > 1;
+        let mut parsed_targets: Vec<Result<ItemSelector, DomainError>> = raw_targets
             .iter()
-            .map(|raw| raw.parse())
-            .collect::<Result<_, _>>()?;
+            .map(|raw| raw.parse::<ItemSelector>())
+            .collect();
+        if !is_batch && parsed_targets[0].is_err() {
+            return Err(parsed_targets.remove(0).unwrap_err().into());
+        }
+        let needs_id_paths = parsed_targets
+            .iter()
+            .any(|res| matches!(res, Ok(ItemSelector::Id(_))));
+
         let loaded = self
             .load_crate(
                 &params.crate_name,
@@ -310,25 +329,7 @@ impl McpServer {
             )
             .await?;
 
-        let default_sections = IncludeSection::default_set();
-        let sections = params.include.as_deref().unwrap_or(&default_sections);
-        let want_source = sections.contains(&IncludeSection::Source);
-        let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
-        let ctx_lines = params.context_lines.unwrap_or(DEFAULT_CONTEXT_LINES);
-        let source_root = want_source
-            .then(|| {
-                let cached = self
-                    .cache
-                    .crate_json_path(&loaded.name, &loaded.version)
-                    .with_file_name("source");
-                source::find_source_root(&cached, None, &loaded.name, &loaded.version)
-            })
-            .flatten();
-
-        let search_index = if selectors
-            .iter()
-            .any(|selector| matches!(selector, ItemSelector::Id(_)))
-        {
+        let search_index = if needs_id_paths {
             Some(
                 self.search
                     .get_or_build_async(Arc::clone(&loaded.krate), loaded.name.clone())
@@ -337,79 +338,28 @@ impl McpServer {
         } else {
             None
         };
-        let id_paths = search_index.as_deref().map(search::SearchIndex::id_paths);
 
-        let is_batch = selectors.len() > 1;
-        let mut blocks = Vec::with_capacity(selectors.len());
-        let mut canonical_paths = Vec::with_capacity(selectors.len());
-        let mut first_err: Option<ToolError> = None;
-        let mut any_ok = false;
+        let sections = params
+            .include
+            .unwrap_or_else(|| IncludeSection::default_set().to_vec());
+        let ctx_lines = params
+            .context_lines
+            .unwrap_or(DEFAULT_CONTEXT_LINES)
+            .min(MAX_CONTEXT_LINES);
+        let cache_root = self.cache.root().to_path_buf();
 
-        for selector in &selectors {
-            let res: Result<Vec<(String, String)>, ToolError> = query::resolve_selector_all(
-                &loaded.krate,
-                &loaded.name,
-                &loaded.version,
-                selector,
-                id_paths,
+        tokio::task::spawn_blocking(move || {
+            render_targets_blocking(
+                loaded,
+                search_index.as_deref(),
+                &cache_root,
+                raw_targets,
+                parsed_targets,
+                &sections,
+                ctx_lines,
             )
-            .map_err(ToolError::from)
-            .and_then(|resolved_items| {
-                let mut rendered = Vec::with_capacity(resolved_items.len());
-                for resolved in resolved_items {
-                    let mut md = query::render_item(
-                        &loaded.krate,
-                        &loaded.name,
-                        &loaded.version,
-                        &resolved,
-                        sections,
-                    );
-                    if want_source {
-                        match source::read_item_source(
-                            source_root.as_deref(),
-                            resolved.item.span.as_ref(),
-                            &loaded.name,
-                            &loaded.version,
-                            ctx_lines,
-                        ) {
-                            Ok(src) => md.push_str(&format!("\n\n{src}")),
-                            Err(err) if source_only => return Err(err.into()),
-                            Err(err) => md
-                                .push_str(&format!("\n\n## Source\n\n*Source unavailable: {err}*")),
-                        }
-                    }
-                    rendered.push((resolved.path, md));
-                }
-                Ok(rendered)
-            });
-            match res {
-                Ok(items) => {
-                    any_ok = true;
-                    for (path, md) in items {
-                        if !canonical_paths.contains(&path) {
-                            canonical_paths.push(path);
-                        }
-                        blocks.push(md);
-                    }
-                }
-                Err(err) if !is_batch => return Err(err),
-                Err(err) => {
-                    blocks.push(format!("# {selector}\n\n*Error: {err}*"));
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        if !any_ok && let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(RenderedItems {
-            crate_name: loaded.name,
-            version: loaded.version,
-            canonical_paths,
-            markdown: blocks.join("\n\n---\n\n"),
         })
+        .await?
     }
 
     async fn load_crate(
@@ -483,6 +433,98 @@ impl McpServer {
             krate,
         })
     }
+}
+
+fn render_targets_blocking(
+    loaded: LoadedCrate,
+    search_index: Option<&search::SearchIndex>,
+    cache_root: &std::path::Path,
+    raw_targets: Vec<String>,
+    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
+    sections: &[IncludeSection],
+    ctx_lines: usize,
+) -> Result<RenderedItems, ToolError> {
+    let want_source = sections.contains(&IncludeSection::Source);
+    let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
+    let mut reader = want_source.then(|| {
+        let roots = source::candidate_source_roots(cache_root, &loaded.name, &loaded.version);
+        SourceReader::new(roots, loaded.name.clone(), loaded.version.clone())
+    });
+    let id_paths = search_index.map(search::SearchIndex::id_paths);
+
+    let is_batch = raw_targets.len() > 1;
+    let mut blocks = Vec::with_capacity(raw_targets.len());
+    let mut canonical_paths = Vec::with_capacity(raw_targets.len());
+    let mut first_err: Option<ToolError> = None;
+    let mut any_ok = false;
+
+    for (raw, parsed) in raw_targets.into_iter().zip(parsed_targets) {
+        let (label, res): (String, Result<Vec<(String, String)>, ToolError>) = match parsed {
+            Err(err) => (raw, Err(err.into())),
+            Ok(selector) => {
+                let label = selector.to_string();
+                let rendered = query::resolve_selector_all(
+                    &loaded.krate,
+                    &loaded.name,
+                    &loaded.version,
+                    &selector,
+                    id_paths,
+                )
+                .map_err(ToolError::from)
+                .and_then(|resolved_items| {
+                    let mut out = Vec::with_capacity(resolved_items.len());
+                    for resolved in resolved_items {
+                        let mut md = query::render_item(
+                            &loaded.krate,
+                            &loaded.name,
+                            &loaded.version,
+                            &resolved,
+                            sections,
+                        );
+                        if let Some(source_reader) = reader.as_mut() {
+                            match source_reader.read_span(resolved.item.span.as_ref(), ctx_lines) {
+                                Ok(src) => md.push_str(&format!("\n\n{src}")),
+                                Err(err) if source_only => return Err(err.into()),
+                                Err(err) => md.push_str(&format!(
+                                    "\n\n## Source\n\n*Source unavailable: {err}*"
+                                )),
+                            }
+                        }
+                        out.push((resolved.path, md));
+                    }
+                    Ok(out)
+                });
+                (label, rendered)
+            }
+        };
+        match res {
+            Ok(items) => {
+                any_ok = true;
+                for (path, md) in items {
+                    if !canonical_paths.contains(&path) {
+                        canonical_paths.push(path);
+                    }
+                    blocks.push(md);
+                }
+            }
+            Err(err) if !is_batch => return Err(err),
+            Err(err) => {
+                blocks.push(format!("# {label}\n\n*Error: {err}*"));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if !any_ok && let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(RenderedItems {
+        crate_name: loaded.name,
+        version: loaded.version,
+        canonical_paths,
+        markdown: blocks.join("\n\n---\n\n"),
+    })
 }
 
 #[tool_handler(router = self.tool_router)]

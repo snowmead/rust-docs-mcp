@@ -5,7 +5,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::docs_rs::DocsRsClient;
 use rust_docs_mcp::domain::{CrateName, CrateVersion};
-use rust_docs_mcp::mcp::{GetItemParams, McpServer, ToolError};
+use rust_docs_mcp::mcp::{GetItemParams, MAX_BATCH_ITEMS, McpServer, ToolError};
 use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector, resolve_selector_all};
 use rust_docs_mcp::rustdoc::{self, Span};
 use rust_docs_mcp::search::{
@@ -557,6 +557,68 @@ async fn get_item_source_inclusion_and_target_validation() {
         .await
         .unwrap_err();
     assert!(matches!(empty_err, ToolError::Query(_)));
+
+    // Malformed entry inside a batch fails only that entry instead of aborting the batch.
+    let partial = server
+        .lookup_item(GetItemParams {
+            crate_name: "semver".to_owned(),
+            version: Some("1.0.28".to_owned()),
+            path: None,
+            items: Some(vec![
+                "semver::Version".to_owned(),
+                "a::::b".to_owned(),
+                "semver::Op".to_owned(),
+            ]),
+            include: Some(vec![IncludeSection::Signature]),
+            context_lines: None,
+            source: None,
+            member: None,
+        })
+        .await
+        .unwrap();
+    assert!(partial.contains("pub struct Version"), "got:\n{partial}");
+    assert!(partial.contains("# a::::b\n\n*Error:"), "got:\n{partial}");
+    assert!(partial.contains("pub enum Op"), "got:\n{partial}");
+
+    // Batch size cap rejects requests exceeding MAX_BATCH_ITEMS.
+    let too_many = server
+        .lookup_item(GetItemParams {
+            crate_name: "semver".to_owned(),
+            version: Some("1.0.28".to_owned()),
+            path: None,
+            items: Some(vec!["semver::Version".to_owned(); MAX_BATCH_ITEMS + 1]),
+            include: Some(vec![IncludeSection::Signature]),
+            context_lines: None,
+            source: None,
+            member: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(too_many, ToolError::Query(_)));
+
+    // context_lines is capped at MAX_CONTEXT_LINES even if caller requests 10_000.
+    let capped_src = server
+        .lookup_item(GetItemParams {
+            crate_name: "semver".to_owned(),
+            version: Some("1.0.28".to_owned()),
+            path: Some("75".to_owned()),
+            items: None,
+            include: Some(vec![IncludeSection::Source]),
+            context_lines: Some(10_000),
+            source: None,
+            member: None,
+        })
+        .await
+        .unwrap();
+    // Span starts at line 158; MAX_CONTEXT_LINES=50 caps start at line 108, not line 1.
+    assert!(
+        capped_src.contains("108 | // line 108"),
+        "got:\n{capped_src}"
+    );
+    assert!(
+        !capped_src.contains("100 | // line 100"),
+        "got:\n{capped_src}"
+    );
 }
 
 #[tokio::test]
