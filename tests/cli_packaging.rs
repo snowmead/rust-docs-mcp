@@ -1219,11 +1219,15 @@ async fn release_downloads_refuse_http_urls_by_default() {
     let tmp = TempDir::new().unwrap();
     let target = tmp.path().join("rust-docs-mcp");
 
-    let err = cli::run_update_with_transport(
-        None,
-        Some("http://127.0.0.1:1/releases"),
+    let err = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some("http://127.0.0.1:1/releases"),
+            force: false,
+            current_version: env!("CARGO_PKG_VERSION"),
+            transport: cli::TransportSecurity::HttpsOnly,
+        },
         &target,
-        cli::TransportSecurity::HttpsOnly,
     )
     .await
     .unwrap_err();
@@ -1432,16 +1436,26 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
 
     let tmp = TempDir::new().unwrap();
     let cli_target = tmp.path().join("cli-bin");
-    let (got_asset, got_sha) = cli::run_update_with_transport(
-        None,
-        Some(&releases_url),
+    let outcome = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&releases_url),
+            force: false,
+            current_version: env!("CARGO_PKG_VERSION"),
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+        },
         &cli_target,
-        cli::TransportSecurity::AllowInsecureHttpForTests,
     )
     .await
     .unwrap();
-    assert_eq!(got_asset, asset);
-    assert_eq!(got_sha, sum);
+    assert_eq!(
+        outcome,
+        cli::UpdateOutcome::Updated {
+            asset,
+            sha256: sum.clone(),
+            tag: Some("v2.0.0".to_owned()),
+        }
+    );
     assert_eq!(fs::read(&cli_target).unwrap(), payload);
 
     let reqs = server.requests();
@@ -1497,11 +1511,15 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
     for (path, label) in [("/missing", "404"), ("/err500", "500"), ("/trunc", "truncated")] {
         let url = format!("{}{path}", err_server.base_url);
         let target = tmp.path().join(format!("err-{label}"));
-        let res = cli::run_update_with_transport(
-            None,
-            Some(&url),
+        let res = cli::run_update_with_options(
+            &cli::UpdateOptions {
+                version: None,
+                release_url: Some(&url),
+                force: false,
+                current_version: env!("CARGO_PKG_VERSION"),
+                transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            },
             &target,
-            cli::TransportSecurity::AllowInsecureHttpForTests,
         )
         .await;
         assert!(res.is_err(), "CLI update should fail on {label}");
@@ -1525,4 +1543,130 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
             assert!(!sh_dir.join("rust-docs-mcp").exists());
         }
     }
+}
+
+#[tokio::test]
+async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force() {
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let payload = b"#!/bin/sh\necho old-bin\n".to_vec();
+    let sum = sha256_hex(&payload);
+    let sums_body = format!("{sum}  {asset}\n").into_bytes();
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/same/releases/latest".to_owned(),
+        MockHttpResponse::Redirect("/same/releases/tag/v1.5.0".to_owned()),
+    );
+    routes.insert(
+        "/older/releases/latest".to_owned(),
+        MockHttpResponse::Redirect("/older/releases/tag/v1.4.0".to_owned()),
+    );
+    routes.insert(
+        "/older/releases/download/v1.4.0/SHA256SUMS.txt".to_owned(),
+        MockHttpResponse::Ok(sums_body),
+    );
+    routes.insert(
+        format!("/older/releases/download/v1.4.0/{asset}"),
+        MockHttpResponse::Ok(payload.clone()),
+    );
+    let server = LocalHttpServer::start(routes);
+
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("rust-docs-mcp");
+    fs::write(&target, b"existing-1.5.0").unwrap();
+
+    // 1. Same version is a no-op (never fetches checksums or binary, target untouched).
+    let same_url = format!("{}/same/releases", server.base_url);
+    let outcome = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&same_url),
+            force: false,
+            current_version: "1.5.0",
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+        },
+        &target,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        cli::UpdateOutcome::AlreadyUpToDate {
+            version: "1.5.0".to_owned()
+        }
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"existing-1.5.0");
+
+    // 2. Older version is refused when neither --force nor explicit --version is given.
+    let older_url = format!("{}/older/releases", server.base_url);
+    let err = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&older_url),
+            force: false,
+            current_version: "1.5.0",
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+        },
+        &target,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CliError::DowngradeRefused {
+                current: _,
+                target: _
+            }
+        ),
+        "expected DowngradeRefused, got {err:?}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"existing-1.5.0");
+
+    // 3. Explicit --version allows installing an older tag.
+    let explicit = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: Some("v1.4.0"),
+            release_url: Some(&older_url),
+            force: false,
+            current_version: "1.5.0",
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+        },
+        &target,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        explicit,
+        cli::UpdateOutcome::Updated {
+            asset,
+            sha256: sum.clone(),
+            tag: Some("v1.4.0".to_owned()),
+        }
+    );
+    assert_eq!(fs::read(&target).unwrap(), payload);
+
+    // 4. --force also allows downgrading from /latest.
+    fs::write(&target, b"existing-1.5.0").unwrap();
+    let forced = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&older_url),
+            force: true,
+            current_version: "1.5.0",
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+        },
+        &target,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        forced,
+        cli::UpdateOutcome::Updated {
+            asset,
+            sha256: sum,
+            tag: Some("v1.4.0".to_owned()),
+        }
+    );
+    assert_eq!(fs::read(&target).unwrap(), payload);
 }

@@ -44,6 +44,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          crate_version="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          expected_tag="v${crate_version}"
+          if [[ "${GITHUB_REF_NAME}" != "${expected_tag}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version (${expected_tag})" >&2
+            exit 1
+          fi
+
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

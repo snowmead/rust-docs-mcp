@@ -7,6 +7,7 @@ use crate::doctor::{self, SystemProbe};
 use crate::mcp::{self, McpError, McpServer};
 use clap::{Parser, Subcommand};
 use reqwest::StatusCode;
+use semver::Version;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest, ContentBlock,
     RequestId, ServerJsonRpcMessage, ServerResult,
@@ -103,6 +104,16 @@ pub enum CliError {
         /// Request URL whose redirect lacked a tag.
         url: String,
     },
+    /// Latest release is older than the installed version and `--force` was not passed.
+    #[error(
+        "refusing to downgrade from {current} to {target}; pass --force or --version to downgrade"
+    )]
+    DowngradeRefused {
+        /// Currently installed version.
+        current: String,
+        /// Target release version.
+        target: String,
+    },
     /// Filesystem I/O failure while replacing the binary.
     #[error("I/O error at `{path}`: {source}")]
     Io {
@@ -154,6 +165,9 @@ pub enum Command {
         /// Specific release tag to install (defaults to latest).
         #[arg(long)]
         version: Option<String>,
+        /// Allow downgrading or reinstalling the current version.
+        #[arg(long)]
+        force: bool,
         /// Target binary path to replace (defaults to the running executable).
         #[arg(long)]
         target: Option<PathBuf>,
@@ -204,6 +218,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         }
         Command::Update {
             version,
+            force,
             target,
             release_url,
         } => {
@@ -211,14 +226,29 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Some(p) => p,
                 None => std::env::current_exe().map_err(io_err(Path::new("current_exe")))?,
             };
-            let (asset, sha) = run_update_with_transport(
-                version.as_deref(),
-                release_url.as_deref(),
+            match run_update_with_options(
+                &UpdateOptions {
+                    version: version.as_deref(),
+                    release_url: release_url.as_deref(),
+                    force,
+                    current_version: env!("CARGO_PKG_VERSION"),
+                    transport: TransportSecurity::HttpsOnly,
+                },
                 &path,
-                TransportSecurity::HttpsOnly,
             )
-            .await?;
-            println!("Updated {} ({asset}, sha256 {sha})", path.display());
+            .await?
+            {
+                UpdateOutcome::AlreadyUpToDate { version } => {
+                    println!("rust-docs-mcp {version} is already up to date");
+                }
+                UpdateOutcome::Updated {
+                    asset,
+                    sha256,
+                    tag: _,
+                } => {
+                    println!("Updated {} ({asset}, sha256 {sha256})", path.display());
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -368,22 +398,55 @@ pub enum TransportSecurity {
     AllowInsecureHttpForTests,
 }
 
+/// Options controlling [`run_update_with_options`].
+#[derive(Debug, Clone)]
+pub struct UpdateOptions<'a> {
+    /// Specific release tag to install (`None` resolves latest).
+    pub version: Option<&'a str>,
+    /// Override the release download base URL.
+    pub release_url: Option<&'a str>,
+    /// Allow downgrades and reinstalling the current version.
+    pub force: bool,
+    /// Installed crate version to compare against.
+    pub current_version: &'a str,
+    /// Transport security policy.
+    pub transport: TransportSecurity,
+}
+
+/// Outcome of [`run_update_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    /// Target release matches the installed version; no download or write occurred.
+    AlreadyUpToDate {
+        /// Installed version string.
+        version: String,
+    },
+    /// Downloaded, verified, and replaced the target binary.
+    Updated {
+        /// Release asset filename.
+        asset: &'static str,
+        /// Verified SHA-256 hex digest.
+        sha256: String,
+        /// Resolved release tag, when known.
+        tag: Option<String>,
+    },
+}
+
 /// Downloads and verifies a release binary and replaces `target`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] if validation, download, verification, or replacement fails.
-pub async fn run_update_with_transport(
-    version: Option<&str>,
-    release_url: Option<&str>,
+/// Returns [`CliError`] if validation, version checks, download, verification,
+/// or replacement fails.
+pub async fn run_update_with_options(
+    options: &UpdateOptions<'_>,
     target: &Path,
-    transport: TransportSecurity,
-) -> Result<(&'static str, String), CliError> {
-    if let Some(tag) = version {
+) -> Result<UpdateOutcome, CliError> {
+    if let Some(tag) = options.version {
         validate_release_tag(tag)?;
     }
-    if transport == TransportSecurity::HttpsOnly
-        && let Some(url) = release_url
+    if options.transport == TransportSecurity::HttpsOnly
+        && let Some(url) = options.release_url
         && !url.starts_with("https://")
     {
         return Err(CliError::InsecureReleaseUrl {
@@ -391,7 +454,7 @@ pub async fn run_update_with_transport(
         });
     }
     let asset = release_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
-    let https_only = transport == TransportSecurity::HttpsOnly;
+    let https_only = options.transport == TransportSecurity::HttpsOnly;
     let no_redirect_client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .https_only(https_only)
@@ -403,12 +466,36 @@ pub async fn run_update_with_transport(
         .https_only(https_only)
         .timeout(UPDATE_TIMEOUT)
         .build()?;
-    let (base, _resolved_tag) =
-        resolve_release_base(&no_redirect_client, release_url, version).await?;
+    let (base, resolved_tag) =
+        resolve_release_base(&no_redirect_client, options.release_url, options.version).await?;
+
+    if let Some(tag) = resolved_tag.as_deref()
+        && let (Ok(current), Ok(target_ver)) = (
+            Version::parse(options.current_version),
+            Version::parse(tag.trim_start_matches('v')),
+        )
+    {
+        if target_ver == current && !options.force {
+            return Ok(UpdateOutcome::AlreadyUpToDate {
+                version: current.to_string(),
+            });
+        }
+        if target_ver < current && !options.force && options.version.is_none() {
+            return Err(CliError::DowngradeRefused {
+                current: current.to_string(),
+                target: target_ver.to_string(),
+            });
+        }
+    }
+
     let sums = fetch_bytes(&client, &format!("{base}/{CHECKSUMS_FILE}")).await?;
     let binary = fetch_bytes(&client, &format!("{base}/{asset}")).await?;
-    let sha = install_verified_binary(&String::from_utf8_lossy(&sums), asset, &binary, target)?;
-    Ok((asset, sha))
+    let sha256 = install_verified_binary(&String::from_utf8_lossy(&sums), asset, &binary, target)?;
+    Ok(UpdateOutcome::Updated {
+        asset,
+        sha256,
+        tag: resolved_tag,
+    })
 }
 
 async fn resolve_release_base(
