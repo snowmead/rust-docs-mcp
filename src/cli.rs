@@ -28,7 +28,20 @@ use tracing_subscriber::EnvFilter;
 const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 const RELEASES_ROOT: &str = "https://github.com/snowmead/rust-docs-mcp/releases";
 const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
+const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const UPDATE_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+const PACKAGE_MANAGED_PREFIXES: &[&str] = &[
+    "/nix/store",
+    "/opt/homebrew",
+    "/usr/local/Cellar",
+    "/home/linuxbrew",
+    "/snap",
+    "/usr/bin",
+    "/usr/sbin",
+    "/bin",
+    "/sbin",
+];
 
 /// Errors returned from top-level CLI execution.
 #[derive(Debug, Error)]
@@ -119,6 +132,14 @@ pub enum CliError {
     TargetExists {
         /// Existing destination path.
         path: PathBuf,
+    },
+    /// Target path is a symlink or inside a package-managed directory.
+    #[error("refusing to overwrite `{path}` ({reason}); upgrade via your package manager or pass a non-symlink --target")]
+    PackageManagedTarget {
+        /// Refused target path.
+        path: PathBuf,
+        /// Explanation for why the target was refused.
+        reason: String,
     },
     /// Filesystem I/O failure while replacing the binary.
     #[error("I/O error at `{path}`: {source}")]
@@ -249,6 +270,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     force,
                     current_version: env!("CARGO_PKG_VERSION"),
                     transport: TransportSecurity::HttpsOnly,
+                    timeouts: UpdateTimeouts::default(),
                 },
                 &path,
             )
@@ -379,9 +401,52 @@ pub fn install_verified_binary(
     binary_bytes: &[u8],
     target: &Path,
 ) -> Result<String, CliError> {
+    ensure_updatable_target(target)?;
     let digest = verify_sha256(checksums_text, asset, binary_bytes)?;
     replace_binary_atomic(target, binary_bytes)?;
     Ok(digest)
+}
+
+/// Checks that `target` is neither a symlink nor under a package-managed prefix.
+///
+/// # Errors
+///
+/// Returns [`CliError::PackageManagedTarget`] if overwriting `target` would
+/// replace a symlink or package-managed binary.
+pub fn ensure_updatable_target(target: &Path) -> Result<(), CliError> {
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        let resolved = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        return Err(CliError::PackageManagedTarget {
+            path: target.to_path_buf(),
+            reason: format!("target is a symlink to `{}`", resolved.display()),
+        });
+    }
+    if is_package_managed_path(target) {
+        return Err(CliError::PackageManagedTarget {
+            path: target.to_path_buf(),
+            reason: "path is under a package-managed directory".to_owned(),
+        });
+    }
+    if let Ok(canonical) = std::fs::canonicalize(target)
+        && is_package_managed_path(&canonical)
+    {
+        return Err(CliError::PackageManagedTarget {
+            path: target.to_path_buf(),
+            reason: format!(
+                "resolves to package-managed path `{}`",
+                canonical.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn is_package_managed_path(path: &Path) -> bool {
+    PACKAGE_MANAGED_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(Path::new(prefix)))
 }
 
 /// Validates a release tag against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`.
@@ -429,6 +494,27 @@ pub enum TransportSecurity {
     AllowInsecureHttpForTests,
 }
 
+/// HTTP timeouts applied to release update downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateTimeouts {
+    /// TCP/TLS connection establishment timeout.
+    pub connect: Duration,
+    /// Idle read timeout between received body chunks.
+    pub read: Duration,
+    /// Total end-to-end request timeout.
+    pub total: Duration,
+}
+
+impl Default for UpdateTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: UPDATE_CONNECT_TIMEOUT,
+            read: UPDATE_READ_TIMEOUT,
+            total: UPDATE_TOTAL_TIMEOUT,
+        }
+    }
+}
+
 /// Options controlling [`run_update_with_options`].
 #[derive(Debug, Clone)]
 pub struct UpdateOptions<'a> {
@@ -442,6 +528,8 @@ pub struct UpdateOptions<'a> {
     pub current_version: &'a str,
     /// Transport security policy.
     pub transport: TransportSecurity,
+    /// Network timeouts for slow or stalled connections.
+    pub timeouts: UpdateTimeouts,
 }
 
 /// Outcome of [`run_update_with_options`].
@@ -476,6 +564,7 @@ pub async fn run_update_with_options(
     if let Some(tag) = options.version {
         validate_release_tag(tag)?;
     }
+    ensure_updatable_target(target)?;
     if options.transport == TransportSecurity::HttpsOnly
         && let Some(url) = options.release_url
         && !url.starts_with("https://")
@@ -490,12 +579,16 @@ pub async fn run_update_with_options(
         .user_agent(USER_AGENT)
         .https_only(https_only)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(UPDATE_TIMEOUT)
+        .connect_timeout(options.timeouts.connect)
+        .read_timeout(options.timeouts.read)
+        .timeout(options.timeouts.total)
         .build()?;
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .https_only(https_only)
-        .timeout(UPDATE_TIMEOUT)
+        .connect_timeout(options.timeouts.connect)
+        .read_timeout(options.timeouts.read)
+        .timeout(options.timeouts.total)
         .build()?;
     let (base, resolved_tag) =
         resolve_release_base(&no_redirect_client, options.release_url, options.version).await?;
@@ -642,8 +735,14 @@ fn replace_binary_atomic(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(io_err(&tmp_path))?;
+        let perms = match std::fs::metadata(target) {
+            Ok(meta) => meta.permissions(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::Permissions::from_mode(0o755)
+            }
+            Err(err) => return Err(io_err(target)(err)),
+        };
+        std::fs::set_permissions(&tmp_path, perms).map_err(io_err(&tmp_path))?;
     }
     #[cfg(windows)]
     let backup = target

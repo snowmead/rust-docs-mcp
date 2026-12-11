@@ -1220,6 +1220,7 @@ async fn release_downloads_refuse_http_urls_by_default() {
             force: false,
             current_version: env!("CARGO_PKG_VERSION"),
             transport: cli::TransportSecurity::HttpsOnly,
+            timeouts: cli::UpdateTimeouts::default(),
         },
         &target,
     )
@@ -1437,6 +1438,7 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
             force: false,
             current_version: env!("CARGO_PKG_VERSION"),
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
         },
         &cli_target,
     )
@@ -1510,6 +1512,7 @@ async fn release_download_resolves_tag_once_and_handles_redirects_and_http_error
                 force: false,
                 current_version: env!("CARGO_PKG_VERSION"),
                 transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+                timeouts: cli::UpdateTimeouts::default(),
             },
             &target,
         )
@@ -1576,6 +1579,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             force: false,
             current_version: "1.5.0",
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
         },
         &target,
     )
@@ -1598,6 +1602,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             force: false,
             current_version: "1.5.0",
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
         },
         &target,
     )
@@ -1623,6 +1628,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             force: false,
             current_version: "1.5.0",
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
         },
         &target,
     )
@@ -1647,6 +1653,7 @@ async fn update_checks_semver_noop_on_same_and_refuses_downgrade_without_force()
             force: true,
             current_version: "1.5.0",
             transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts::default(),
         },
         &target,
     )
@@ -2083,4 +2090,106 @@ fn install_sh_detects_platforms_musl_and_windows_exe_fallback() {
         fs::read(install_dir.join("rust-docs-mcp.exe")).unwrap(),
         b"win-exe-bytes"
     );
+}
+
+#[tokio::test]
+async fn update_refuses_symlinks_and_package_managed_paths_keeps_mode_and_times_out_stalls() {
+    let tmp = TempDir::new().unwrap();
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let payload = b"#!/bin/sh\necho updated\n";
+    let sum = sha256_hex(payload);
+    let sums = format!("{sum}  {asset}\n");
+
+    // 1. Package-managed paths are refused.
+    for managed in [
+        "/nix/store/abc123-rust-docs-mcp/bin/rust-docs-mcp",
+        "/opt/homebrew/Cellar/rust-docs-mcp/1.0.0/bin/rust-docs-mcp",
+        "/usr/bin/rust-docs-mcp",
+    ] {
+        let err = cli::ensure_updatable_target(Path::new(managed)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CliError::PackageManagedTarget {
+                    path: _,
+                    reason: _
+                }
+            ),
+            "expected PackageManagedTarget for {managed}, got {err:?}"
+        );
+    }
+
+    // 2. Symlink target is refused and neither symlink nor real file is modified.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let real_bin = tmp.path().join("real-bin");
+        let link_bin = tmp.path().join("link-bin");
+        fs::write(&real_bin, b"original-real").unwrap();
+        symlink(&real_bin, &link_bin).unwrap();
+
+        let err = cli::install_verified_binary(&sums, asset, payload, &link_bin).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CliError::PackageManagedTarget {
+                    path: _,
+                    reason: _
+                }
+            ),
+            "expected PackageManagedTarget for symlink, got {err:?}"
+        );
+        assert!(
+            fs::symlink_metadata(&link_bin)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&real_bin).unwrap(), b"original-real");
+
+        // 3. Existing file mode (0o700) is preserved across atomic replacement.
+        let mode_target = tmp.path().join("mode-700-bin");
+        fs::write(&mode_target, b"old-700").unwrap();
+        fs::set_permissions(&mode_target, fs::Permissions::from_mode(0o700)).unwrap();
+        cli::install_verified_binary(&sums, asset, payload, &mode_target).unwrap();
+        let mode = fs::metadata(&mode_target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "update must preserve original binary permissions");
+    }
+
+    // 4. Slow/stalled connection is bounded by read/total timeouts.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stall_handle = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            drop(stream);
+        }
+    });
+
+    let stall_target = tmp.path().join("stall-target");
+    let stall_url = format!("http://{addr}/direct");
+    let err = cli::run_update_with_options(
+        &cli::UpdateOptions {
+            version: None,
+            release_url: Some(&stall_url),
+            force: false,
+            current_version: env!("CARGO_PKG_VERSION"),
+            transport: cli::TransportSecurity::AllowInsecureHttpForTests,
+            timeouts: cli::UpdateTimeouts {
+                connect: std::time::Duration::from_millis(200),
+                read: std::time::Duration::from_millis(150),
+                total: std::time::Duration::from_millis(250),
+            },
+        },
+        &stall_target,
+    )
+    .await
+    .unwrap_err();
+    let _ = stall_handle.join();
+    assert!(
+        matches!(err, CliError::Http(_)),
+        "expected HTTP timeout error, got {err:?}"
+    );
+    assert!(!stall_target.exists());
 }
