@@ -745,3 +745,153 @@ fn install_sh_migrates_only_existing_allow_list_entries() {
     assert!(allow.contains(&"mcp__rust-docs__search_items"));
     assert!(allow.contains(&"mcp__rust-docs__cache_crate"));
 }
+
+#[cfg(unix)]
+fn path_without_bins(tmp: &Path, excluded: &[&str]) -> String {
+    use std::os::unix::fs::symlink;
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let mut dirs = Vec::new();
+    for (idx, dir) in std::env::split_paths(&orig_path).enumerate() {
+        let has_excluded = excluded.iter().any(|name| dir.join(name).exists());
+        if !has_excluded {
+            dirs.push(dir);
+            continue;
+        }
+        let filtered = tmp.join(format!("path-filter-{idx}"));
+        fs::create_dir_all(&filtered).unwrap();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if excluded.iter().any(|ex| name == *ex) {
+                    continue;
+                }
+                let _ = symlink(entry.path(), filtered.join(name));
+            }
+        }
+        dirs.push(filtered);
+    }
+    std::env::join_paths(dirs)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let release_dir = tmp.path().join("release");
+    fs::create_dir_all(&release_dir).unwrap();
+    let payload = b"#!/bin/sh\necho rust-docs-mcp-fixture\n";
+    let sum = sha256_hex(payload);
+    fs::write(release_dir.join(asset), payload).unwrap();
+    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    let release_url = format!("file://{}", release_dir.display());
+
+    let no_py_path = path_without_bins(tmp.path(), &["python3"]);
+    let modes: &[(&str, Option<&str>)] = &[("python3", None), ("jq", Some(&no_py_path))];
+
+    for (label, custom_path) in modes {
+        let case_dir = tmp.path().join(label);
+        let install_dir = case_dir.join("bin");
+        let real_dir = case_dir.join("real");
+        let link_dir = case_dir.join("link");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&link_dir).unwrap();
+
+        let real_settings = real_dir.join("settings.json");
+        let link_settings = link_dir.join("settings.json");
+        let orig_content =
+            "{\n  \"note\": \"café 🦀\",\n  \"permissions\": {\n    \"allow\": [\"Read\", \"mcp__rust-docs__get_item_docs\"]\n  }\n}\n";
+        fs::write(&real_settings, orig_content).unwrap();
+        fs::set_permissions(&real_settings, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real_settings, &link_settings).unwrap();
+
+        let mut cmd = Command::new("bash");
+        cmd.arg(install_sh_path())
+            .args(["--install-dir"])
+            .arg(&install_dir)
+            .args(["--claude-settings"])
+            .arg(&link_settings)
+            .args(["--release-url", &release_url])
+            .stdin(Stdio::null());
+        if let Some(p) = custom_path {
+            cmd.env("PATH", p);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "[{label}] install.sh failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Symlink itself is preserved.
+        assert!(
+            fs::symlink_metadata(&link_settings)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "[{label}] symlink was replaced with a regular file"
+        );
+        // Real target was updated, kept 0600 mode, and preserved non-ASCII literally.
+        let updated_raw = fs::read_to_string(&real_settings).unwrap();
+        assert!(
+            updated_raw.contains("café 🦀"),
+            "[{label}] non-ASCII was escaped or lost:\n{updated_raw}"
+        );
+        let updated_json: Value = serde_json::from_str(&updated_raw).unwrap();
+        assert_eq!(
+            updated_json["permissions"]["allow"],
+            json!(["Read", "mcp__rust-docs__get_item"])
+        );
+        let mode = fs::metadata(&real_settings).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "[{label}] mode 0600 must be preserved");
+
+        // Backup exists next to real target with original content and 0600 mode.
+        let bak_path = real_dir.join("settings.json.bak");
+        assert_eq!(
+            fs::read_to_string(&bak_path).unwrap(),
+            orig_content,
+            "[{label}] backup content mismatch"
+        );
+        let bak_mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(bak_mode, 0o600, "[{label}] backup mode 0600 must be preserved");
+
+        // Read-only target is skipped cleanly and prints suggested/migrated entries.
+        let ro_dir = case_dir.join("readonly");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_settings = ro_dir.join("settings.json");
+        fs::write(&ro_settings, orig_content).unwrap();
+        fs::set_permissions(&ro_settings, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let mut ro_cmd = Command::new("bash");
+        ro_cmd
+            .arg(install_sh_path())
+            .args(["--install-dir"])
+            .arg(&install_dir)
+            .args(["--claude-settings"])
+            .arg(&ro_settings)
+            .args(["--release-url", &release_url])
+            .stdin(Stdio::null());
+        if let Some(p) = custom_path {
+            ro_cmd.env("PATH", p);
+        }
+        let ro_out = ro_cmd.output().unwrap();
+        fs::set_permissions(&ro_settings, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            ro_out.status.success(),
+            "[{label}] read-only target should not fail: {}",
+            String::from_utf8_lossy(&ro_out.stderr)
+        );
+        let ro_stdout = String::from_utf8(ro_out.stdout).unwrap();
+        assert!(
+            ro_stdout.contains("mcp__rust-docs__get_item"),
+            "[{label}] should print migrated entry:\n{ro_stdout}"
+        );
+        assert_eq!(fs::read_to_string(&ro_settings).unwrap(), orig_content);
+    }
+}

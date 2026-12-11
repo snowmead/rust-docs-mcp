@@ -214,6 +214,38 @@ fallback_cargo_install() {
     info "Changed: installed rust-docs-mcp to ${INSTALL_DIR}/rust-docs-mcp (via cargo install --git fallback)"
 }
 
+resolve_path() {
+    local target="$1"
+    if command_exists realpath; then
+        realpath "${target}"
+    elif command_exists readlink && readlink -f "${target}" >/dev/null 2>&1; then
+        readlink -f "${target}"
+    else
+        local dir base link
+        while [[ -L "${target}" ]]; do
+            dir="$(cd -P "$(dirname "${target}")" && pwd)"
+            link="$(readlink "${target}")"
+            if [[ "${link}" == /* ]]; then
+                target="${link}"
+            else
+                target="${dir}/${link}"
+            fi
+        done
+        dir="$(cd -P "$(dirname "${target}")" && pwd)"
+        base="$(basename "${target}")"
+        printf '%s/%s' "${dir}" "${base}"
+    fi
+}
+
+file_mode() {
+    local target="$1"
+    if stat -f '%Lp' "${target}" >/dev/null 2>&1; then
+        stat -f '%Lp' "${target}"
+    else
+        stat -c '%a' "${target}"
+    fi
+}
+
 print_suggested_allow_list() {
     cat <<'EOF'
 [INFO] Suggested Claude Code permissions.allow entries (add manually if desired):
@@ -228,8 +260,6 @@ EOF
 
 rewrite_claude_allow_list() {
     local settings_path="$1"
-    local parent_dir
-    parent_dir="$(dirname "${settings_path}")"
 
     if [[ ! -f "${settings_path}" ]]; then
         info "Claude Code settings not found at ${settings_path}; skipping allow-list migration"
@@ -242,6 +272,7 @@ rewrite_claude_allow_list() {
         python3 - "${settings_path}" "${DRY_RUN}" <<'PY' || rc=$?
 import json
 import os
+import stat
 import sys
 import tempfile
 
@@ -266,8 +297,12 @@ TOOL_MAP = {
     "mcp__rust-docs__structure": "mcp__rust-docs__crate_overview",
 }
 
-with open(settings_path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
+real_target = os.path.realpath(settings_path)
+real_parent = os.path.dirname(real_target)
+
+with open(real_target, "rb") as fh:
+    orig_bytes = fh.read()
+data = json.loads(orig_bytes.decode("utf-8"))
 if not isinstance(data, dict):
     sys.stderr.write(f"[ERROR] {settings_path} must contain a JSON object\n")
     sys.exit(1)
@@ -312,6 +347,15 @@ if before == updated:
     print(f"[INFO] Claude Code allow list ({settings_path}): already up to date (no changes)")
     sys.exit(0)
 
+if not dry_run and not (os.access(real_target, os.W_OK) and os.access(real_parent, os.W_OK)):
+    sys.stderr.write(
+        f"[WARN] {real_target} is not writable; skipping allow-list update. Update permissions.allow manually:\n"
+    )
+    for entry in updated:
+        if isinstance(entry, str) and entry.startswith("mcp__rust-docs__"):
+            print(f'  "{entry}"')
+    sys.exit(0)
+
 prefix = "[DRY-RUN] Would update" if dry_run else "[INFO] Changed:"
 print(
     f"{prefix} Claude Code allow list in {settings_path} "
@@ -328,16 +372,30 @@ if dry_run:
 permissions["allow"] = updated
 data["permissions"] = permissions
 
-parent = os.path.dirname(os.path.abspath(settings_path))
-os.makedirs(parent, exist_ok=True)
-fd, tmp_path = tempfile.mkstemp(prefix=".settings.", dir=parent)
+orig_mode = stat.S_IMODE(os.stat(real_target).st_mode)
+backup_path = f"{real_target}.bak"
+bak_fd, bak_tmp = tempfile.mkstemp(prefix=".settings.bak.", dir=real_parent)
+try:
+    with os.fdopen(bak_fd, "wb") as fh:
+        fh.write(orig_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(bak_tmp, orig_mode)
+    os.replace(bak_tmp, backup_path)
+except Exception:
+    if os.path.exists(bak_tmp):
+        os.unlink(bak_tmp)
+    raise
+
+fd, tmp_path = tempfile.mkstemp(prefix=".settings.", dir=real_parent)
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
+        json.dump(data, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp_path, settings_path)
+    os.chmod(tmp_path, orig_mode)
+    os.replace(tmp_path, real_target)
 except Exception:
     if os.path.exists(tmp_path):
         os.unlink(tmp_path)
@@ -350,8 +408,10 @@ PY
             return "${rc}"
         fi
     elif command_exists jq; then
-        local current
-        current="$(cat "${settings_path}")"
+        local real_target real_dir current
+        real_target="$(resolve_path "${settings_path}")"
+        real_dir="$(dirname "${real_target}")"
+        current="$(cat "${real_target}")"
         local has_rdm
         has_rdm="$(printf '%s' "${current}" | jq -r '
             ((.permissions.allow // []) | any(type == "string" and startswith("mcp__rust-docs__")))
@@ -399,10 +459,21 @@ PY
             printf '[DRY-RUN] Would update Claude Code allow list in %s\n' "${settings_path}"
             printf '%s\n' "${updated_json}"
         else
-            mkdir -p "${parent_dir}"
-            local tmp_settings="${parent_dir}/.settings.tmp.$$"
-            printf '%s\n' "${updated_json}" > "${tmp_settings}"
-            mv -f "${tmp_settings}" "${settings_path}"
+            if [[ ! -w "${real_target}" || ! -w "${real_dir}" ]]; then
+                warn "${real_target} is not writable; skipping allow-list update. Update permissions.allow manually:"
+                printf '%s' "${updated_json}" | jq -r '.permissions.allow[] | select(type == "string" and startswith("mcp__rust-docs__")) | "  \"" + . + "\""'
+                return 0
+            fi
+            local orig_mode bak_tmp tmp_settings
+            orig_mode="$(file_mode "${real_target}")"
+            bak_tmp="$(mktemp "${real_dir}/.settings.bak.XXXXXX")"
+            cp "${real_target}" "${bak_tmp}"
+            chmod "${orig_mode}" "${bak_tmp}"
+            mv -f "${bak_tmp}" "${real_target}.bak"
+            tmp_settings="$(mktemp "${real_dir}/.settings.XXXXXX")"
+            printf '%s\n' "${updated_json}" | tee "${tmp_settings}" >/dev/null
+            chmod "${orig_mode}" "${tmp_settings}"
+            mv -f "${tmp_settings}" "${real_target}"
             info "Changed: updated Claude Code allow list in ${settings_path}"
         fi
     else
