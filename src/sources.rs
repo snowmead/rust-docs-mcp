@@ -2203,23 +2203,24 @@ fn fingerprint_source_tree_with_limits(
     let mut buf = vec![0u8; 64 * 1024];
     let mut total_hashed = 0u64;
     for rel in files {
+        // `Cargo.lock` feeds only the full hash, so a lockfile that cargo writes during a build
+        // can be told apart from other edits. It never counts toward the total cap, so its
+        // size cannot change how the other files hash.
         let is_lock = rel == Path::new("Cargo.lock");
-        let rel_bytes = rel.as_os_str().as_encoded_bytes();
+        let mut feed = |bytes: &[u8]| {
+            full_hasher.update(bytes);
+            if !is_lock {
+                non_lock_hasher.update(bytes);
+            }
+        };
         let full = root.join(&rel);
         let meta = fs::metadata(&full).map_err(io_err(&full))?;
         let len = meta.len();
-        let len_bytes = len.to_le_bytes();
-        full_hasher.update(rel_bytes);
-        full_hasher.update([0]);
-        full_hasher.update(len_bytes);
-        if !is_lock {
-            non_lock_hasher.update(rel_bytes);
-            non_lock_hasher.update([0]);
-            non_lock_hasher.update(len_bytes);
-        }
-        let stream = len <= max_file_bytes
-            && (is_lock || total_hashed.saturating_add(len) <= max_total_bytes);
-        if stream {
+        feed(rel.as_os_str().as_encoded_bytes());
+        feed(&[0]);
+        feed(&len.to_le_bytes());
+        if len <= max_file_bytes && (is_lock || total_hashed.saturating_add(len) <= max_total_bytes)
+        {
             let mut file = File::open(&full)
                 .map_err(io_err(&full))?
                 .take(max_file_bytes);
@@ -2228,9 +2229,8 @@ fn fingerprint_source_tree_with_limits(
                 if n == 0 {
                     break;
                 }
-                full_hasher.update(&buf[..n]);
+                feed(&buf[..n]);
                 if !is_lock {
-                    non_lock_hasher.update(&buf[..n]);
                     total_hashed = total_hashed.saturating_add(n as u64);
                 }
             }
@@ -2240,14 +2240,9 @@ fn fingerprint_source_tree_with_limits(
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0u128, |d| d.as_nanos())
-                .to_le_bytes();
-            full_hasher.update(b"M");
-            full_hasher.update(mtime);
-            if !is_lock {
-                non_lock_hasher.update(b"M");
-                non_lock_hasher.update(mtime);
-            }
+                .map_or(0u128, |d| d.as_nanos());
+            feed(b"M");
+            feed(&mtime.to_le_bytes());
         }
     }
     let hex16 = |digest: &[u8]| {
