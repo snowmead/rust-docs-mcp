@@ -256,6 +256,195 @@ fn tar_extraction_enforces_size_cap_atomically() {
     assert!(matches!(err, SourceLoadError::ArchiveTooLarge(1024)));
     assert!(!dest.exists());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // Byte cap enforced cumulatively across several files.
+    let multi_file = build_tar_gz(|b| {
+        append_file(b, "demo-0.1.0/a.txt", &[b'a'; 400], 0o644);
+        append_file(b, "demo-0.1.0/b.txt", &[b'b'; 400], 0o644);
+        append_file(b, "demo-0.1.0/c.txt", &[b'c'; 400], 0o644);
+    });
+    let err = extract_crate_tar_gz(&multi_file, &dest, 1000).unwrap_err();
+    assert!(matches!(err, SourceLoadError::ArchiveTooLarge(1000)));
+    assert!(!dest.exists());
+}
+
+#[test]
+fn tar_extraction_rejects_abs_dot_longname_special_entries_and_replaces_dest() {
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("out");
+
+    // 1. Absolute path written directly into raw header bytes.
+    let abs_archive = build_tar_gz(|b| {
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(2);
+        let p = b"/demo-0.1.0/Cargo.toml";
+        h.as_gnu_mut().unwrap().name[..p.len()].copy_from_slice(p);
+        h.set_cksum();
+        b.append(&h, &b"ok"[..]).unwrap();
+    });
+    assert!(matches!(
+        extract_crate_tar_gz(&abs_archive, &dest, 1024 * 1024),
+        Err(SourceLoadError::UnsafeArchive { path: _, reason: _ })
+    ));
+
+    // 2. Path starting with `./`.
+    let dot_archive = build_tar_gz(|b| {
+        let mut h = Header::new_gnu();
+        h.set_entry_type(EntryType::Regular);
+        h.set_size(2);
+        let p = b"./demo-0.1.0/Cargo.toml";
+        h.as_gnu_mut().unwrap().name[..p.len()].copy_from_slice(p);
+        h.set_cksum();
+        b.append(&h, &b"ok"[..]).unwrap();
+    });
+    assert!(matches!(
+        extract_crate_tar_gz(&dot_archive, &dest, 1024 * 1024),
+        Err(SourceLoadError::UnsafeArchive { path: _, reason: _ })
+    ));
+
+    // 3. GNU long name containing `..`.
+    let gnu_long_traversal = build_tar_gz(|b| {
+        let long_path = format!("demo-0.1.0/{}/../../escape.rs\0", "a".repeat(120));
+        let mut lh = Header::new_gnu();
+        lh.set_entry_type(EntryType::GNULongName);
+        lh.set_size(long_path.len() as u64);
+        lh.set_cksum();
+        b.append_data(&mut lh, "././@LongLink", long_path.as_bytes())
+            .unwrap();
+        let mut fh = Header::new_gnu();
+        fh.set_entry_type(EntryType::Regular);
+        fh.set_size(2);
+        fh.set_cksum();
+        b.append_data(&mut fh, "placeholder", &b"no"[..]).unwrap();
+    });
+    assert!(matches!(
+        extract_crate_tar_gz(&gnu_long_traversal, &dest, 1024 * 1024),
+        Err(SourceLoadError::UnsafeArchive { path: _, reason: _ })
+    ));
+
+    // 4. PAX extended header long path containing `..`.
+    let pax_long_traversal = build_tar_gz(|b| {
+        let target = format!("demo-0.1.0/{}/../../escape.rs", "b".repeat(120));
+        let rec_body = format!(" path={target}\n");
+        let mut total = rec_body.len() + 3;
+        while format!("{total}{rec_body}").len() != total {
+            total = format!("{total}{rec_body}").len();
+        }
+        let pax_record = format!("{total}{rec_body}");
+        let mut xh = Header::new_ustar();
+        xh.set_entry_type(EntryType::XHeader);
+        xh.set_size(pax_record.len() as u64);
+        xh.set_cksum();
+        b.append_data(&mut xh, "PaxHeaders/escape", pax_record.as_bytes())
+            .unwrap();
+        let mut fh = Header::new_ustar();
+        fh.set_entry_type(EntryType::Regular);
+        fh.set_size(2);
+        fh.set_cksum();
+        b.append_data(&mut fh, "demo-0.1.0/placeholder", &b"no"[..])
+            .unwrap();
+    });
+    assert!(matches!(
+        extract_crate_tar_gz(&pax_long_traversal, &dest, 1024 * 1024),
+        Err(SourceLoadError::UnsafeArchive { path: _, reason: _ })
+    ));
+
+    // 5. Char device, block device, FIFO, and PAX global header entries.
+    for kind in [
+        EntryType::Char,
+        EntryType::Block,
+        EntryType::Fifo,
+        EntryType::XGlobalHeader,
+    ] {
+        let special = build_tar_gz(|b| {
+            let mut h = Header::new_ustar();
+            h.set_entry_type(kind);
+            h.set_size(0);
+            h.set_cksum();
+            b.append_data(&mut h, "demo-0.1.0/special", &[][..])
+                .unwrap();
+        });
+        assert!(
+            matches!(
+                extract_crate_tar_gz(&special, &dest, 1024 * 1024),
+                Err(SourceLoadError::UnsafeArchive { path: _, reason: _ })
+            ),
+            "expected rejection for entry type {kind:?}"
+        );
+    }
+    assert!(!dest.exists());
+
+    // 6. Replacing an existing destination swaps cleanly with no leftover files or temp dirs.
+    let v1 = build_tar_gz(|b| {
+        append_file(b, "demo-0.1.0/old.rs", b"old", 0o644);
+    });
+    let v2 = build_tar_gz(|b| {
+        append_file(b, "demo-0.1.0/new.rs", b"new", 0o644);
+    });
+    extract_crate_tar_gz(&v1, &dest, 1024 * 1024).unwrap();
+    assert!(dest.join("old.rs").is_file());
+    extract_crate_tar_gz(&v2, &dest, 1024 * 1024).unwrap();
+    assert!(!dest.join("old.rs").exists());
+    assert_eq!(fs::read_to_string(dest.join("new.rs")).unwrap(), "new");
+    let siblings: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(siblings, vec!["out"]);
+}
+
+#[tokio::test]
+async fn remove_crate_rejects_traversal_and_unlinks_symlink_without_following() {
+    let cache_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+
+    for (name, version) in [("../x", None), ("a/b", None), ("demo", Some("1.0.0/../.."))] {
+        let res = remove_crate(
+            &cache,
+            RemoveCrateParams {
+                crate_name: name.into(),
+                version: version.map(str::to_owned),
+            },
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "expected rejection for crate=`{name}` version=`{version:?}`"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let victim = TempDir::new().unwrap();
+        let victim_file = victim.path().join("keep.txt");
+        fs::write(&victim_file, "important").unwrap();
+
+        let crates_dir = cache_dir.path().join("crates");
+        fs::create_dir_all(&crates_dir).unwrap();
+        let link = crates_dir.join("linked-crate");
+        std::os::unix::fs::symlink(victim.path(), &link).unwrap();
+
+        let out = remove_crate(
+            &cache,
+            RemoveCrateParams {
+                crate_name: "linked-crate".into(),
+                version: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(out.starts_with("Removed linked-crate"), "got: {out}");
+        assert!(
+            fs::symlink_metadata(&link).is_err(),
+            "symlink must be removed"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim_file).unwrap(),
+            "important",
+            "symlink target contents must remain intact"
+        );
+    }
 }
 
 #[test]
