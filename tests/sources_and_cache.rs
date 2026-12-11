@@ -466,6 +466,54 @@ async fn path_workspace_caches_members_and_reports_unknown_member() {
     assert!(status.contains("member `ws-beta`"), "got:\n{status}");
 }
 
+#[tokio::test]
+async fn path_pointing_at_workspace_member_builds_only_that_member() {
+    let ws_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_workspace_fixture(ws_dir.path());
+
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+
+    let alpha = sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Path {
+            path: ws_dir.path().join("crates/alpha"),
+            name: None,
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(alpha.crate_name.as_str(), "ws-alpha");
+    assert_eq!(alpha.entries.len(), 1);
+    assert_eq!(alpha.entries[0].member, None);
+    let krate = rustdoc::parse_bytes(&fs::read(&alpha.entries[0].json_path).unwrap()).unwrap();
+    assert!(
+        krate
+            .index
+            .values()
+            .any(|i| i.name.as_deref() == Some("ws_alpha_fn"))
+    );
+
+    // Pointing at a binary-only member must fail with BinaryOnly instead of building siblings.
+    let cli_err = sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Path {
+            path: ws_dir.path().join("crates/cli"),
+            name: None,
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(cli_err, SourceLoadError::BinaryOnly(_)));
+}
+
 #[cfg(unix)]
 fn write_fake_ssh_script(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;

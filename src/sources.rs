@@ -1181,6 +1181,8 @@ struct WorkspaceMeta {
     packages: Vec<CargoPackage>,
     #[serde(skip)]
     root_package: Option<CargoPackage>,
+    #[serde(skip)]
+    targeted_member: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1262,6 +1264,10 @@ async fn inspect_manifest(source_path: &Path) -> Result<WorkspaceMeta, SourceLoa
                 == canon_m
         })
         .cloned();
+    meta.targeted_member = meta.root_package.is_some()
+        && canon_m
+            .parent()
+            .is_some_and(|dir| dir != meta.workspace_root);
     Ok(meta)
 }
 
@@ -1278,7 +1284,8 @@ async fn build_workspace(
     source_fingerprint: Option<&str>,
     progress: Option<&ProgressSender>,
 ) -> Result<LoadedCrate, SourceLoadError> {
-    let is_ws = ws.root_package.is_none() || ws.packages.len() > 1;
+    let is_ws = (!ws.targeted_member && (ws.root_package.is_none() || ws.packages.len() > 1))
+        || options.members.is_some();
     let selected = select_members(ws, is_ws, options.members.as_deref())?;
     let (mut tc_opt, mut entries, mut from_cache) =
         (None::<Toolchain>, Vec::with_capacity(selected.len()), true);
