@@ -422,7 +422,15 @@ PY
         local real_target real_dir current
         real_target="$(resolve_path "${settings_path}")"
         real_dir="$(dirname "${real_target}")"
+        if [[ ! -s "${real_target}" ]]; then
+            warn "${settings_path} is empty; leaving file unchanged"
+            return 0
+        fi
         current="$(cat "${real_target}")"
+        if [[ -z "${current//[[:space:]]/}" ]]; then
+            warn "${settings_path} is empty; leaving file unchanged"
+            return 0
+        fi
         if ! printf '%s' "${current}" | jq -e '
             type == "object"
             and (.permissions == null or (.permissions | type) == "object")
@@ -468,6 +476,10 @@ PY
                 | dedup_preserve
             )
         ')"
+        if [[ -z "${updated_json}" ]]; then
+            warn "jq produced empty output for ${settings_path}; leaving file unchanged"
+            return 0
+        fi
         local unchanged
         unchanged="$(printf '%s' "${current}" | jq --argjson updated "${updated_json}" '(.permissions.allow // []) == ($updated.permissions.allow // [])')"
         if [[ "${unchanged}" == "true" ]]; then

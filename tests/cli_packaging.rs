@@ -1023,3 +1023,47 @@ fn install_sh_jq_dry_run_prints_only_diff_never_whole_file() {
         "jq --dry-run must never print unrelated settings content:\n{stdout}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_jq_leaves_empty_settings_file_untouched() {
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let release_dir = tmp.path().join("release");
+    let install_dir = tmp.path().join("bin");
+    fs::create_dir_all(&release_dir).unwrap();
+    let payload = b"#!/bin/sh\necho rust-docs-mcp-fixture\n";
+    let sum = sha256_hex(payload);
+    fs::write(release_dir.join(asset), payload).unwrap();
+    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    let release_url = format!("file://{}", release_dir.display());
+
+    let no_py_path = path_without_bins(tmp.path(), &["python3"]);
+    for (name, content) in [("empty", ""), ("whitespace", "   \n\t\n")] {
+        let settings = tmp.path().join(format!("{name}.json"));
+        fs::write(&settings, content).unwrap();
+        let out = Command::new("bash")
+            .arg(install_sh_path())
+            .env("PATH", &no_py_path)
+            .args(["--install-dir"])
+            .arg(&install_dir)
+            .args(["--claude-settings"])
+            .arg(&settings)
+            .args(["--release-url", &release_url])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "[{name}] stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("empty"),
+            "[{name}] expected empty warning, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(&settings).unwrap(), content);
+        assert!(!tmp.path().join(format!("{name}.json.bak")).exists());
+    }
+}
