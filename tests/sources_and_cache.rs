@@ -2625,6 +2625,10 @@ async fn path_build_does_not_mark_concurrent_source_edit_as_fresh_but_absorbs_ca
         .await
         .unwrap();
     assert!(!a.from_cache);
+    assert!(
+        lock_dir.path().join("Cargo.lock").is_file(),
+        "cargo should have written Cargo.lock during the build"
+    );
     let b = sources::load(&cache, &docs_rs, &lock_src, &opts, None)
         .await
         .unwrap();

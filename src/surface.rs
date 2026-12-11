@@ -950,15 +950,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn crate_completion_does_not_scan_full_cache_tree() {
+    async fn crate_completion_lists_matching_crate_dirs_without_scanning_trees() {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         use std::time::Duration;
 
         let dir = tempfile::TempDir::new().unwrap();
+        // Only `semver` passes every filter: `sem bad` is no crate name, `semverx` has no
+        // cached version, and `other` does not match the prefix.
+        for cached in ["semver", "sem bad", "other"] {
+            let docs = dir
+                .path()
+                .join("crates")
+                .join(cached)
+                .join("1.0.28/docs.json");
+            fs::create_dir_all(docs.parent().unwrap()).unwrap();
+            fs::write(docs, b"{}").unwrap();
+        }
+        fs::create_dir_all(dir.path().join("crates/semverx")).unwrap();
         let ver_dir = dir.path().join("crates/semver/1.0.28");
-        fs::create_dir_all(&ver_dir).unwrap();
-        fs::write(ver_dir.join("docs.json"), b"{}").unwrap();
 
         // A FIFO at `source.json` blocks if completion invokes `scan_cache_sync`.
         let fifo = ver_dir.join("source.json");
@@ -973,7 +983,8 @@ mod tests {
         }))
         .unwrap();
 
-        let outcome = tokio::time::timeout(Duration::from_millis(300), complete(&cache, req)).await;
+        // A regression blocks on the FIFO forever; the timeout only turns that hang into a failure.
+        let outcome = tokio::time::timeout(Duration::from_secs(10), complete(&cache, req)).await;
         if outcome.is_err() {
             // Unblock the lingering reader before failing so the runtime can exit cleanly.
             let _ = fs::OpenOptions::new().write(true).open(&fifo);
