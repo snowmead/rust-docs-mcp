@@ -250,7 +250,8 @@ fn resolves_glob_reexports_and_package_lib_name_mismatch() {
 fn missing_item_names_the_external_glob_reexports_of_its_module() {
     // `facade` re-exports three items of other crates: `facade_core` with a glob, its `stream`
     // module by name, and `std::time::Duration`. Rustdoc lists those targets (9, 10, 13) in
-    // `paths` only. Targets 11 and 12 are stripped local items, in neither map.
+    // `paths` only, and the hint prints that path, which names the crate. Targets 11 and 12
+    // are stripped local items, in neither map.
     let json = br#"{
         "root": 0,
         "index": {
@@ -263,7 +264,7 @@ fn missing_item_names_the_external_glob_reexports_of_its_module() {
             "3": { "id": 3, "name": "Local", "visibility": "public",
                    "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
             "4": { "id": 4, "name": null, "visibility": "public",
-                   "inner": { "use": { "source": "facade_core::stream", "name": "stream", "id": 10, "is_glob": false } } },
+                   "inner": { "use": { "source": "self::reexported::stream", "name": "stream", "id": 10, "is_glob": false } } },
             "5": { "id": 5, "name": null, "visibility": "public",
                    "inner": { "use": { "source": "private::Hidden", "name": "Hidden", "id": 11, "is_glob": false } } },
             "6": { "id": 6, "name": null, "visibility": "public",
@@ -303,7 +304,7 @@ fn missing_item_names_the_external_glob_reexports_of_its_module() {
     assert_eq!(
         not_found("facade::Duration::from_secs"),
         "item `facade::Duration::from_secs` not found in crate `facade` 1.0.0; this path \
-         re-exports `std::time::Duration::*` from the standard library, \
+         re-exports `core::time::Duration::*` from the standard library, \
          which this server does not serve"
     );
     // A re-export of a stripped local item is not another crate.

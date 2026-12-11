@@ -118,20 +118,21 @@ impl Reexports {
         let Some(mut current) = krate.index.get(&krate.root) else {
             return Self::default();
         };
-        // Rustdoc lists another crate's item in `paths` under that crate's id. A target in
-        // neither `index` nor `paths` is a stripped local item, not another crate.
+        // Rustdoc lists another crate's item in `paths` under that crate's id, with the path
+        // that names the crate (`use self::field::Value` does not). A target in neither
+        // `index` nor `paths` is a stripped local item, not another crate.
         let external = |import: &Use| {
             import
                 .id
                 .and_then(|id| krate.paths.get(&id))
-                .is_some_and(|summary| summary.crate_id != LOCAL_CRATE_ID)
+                .filter(|summary| summary.crate_id != LOCAL_CRATE_ID && !summary.path.is_empty())
+                .map(|summary| summary.path.join("::"))
         };
         for seg in segments.iter().skip(1) {
             // `find_module_child` yields a `use` item when its target is not in `index`.
             if let ItemKind::Use(import) = &current.inner {
-                let sources = external(import).then(|| import.source.clone());
                 return Self {
-                    sources: sources.into_iter().collect(),
+                    sources: external(import).into_iter().collect(),
                 };
             }
             let ItemKind::Module(module) = &current.inner else {
@@ -149,9 +150,8 @@ impl Reexports {
                 .filter_map(|item| {
                     if let ItemKind::Use(import) = &item.inner
                         && import.is_glob
-                        && external(import)
                     {
-                        Some(import.source.clone())
+                        external(import)
                     } else {
                         None
                     }
