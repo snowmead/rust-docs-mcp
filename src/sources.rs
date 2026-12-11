@@ -1,13 +1,14 @@
 //! Unified crate source loading (`Registry`, `Git`, `Path`), safe `.crate` extraction,
 //! `git` CLI cloning, local nightly `cargo rustdoc` builds, and feature variants.
 
-use crate::cache::{CacheError, DocsCache, short_sha256_hex, write_atomic};
+use crate::cache::{CacheError, CacheSlot, DocsCache, short_sha256_hex, write_atomic};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use core::mem::DropGuard;
 use flate2::read::GzDecoder;
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashSet;
 use std::env;
 use std::fmt;
@@ -446,6 +447,10 @@ impl fmt::Display for SourceOrigin {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CrateMetadata {
+    #[serde(default)]
+    pub crate_name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
     pub origin: SourceOrigin,
     pub source_path: Option<PathBuf>,
 }
@@ -455,6 +460,8 @@ pub(crate) struct VariantMetadata {
     pub requested: FeatureOptions,
     pub effective: FeatureOptions,
     pub toolchain: Option<String>,
+    #[serde(default)]
+    pub source_fingerprint: Option<String>,
 }
 
 /// Result of loading a crate or workspace via [`load`].
@@ -593,9 +600,9 @@ pub async fn load(
                     })
                     .await?
             };
-            if let Some(entry) = warm_entry(cache, name, &ver, None, options).await {
-                let meta =
-                    read_json::<CrateMetadata>(&cache.crate_dir(name, &ver).join("source.json"));
+            let slot = CacheSlot::registry(name.clone(), ver.clone());
+            if let Some(entry) = warm_entry(cache, &slot, None, options, None).await {
+                let meta = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"));
                 return Ok(LoadedCrate {
                     crate_name: name.clone(),
                     version: ver,
@@ -620,17 +627,24 @@ pub async fn load(
                         );
                         let entry = store_entry(
                             cache,
-                            name,
-                            &ver,
+                            &slot,
                             None,
                             options,
                             raw,
                             FeatureOptions::Auto,
                             None,
+                            None,
                         )
                         .await?;
                         let src = find_cargo_registry_source(name, &ver);
-                        write_meta(cache, name, &ver, &SourceOrigin::DocsRs, src.as_ref())?;
+                        write_meta(
+                            cache,
+                            &slot,
+                            name,
+                            &ver,
+                            &SourceOrigin::DocsRs,
+                            src.as_ref(),
+                        )?;
                         return Ok(LoadedCrate {
                             crate_name: name.clone(),
                             version: ver,
@@ -664,7 +678,7 @@ pub async fn load(
                     Some(tmp),
                 )
             } else {
-                let cached = cache.crate_dir(name, &ver).join("source");
+                let cached = cache.slot_dir(&slot).join("source");
                 if options.force || !cached.join("Cargo.toml").is_file() {
                     let bytes = download_crate_archive(docs_rs.http_client(), name, &ver).await?;
                     let dest = cached.clone();
@@ -679,12 +693,14 @@ pub async fn load(
             let ws = inspect_manifest(&build_dir).await?;
             build_workspace(
                 cache,
+                &slot,
                 name,
                 &ver,
                 origin,
                 Some(persistent),
                 &ws,
                 options,
+                None,
                 progress,
             )
             .await
@@ -710,26 +726,20 @@ pub async fn load(
                 token.flatten().as_deref(),
             )
             .await?;
-            let mut ws = match inspect_manifest(&staged).await {
-                Ok(ws) => ws,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&staged);
-                    return Err(err);
-                }
-            };
+            let slot = CacheSlot::git(url.as_str(), commit.clone());
+            let src_dir = cache.slot_dir(&slot).join("source");
+            if options.force || !src_dir.join("Cargo.toml").is_file() {
+                commit_staged_dir(staged, &src_dir)?;
+            } else {
+                let _ = fs::remove_dir_all(&staged);
+            }
+            let ws = inspect_manifest(&src_dir).await?;
             let name = resolve_crate_name(name_override.as_ref(), &ws, url.as_str())?;
             let base = ws
                 .root_package
                 .as_ref()
                 .map_or_else(|| Version::new(0, 0, 0), CargoPackage::semver);
             let ver = CrateVersion::new(with_build(base, &format!("git.{commit}")));
-            let src_dir = cache.crate_dir(&name, &ver).join("source");
-            if options.force || !src_dir.join("Cargo.toml").is_file() {
-                commit_staged_dir(staged, &src_dir)?;
-            } else {
-                let _ = fs::remove_dir_all(&staged);
-            }
-            ws.workspace_root = fs::canonicalize(&src_dir).unwrap_or_else(|_| src_dir.clone());
             let origin = SourceOrigin::Git {
                 url: url.as_str().into(),
                 reference: reference.label(),
@@ -737,12 +747,14 @@ pub async fn load(
             };
             build_workspace(
                 cache,
+                &slot,
                 &name,
                 &ver,
                 origin,
                 Some(src_dir),
                 &ws,
                 options,
+                None,
                 progress,
             )
             .await
@@ -758,13 +770,17 @@ pub async fn load(
                 )));
             }
             let canon = fs::canonicalize(path).map_err(SourceLoadError::io(path))?;
+            let canon_dir = if canon.is_file() {
+                canon.parent().unwrap_or(&canon).to_path_buf()
+            } else {
+                canon.clone()
+            };
             emit(
                 LoadPhase::Downloading,
                 format!("Inspecting local crate at {}", canon.display()),
             );
             let ws = inspect_manifest(&canon).await?;
-            let hint = ws
-                .workspace_root
+            let hint = canon_dir
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("local-crate");
@@ -773,17 +789,22 @@ pub async fn load(
                 Some(root) => root.semver(),
                 None => with_build(Version::new(0, 0, 0), "workspace"),
             });
-            let origin = SourceOrigin::LocalPath {
-                path: ws.workspace_root.clone(),
-            };
+            let slot = CacheSlot::path(&canon_dir);
+            let ws_root = ws.workspace_root.clone();
+            let fp = tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
+                .await
+                .map_err(CacheError::from)??;
+            let origin = SourceOrigin::LocalPath { path: canon_dir };
             build_workspace(
                 cache,
+                &slot,
                 &name,
                 &ver,
                 origin,
                 Some(ws.workspace_root.clone()),
                 &ws,
                 options,
+                Some(&fp),
                 progress,
             )
             .await
@@ -1211,12 +1232,14 @@ async fn inspect_manifest(source_path: &Path) -> Result<WorkspaceMeta, SourceLoa
 #[allow(clippy::too_many_arguments)]
 async fn build_workspace(
     cache: &DocsCache,
+    slot: &CacheSlot,
     name: &CrateName,
     ver: &CrateVersion,
     origin: SourceOrigin,
     source_path: Option<PathBuf>,
     ws: &WorkspaceMeta,
     options: &LoadOptions,
+    source_fingerprint: Option<&str>,
     progress: Option<&ProgressSender>,
 ) -> Result<LoadedCrate, SourceLoadError> {
     let is_ws = ws.root_package.is_none() || ws.packages.len() > 1;
@@ -1226,7 +1249,7 @@ async fn build_workspace(
 
     for pkg in &selected {
         let member = is_ws.then_some(pkg.name.as_str());
-        if let Some(hit) = warm_entry(cache, name, ver, member, options).await {
+        if let Some(hit) = warm_entry(cache, slot, member, options, source_fingerprint).await {
             entries.push(hit);
             continue;
         }
@@ -1245,6 +1268,16 @@ async fn build_workspace(
             ));
         }
         let (raw, eff) = build_rustdoc_json(tc, &ws.workspace_root, pkg, &options.features).await?;
+        let stored_fp = if source_fingerprint.is_some() {
+            let ws_root = ws.workspace_root.clone();
+            Some(
+                tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
+                    .await
+                    .map_err(CacheError::from)??,
+            )
+        } else {
+            None
+        };
         if let Some(tx) = progress {
             let _ = tx.send((
                 LoadPhase::Indexing,
@@ -1254,18 +1287,20 @@ async fn build_workspace(
         entries.push(
             store_entry(
                 cache,
-                name,
-                ver,
+                slot,
                 member,
                 options,
                 raw,
                 eff,
                 Some(tc.as_str().into()),
+                stored_fp,
             )
             .await?,
         );
     }
-    write_meta(cache, name, ver, &origin, source_path.as_ref())?;
+    if !from_cache || !cache.slot_dir(slot).join("source.json").is_file() {
+        write_meta(cache, slot, name, ver, &origin, source_path.as_ref())?;
+    }
     Ok(LoadedCrate {
         crate_name: name.clone(),
         version: ver.clone(),
@@ -1422,31 +1457,27 @@ async fn run_rustdoc(
 #[allow(clippy::too_many_arguments)]
 async fn store_entry(
     cache: &DocsCache,
-    name: &CrateName,
-    ver: &CrateVersion,
+    slot: &CacheSlot,
     member: Option<&str>,
     options: &LoadOptions,
     raw: Vec<u8>,
     effective: FeatureOptions,
     toolchain: Option<String>,
+    source_fingerprint: Option<String>,
 ) -> Result<LoadedEntry, SourceLoadError> {
     let vk = options.features.variant_key();
-    let json_path = cache.variant_json_path(name, ver, member, vk.as_deref());
+    let json_path = cache.slot_variant_json_path(slot, member, vk.as_deref());
     let krate = cache
-        .get_or_load_variant::<SourceLoadError, _, _>(
-            name,
-            ver,
-            member,
-            vk.as_deref(),
-            options.force,
-            || async { Ok(raw) },
-        )
+        .get_or_load_slot::<SourceLoadError, _, _>(slot, member, vk.as_deref(), true, || async {
+            Ok(raw)
+        })
         .await?;
     let parent = json_path.parent().unwrap_or_else(|| Path::new("."));
     let vm = VariantMetadata {
         requested: options.features.clone(),
         effective: effective.clone(),
         toolchain: toolchain.clone(),
+        source_fingerprint,
     };
     write_atomic(
         &parent.join("variant.json"),
@@ -1463,20 +1494,23 @@ async fn store_entry(
 
 async fn warm_entry(
     cache: &DocsCache,
-    name: &CrateName,
-    ver: &CrateVersion,
+    slot: &CacheSlot,
     member: Option<&str>,
     options: &LoadOptions,
+    expected_fingerprint: Option<&str>,
 ) -> Option<LoadedEntry> {
     if options.force {
         return None;
     }
     let vk = options.features.variant_key();
-    let krate = cache
-        .get_cached_variant(name, ver, member, vk.as_deref())
-        .await?;
-    let json_path = cache.variant_json_path(name, ver, member, vk.as_deref());
+    let json_path = cache.slot_variant_json_path(slot, member, vk.as_deref());
     let meta = read_json::<VariantMetadata>(&json_path.parent()?.join("variant.json"));
+    if let Some(expected) = expected_fingerprint
+        && meta.as_ref().and_then(|m| m.source_fingerprint.as_deref()) != Some(expected)
+    {
+        return None;
+    }
+    let krate = cache.get_cached_slot(slot, member, vk.as_deref()).await?;
     Some(LoadedEntry {
         member: member.map(str::to_owned),
         effective_features: meta
@@ -1564,16 +1598,188 @@ fn with_build(mut ver: Version, meta: &str) -> Version {
 
 fn write_meta(
     cache: &DocsCache,
+    slot: &CacheSlot,
     name: &CrateName,
     ver: &CrateVersion,
     origin: &SourceOrigin,
     src: Option<&PathBuf>,
 ) -> Result<(), SourceLoadError> {
     let bytes = serde_json::to_vec_pretty(&CrateMetadata {
+        crate_name: Some(name.as_str().to_owned()),
+        version: Some(ver.to_string()),
         origin: origin.clone(),
         source_path: src.cloned(),
     })?;
-    write_atomic(&cache.crate_dir(name, ver).join("source.json"), &bytes)?;
+    write_atomic(&cache.slot_dir(slot).join("source.json"), &bytes)?;
+    Ok(())
+}
+
+/// Resolves an already-cached `Git` or `Path` source to its [`CacheSlot`],
+/// optional workspace member name, and recorded [`CrateVersion`].
+///
+/// # Errors
+///
+/// Returns [`SourceLoadError::Invalid`] if the source is not cached or cannot be matched.
+pub(crate) fn resolve_cached_source(
+    cache: &DocsCache,
+    source: &Source,
+    crate_name: &CrateName,
+    member: Option<&str>,
+) -> Result<(CacheSlot, Option<String>, CrateVersion), SourceLoadError> {
+    let slot = match source {
+        Source::Path { path, name: _ } => {
+            let canon = fs::canonicalize(path).map_err(SourceLoadError::io(path))?;
+            let canon_dir = if canon.is_file() {
+                canon.parent().unwrap_or(&canon).to_path_buf()
+            } else {
+                canon
+            };
+            let slot = CacheSlot::path(&canon_dir);
+            if !cache.slot_dir(&slot).is_dir() {
+                return Err(SourceLoadError::Invalid(format!(
+                    "path source `{}` is not cached; call `cache_crate` first",
+                    path.display()
+                )));
+            }
+            slot
+        }
+        Source::Git {
+            url,
+            reference,
+            name: _,
+        } => {
+            let url_hash = short_sha256_hex(url.as_str().as_bytes(), 16);
+            let git_dir = cache.root().join("git").join(&url_hash);
+            let mut candidates: Vec<(String, Option<CrateMetadata>)> = fs::read_dir(&git_dir)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().ok().is_some_and(|ft| ft.is_dir()))
+                .filter_map(|e| {
+                    let commit = e.file_name().into_string().ok()?;
+                    let meta = read_json::<CrateMetadata>(&e.path().join("source.json"));
+                    Some((commit, meta))
+                })
+                .collect();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            let label = reference.label();
+            let picked = match reference {
+                GitRef::Rev(r) => candidates
+                    .iter()
+                    .find(|(c, _)| c == r || c.starts_with(r.as_str()))
+                    .or_else(|| candidates.iter().find(|(_, m)| git_ref_matches(m, &label))),
+                GitRef::Branch(_) | GitRef::Tag(_) => {
+                    candidates.iter().find(|(_, m)| git_ref_matches(m, &label))
+                }
+                GitRef::Default => candidates
+                    .iter()
+                    .find(|(_, m)| git_ref_matches(m, &label))
+                    .or_else(|| (candidates.len() == 1).then(|| &candidates[0])),
+            };
+            let Some((commit, _)) = picked else {
+                return Err(SourceLoadError::Invalid(format!(
+                    "git source `{}` ({label}) is not cached; call `cache_crate` first",
+                    url.as_str()
+                )));
+            };
+            CacheSlot::Git {
+                url_hash,
+                commit: commit.clone(),
+            }
+        }
+        Source::Registry {
+            name: _,
+            version: _,
+        } => {
+            return Err(SourceLoadError::Invalid(
+                "registry sources use standard version resolution".into(),
+            ));
+        }
+    };
+    let slot_dir = cache.slot_dir(&slot);
+    let resolved_member = if let Some(m) = member {
+        Some(m.to_owned())
+    } else if slot_dir.join("docs.json").is_file() {
+        None
+    } else if slot_dir
+        .join("members")
+        .join(crate_name.as_str())
+        .join("docs.json")
+        .is_file()
+    {
+        Some(crate_name.as_str().to_owned())
+    } else {
+        return Err(SourceLoadError::Invalid(format!(
+            "cached docs not found for `{crate_name}` in the requested source; call `cache_crate` first"
+        )));
+    };
+    let ver = read_json::<CrateMetadata>(&slot_dir.join("source.json"))
+        .and_then(|m| m.version)
+        .and_then(|raw| Version::parse(&raw).ok())
+        .map_or_else(
+            || CrateVersion::new(Version::new(0, 0, 0)),
+            CrateVersion::new,
+        );
+    Ok((slot, resolved_member, ver))
+}
+
+fn git_ref_matches(meta: &Option<CrateMetadata>, label: &str) -> bool {
+    matches!(
+        meta.as_ref().map(|m| &m.origin),
+        Some(SourceOrigin::Git {
+            url: _,
+            reference,
+            commit: _,
+        }) if reference == label
+    )
+}
+
+fn fingerprint_source_tree(root: &Path) -> Result<String, SourceLoadError> {
+    let mut files = Vec::new();
+    collect_source_files(root, root, &mut files)?;
+    files.sort();
+    let mut hasher = Sha256::new();
+    for rel in files {
+        hasher.update(rel.as_os_str().as_encoded_bytes());
+        hasher.update([0]);
+        let full = root.join(&rel);
+        let bytes = fs::read(&full).map_err(SourceLoadError::io(&full))?;
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn collect_source_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), SourceLoadError> {
+    for entry in fs::read_dir(dir).map_err(SourceLoadError::io(dir))? {
+        let entry = entry.map_err(SourceLoadError::io(dir))?;
+        let name = entry.file_name();
+        if name == "target" || name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let ft = entry.file_type().map_err(SourceLoadError::io(&path))?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_source_files(root, &path, out)?;
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
     Ok(())
 }
 

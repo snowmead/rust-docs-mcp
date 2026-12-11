@@ -1,6 +1,6 @@
 //! MCP cache tools: `cache_crate`, `remove_crate`, and `cache_status`.
 
-use crate::cache::{CacheError, DocsCache};
+use crate::cache::{CacheError, CacheSlot, DocsCache};
 use crate::docs_rs::DocsRsClient;
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::sources::{
@@ -97,6 +97,45 @@ pub struct CacheStatusParams {
     pub crates: Option<Vec<String>>,
 }
 
+/// Validates and parses a wire [`SourceParam`] into a domain [`Source`].
+///
+/// # Errors
+///
+/// Returns [`SourceLoadError`] if any crate name, version, URL, ref, or path is invalid.
+pub(crate) fn parse_source_param(source: SourceParam) -> Result<Source, SourceLoadError> {
+    match source {
+        SourceParam::Registry {
+            crate_name,
+            version,
+        } => Ok(Source::Registry {
+            name: crate_name.parse()?,
+            version: version
+                .as_deref()
+                .map_or(Ok(VersionSpec::Latest), str::parse)?,
+        }),
+        SourceParam::Git {
+            url,
+            branch,
+            tag,
+            rev,
+            crate_name,
+        } => Ok(Source::Git {
+            url: GitUrl::parse(&url)?,
+            reference: GitRef::from_parts(branch, tag, rev)?,
+            name: crate_name.map(|s| s.parse()).transpose()?,
+        }),
+        SourceParam::Path { path, crate_name } => {
+            if path.trim().is_empty() {
+                return Err(SourceLoadError::Invalid("path must not be empty".into()));
+            }
+            Ok(Source::Path {
+                path: PathBuf::from(path.trim()),
+                name: crate_name.map(|s| s.parse()).transpose()?,
+            })
+        }
+    }
+}
+
 /// Validates and parses [`CacheCrateParams`] into domain [`Source`] and [`LoadOptions`].
 ///
 /// # Errors
@@ -105,37 +144,7 @@ pub struct CacheStatusParams {
 pub fn parse_cache_request(
     params: CacheCrateParams,
 ) -> Result<(Source, LoadOptions), SourceLoadError> {
-    let source = match params.source {
-        SourceParam::Registry {
-            crate_name,
-            version,
-        } => Source::Registry {
-            name: crate_name.parse()?,
-            version: version
-                .as_deref()
-                .map_or(Ok(VersionSpec::Latest), str::parse)?,
-        },
-        SourceParam::Git {
-            url,
-            branch,
-            tag,
-            rev,
-            crate_name,
-        } => Source::Git {
-            url: GitUrl::parse(&url)?,
-            reference: GitRef::from_parts(branch, tag, rev)?,
-            name: crate_name.map(|s| s.parse()).transpose()?,
-        },
-        SourceParam::Path { path, crate_name } => {
-            if path.trim().is_empty() {
-                return Err(SourceLoadError::Invalid("path must not be empty".into()));
-            }
-            Source::Path {
-                path: PathBuf::from(path.trim()),
-                name: crate_name.map(|s| s.parse()).transpose()?,
-            }
-        }
-    };
+    let source = parse_source_param(params.source)?;
     let features = FeatureOptions::new(
         params.features,
         params.no_default_features,
@@ -267,26 +276,73 @@ pub async fn remove_crate(
                 })
         })
         .transpose()?;
-    let crate_root = cache.root().join("crates").join(name.as_str());
-    let target = version
-        .as_ref()
-        .map_or_else(|| crate_root.clone(), |v| crate_root.join(v.to_string()));
-    let removed = tokio::task::spawn_blocking(move || -> Result<Option<u64>, SourceLoadError> {
-        if !target.exists() {
-            return Ok(None);
-        }
-        let freed = dir_size(&target);
-        fs::remove_dir_all(&target).map_err(SourceLoadError::io(&target))?;
-        if crate_root.is_dir() && fs::read_dir(&crate_root).is_ok_and(|mut it| it.next().is_none())
-        {
-            let _ = fs::remove_dir(&crate_root);
-        }
-        Ok(Some(freed))
-    })
+    let root = cache.root().to_path_buf();
+    let name_str = name.as_str().to_owned();
+    let ver_str = version.as_ref().map(ToString::to_string);
+    let (removed, evicted_slots) = tokio::task::spawn_blocking(
+        move || -> Result<(Option<u64>, Vec<CacheSlot>), SourceLoadError> {
+            let mut freed_total = 0u64;
+            let mut removed_any = false;
+            let mut slots = Vec::new();
+
+            // 1. Registry namespace (`crates/<name>[/<version>]`).
+            let crate_root = root.join("crates").join(&name_str);
+            let target = ver_str
+                .as_deref()
+                .map_or_else(|| crate_root.clone(), |v| crate_root.join(v));
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                removed_any = true;
+                if meta.file_type().is_symlink() {
+                    fs::remove_file(&target).map_err(SourceLoadError::io(&target))?;
+                } else {
+                    freed_total = freed_total.saturating_add(dir_size(&target));
+                    fs::remove_dir_all(&target).map_err(SourceLoadError::io(&target))?;
+                }
+                if crate_root.is_dir()
+                    && fs::read_dir(&crate_root).is_ok_and(|mut it| it.next().is_none())
+                {
+                    let _ = fs::remove_dir(&crate_root);
+                }
+            }
+
+            // 2. Git namespace (`git/<url-hash>/<commit>`).
+            for (url_hash, url_dir) in sorted_subdirs(&root.join("git")) {
+                for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+                    if slot_matches(&slot_dir, &name_str, ver_str.as_deref()) {
+                        removed_any = true;
+                        freed_total = freed_total.saturating_add(dir_size(&slot_dir));
+                        fs::remove_dir_all(&slot_dir).map_err(SourceLoadError::io(&slot_dir))?;
+                        slots.push(CacheSlot::Git {
+                            url_hash: url_hash.clone(),
+                            commit,
+                        });
+                    }
+                }
+                if fs::read_dir(&url_dir).is_ok_and(|mut it| it.next().is_none()) {
+                    let _ = fs::remove_dir(&url_dir);
+                }
+            }
+
+            // 3. Path namespace (`path/<canonical-path-hash>`).
+            for (path_hash, slot_dir) in sorted_subdirs(&root.join("path")) {
+                if slot_matches(&slot_dir, &name_str, ver_str.as_deref()) {
+                    removed_any = true;
+                    freed_total = freed_total.saturating_add(dir_size(&slot_dir));
+                    fs::remove_dir_all(&slot_dir).map_err(SourceLoadError::io(&slot_dir))?;
+                    slots.push(CacheSlot::Path { path_hash });
+                }
+            }
+
+            Ok((removed_any.then_some(freed_total), slots))
+        },
+    )
     .await
     .map_err(CacheError::from)??;
 
     cache.evict(&name, version.as_ref()).await;
+    for slot in &evicted_slots {
+        cache.evict_slot(slot).await;
+    }
     let label = version.as_ref().map_or_else(
         || format!("{name} (all versions)"),
         |v| format!("{name} {v}"),
@@ -314,7 +370,7 @@ pub async fn cache_status(
                 .collect()
         })
         .transpose()?;
-    let root = cache.root().join("crates");
+    let root = cache.root().to_path_buf();
     Ok(
         tokio::task::spawn_blocking(move || render_status(&root, allowed.as_ref()))
             .await
@@ -322,54 +378,90 @@ pub async fn cache_status(
     )
 }
 
-fn render_status(crates_root: &Path, allowed: Option<&HashSet<String>>) -> String {
-    let mut crate_dirs = sorted_subdirs(crates_root);
-    crate_dirs.retain(|(n, _)| allowed.is_none_or(|set| set.contains(n)));
-    let (mut rows, mut n_crates, mut n_vers, mut total_bytes) = (Vec::new(), 0usize, 0usize, 0u64);
+fn slot_matches(slot_dir: &Path, name: &str, version: Option<&str>) -> bool {
+    let Some(meta) = read_json::<CrateMetadata>(&slot_dir.join("source.json")) else {
+        return false;
+    };
+    meta.crate_name.as_deref() == Some(name)
+        && version.is_none_or(|v| meta.version.as_deref() == Some(v))
+}
 
-    for (name, path) in crate_dirs {
-        let mut any = false;
+fn render_status(cache_root: &Path, allowed: Option<&HashSet<String>>) -> String {
+    let mut entries: Vec<(String, String, PathBuf)> = Vec::new();
+    for (name, path) in sorted_subdirs(&cache_root.join("crates")) {
         for (ver, ver_dir) in sorted_subdirs(&path) {
-            let variants = scan_variants(&ver_dir);
-            let members: Vec<_> = sorted_subdirs(&ver_dir.join("members"))
-                .into_iter()
-                .filter_map(|(m, mp)| {
-                    let v = scan_variants(&mp);
-                    (!v.is_empty()).then_some((m, v))
-                })
-                .collect();
-            if variants.is_empty() && members.is_empty() {
-                continue;
-            }
-            any = true;
-            let size = dir_size(&ver_dir);
-            n_vers += 1;
-            total_bytes = total_bytes.saturating_add(size);
-            let origin = read_json::<CrateMetadata>(&ver_dir.join("source.json"))
-                .map_or_else(|| "cached".into(), |m| m.origin.to_string());
-            let mut block = format!("\n\n## {name} {ver} [{origin}] ({})", human_bytes(size));
-            for (l, b) in variants {
-                let _ = write!(block, "\n- variant `{l}` ({})", human_bytes(b));
-            }
-            for (m, mv) in members {
-                let vs = mv
-                    .iter()
-                    .map(|(l, b)| format!("`{l}` ({})", human_bytes(*b)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let _ = write!(block, "\n- member `{m}`: {vs}");
-            }
-            rows.push(block);
+            entries.push((name.clone(), ver, ver_dir));
         }
-        if any {
-            n_crates += 1;
+    }
+    for (_, url_dir) in sorted_subdirs(&cache_root.join("git")) {
+        for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+            let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
+            let name = meta
+                .as_ref()
+                .and_then(|m| m.crate_name.clone())
+                .unwrap_or_else(|| "git".into());
+            let ver = meta
+                .as_ref()
+                .and_then(|m| m.version.clone())
+                .unwrap_or(commit);
+            entries.push((name, ver, slot_dir));
         }
+    }
+    for (hash, slot_dir) in sorted_subdirs(&cache_root.join("path")) {
+        let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
+        let name = meta
+            .as_ref()
+            .and_then(|m| m.crate_name.clone())
+            .unwrap_or_else(|| "path".into());
+        let ver = meta
+            .as_ref()
+            .and_then(|m| m.version.clone())
+            .unwrap_or(hash);
+        entries.push((name, ver, slot_dir));
+    }
+    entries.retain(|(n, _, _)| allowed.is_none_or(|set| set.contains(n)));
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let (mut rows, mut crates_seen, mut n_vers, mut total_bytes) =
+        (Vec::new(), HashSet::new(), 0usize, 0u64);
+    for (name, ver, ver_dir) in entries {
+        let variants = scan_variants(&ver_dir);
+        let members: Vec<_> = sorted_subdirs(&ver_dir.join("members"))
+            .into_iter()
+            .filter_map(|(m, mp)| {
+                let v = scan_variants(&mp);
+                (!v.is_empty()).then_some((m, v))
+            })
+            .collect();
+        if variants.is_empty() && members.is_empty() {
+            continue;
+        }
+        crates_seen.insert(name.clone());
+        let size = dir_size(&ver_dir);
+        n_vers += 1;
+        total_bytes = total_bytes.saturating_add(size);
+        let origin = read_json::<CrateMetadata>(&ver_dir.join("source.json"))
+            .map_or_else(|| "cached".into(), |m| m.origin.to_string());
+        let mut block = format!("\n\n## {name} {ver} [{origin}] ({})", human_bytes(size));
+        for (l, b) in variants {
+            let _ = write!(block, "\n- variant `{l}` ({})", human_bytes(b));
+        }
+        for (m, mv) in members {
+            let vs = mv
+                .iter()
+                .map(|(l, b)| format!("`{l}` ({})", human_bytes(*b)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(block, "\n- member `{m}`: {vs}");
+        }
+        rows.push(block);
     }
     if rows.is_empty() {
         return "Cache is empty.".into();
     }
     let mut out = format!(
-        "Cache: {n_crates} crate(s), {n_vers} version(s), {}",
+        "Cache: {} crate(s), {n_vers} version(s), {}",
+        crates_seen.len(),
         human_bytes(total_bytes)
     );
     rows.iter().for_each(|b| out.push_str(b));

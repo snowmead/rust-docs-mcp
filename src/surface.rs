@@ -296,6 +296,8 @@ pub(crate) async fn read_resource(
                 version: Some(version.to_string()),
                 path: path.to_string(),
                 include: None,
+                source: None,
+                member: None,
             };
             let md = server
                 .lookup_item(params)
@@ -459,6 +461,7 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
             | SourceError::HttpStatus { url: _, status: _ } => internal_err(err),
         },
         ToolError::Cache(_) => internal_err(err),
+        ToolError::SourceLoad(_) => invalid_err(err),
     }
 }
 

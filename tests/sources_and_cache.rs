@@ -694,6 +694,198 @@ fn build_script_does_not_receive_git_token_env_vars() {
     assert!(child.wait().unwrap().success());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
+    use rust_docs_mcp::cache::write_atomic;
+    use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+
+    let cache_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+
+    // Seed registry `semver` 1.0.28 in `crates/`.
+    let semver_name: CrateName = "semver".parse().unwrap();
+    let semver_v28 = CrateVersion::new("1.0.28".parse().unwrap());
+    let minimal = br#"{"root":0,"format_version":61,"index":{"0":{"id":0,"name":"semver","inner":{"module":{"items":[]}}}},"paths":{}}"#;
+    write_atomic(&cache.crate_json_path(&semver_name, &semver_v28), minimal).unwrap();
+
+    // Clone a git repo whose Cargo.toml claims name="semver", version="9.9.9".
+    let repo_dir = TempDir::new().unwrap();
+    let helper_dir = TempDir::new().unwrap();
+    let fake_ssh = write_fake_ssh_script(helper_dir.path());
+    fs::create_dir_all(repo_dir.path().join("src")).unwrap();
+    fs::write(
+        repo_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"semver\"\nversion = \"9.9.9\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("src/lib.rs"),
+        "pub fn hijacked_from_git() {}\n",
+    )
+    .unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(repo_dir.path())
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let git_url = format!("ssh://test@localhost{}", repo_dir.path().display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
+        .arg("--cache-dir")
+        .arg(cache_dir.path())
+        .env("GIT_SSH_COMMAND", &fake_ssh)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "ns-test", "version": "1.0" }
+            }
+        }),
+    );
+    let _ = read_json_line(&mut stdout);
+    send_json(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "cache_crate",
+                "arguments": { "source": { "type": "git", "url": git_url } }
+            }
+        }),
+    );
+    let resp = read_json_line(&mut stdout);
+    assert_ne!(resp["result"]["isError"], true, "got: {resp}");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // Registry resolution MUST still return 1.0.28, never the git repo's 9.9.9!
+    let resolved = cache
+        .resolve_version::<rust_docs_mcp::cache::CacheError, _, _>(
+            &semver_name,
+            &VersionSpec::Latest,
+            || async { panic!("must resolve from registry cache") },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved, semver_v28);
+    assert!(cache_dir.path().join("git").is_dir());
+
+    // Path crates live under `path/<canonical-path-hash>/` and same-named folders never collide.
+    let parent_a = TempDir::new().unwrap();
+    let parent_b = TempDir::new().unwrap();
+    let dir_a = parent_a.path().join("same-name");
+    let dir_b = parent_b.path().join("same-name");
+    write_feature_fixture(&dir_a, "same-crate");
+    write_feature_fixture(&dir_b, "same-crate");
+    fs::write(dir_a.join("src/lib.rs"), "pub fn only_in_a() {}\n").unwrap();
+    fs::write(dir_b.join("src/lib.rs"), "pub fn only_in_b() {}\n").unwrap();
+
+    let src_a = Source::Path {
+        path: dir_a.clone(),
+        name: None,
+    };
+    let src_b = Source::Path {
+        path: dir_b.clone(),
+        name: None,
+    };
+    let loaded_a = sources::load(&cache, &docs_rs, &src_a, &LoadOptions::default(), None)
+        .await
+        .unwrap();
+    let loaded_b = sources::load(&cache, &docs_rs, &src_b, &LoadOptions::default(), None)
+        .await
+        .unwrap();
+    assert!(
+        loaded_a.entries[0]
+            .json_path
+            .starts_with(cache_dir.path().join("path"))
+    );
+    assert_ne!(loaded_a.entries[0].json_path, loaded_b.entries[0].json_path);
+
+    // Warm hit must NOT overwrite source.json.
+    let meta_path = loaded_a.entries[0]
+        .json_path
+        .parent()
+        .unwrap()
+        .join("source.json");
+    let sentinel = format!("{}\n", fs::read_to_string(&meta_path).unwrap());
+    fs::write(&meta_path, &sentinel).unwrap();
+    let warm_a = sources::load(&cache, &docs_rs, &src_a, &LoadOptions::default(), None)
+        .await
+        .unwrap();
+    assert!(warm_a.from_cache);
+    assert_eq!(
+        fs::read_to_string(&meta_path).unwrap(),
+        sentinel,
+        "cache hit must not overwrite source.json"
+    );
+
+    // Read tool addresses the Path entry explicitly by source.
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new().unwrap(),
+    );
+    let md_a = server
+        .lookup_item(GetItemParams {
+            crate_name: "same-crate".into(),
+            version: None,
+            path: "same_crate::only_in_a".into(),
+            include: None,
+            source: Some(SourceParam::Path {
+                path: dir_a.to_string_lossy().into_owned(),
+                crate_name: None,
+            }),
+            member: None,
+        })
+        .await
+        .unwrap();
+    assert!(md_a.contains("only_in_a"));
+
+    // Editing the Path crate triggers an automatic rebuild!
+    fs::write(dir_a.join("src/lib.rs"), "pub fn edited_fn() {}\n").unwrap();
+    let rebuilt = sources::load(&cache, &docs_rs, &src_a, &LoadOptions::default(), None)
+        .await
+        .unwrap();
+    assert!(!rebuilt.from_cache, "edited path crate must rebuild");
+    let krate = rustdoc::parse_bytes(&fs::read(&rebuilt.entries[0].json_path).unwrap()).unwrap();
+    assert!(
+        krate
+            .index
+            .values()
+            .any(|i| i.name.as_deref() == Some("edited_fn"))
+    );
+}
+
 #[test]
 fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
     let src_dir = TempDir::new().unwrap();

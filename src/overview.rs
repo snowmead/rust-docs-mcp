@@ -1,11 +1,13 @@
 //! Compact crate overview: rustdoc module tree, features, direct dependencies,
 //! and local `cargo metadata` dependency trees.
 
-use crate::cache::{self, CacheError, DocsCache};
+use crate::cache::{self, CacheError, CacheSlot, DocsCache};
+use crate::cache_tools::{self, SourceParam};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, ItemPath, VersionSpec};
 use crate::query;
 use crate::rustdoc::{Crate, Item, ItemId, ItemKind, Lenient, Visibility};
+use crate::sources::{self, CrateMetadata as SourceCrateMeta, Source};
 use reqwest::StatusCode;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,12 @@ pub struct CrateOverviewParams {
     pub max_depth: Option<usize>,
     /// Optional module or item path to focus `structure` on (for example `"builder"` or `"clap::builder"`).
     pub focus: Option<String>,
+    /// Optional explicit source (`registry`, `git`, or `path`) to inspect cached Git or Path entries.
+    #[serde(default)]
+    pub source: Option<SourceParam>,
+    /// Optional workspace member name when inspecting a multi-crate Git or Path workspace.
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 /// Builds a compact Markdown overview for a crate according to `params`.
@@ -65,26 +73,70 @@ pub async fn crate_overview(
     params: CrateOverviewParams,
 ) -> Result<String, String> {
     let name: CrateName = params.crate_name.parse().map_err(err)?;
-    let spec: VersionSpec = params
-        .version
-        .as_deref()
-        .map_or(Ok(VersionSpec::Latest), str::parse)
-        .map_err(err)?;
     let focus: Option<ItemPath> = params
         .focus
         .as_deref()
         .map(str::parse)
         .transpose()
         .map_err(err)?;
-    let ver = cache
-        .resolve_version(&name, &spec, || async {
-            source
-                .resolve_version(&name, &spec)
-                .await
-                .map_err(LoadErr::from)
-        })
-        .await
+    let explicit = params
+        .source
+        .map(cache_tools::parse_source_param)
+        .transpose()
         .map_err(err)?;
+
+    let (slot, member, ver, is_registry) = match explicit {
+        Some(
+            ref src @ (Source::Git {
+                url: _,
+                reference: _,
+                name: _,
+            }
+            | Source::Path { path: _, name: _ }),
+        ) => {
+            let (slot, member, ver) =
+                sources::resolve_cached_source(cache, src, &name, params.member.as_deref())
+                    .map_err(err)?;
+            (slot, member, ver, false)
+        }
+        Some(Source::Registry {
+            name: reg_name,
+            version: reg_spec,
+        }) => {
+            let ver = cache
+                .resolve_version(&reg_name, &reg_spec, || async {
+                    source
+                        .resolve_version(&reg_name, &reg_spec)
+                        .await
+                        .map_err(LoadErr::from)
+                })
+                .await
+                .map_err(err)?;
+            (CacheSlot::registry(reg_name, ver.clone()), None, ver, true)
+        }
+        None => {
+            let spec: VersionSpec = params
+                .version
+                .as_deref()
+                .map_or(Ok(VersionSpec::Latest), str::parse)
+                .map_err(err)?;
+            let ver = cache
+                .resolve_version(&name, &spec, || async {
+                    source
+                        .resolve_version(&name, &spec)
+                        .await
+                        .map_err(LoadErr::from)
+                })
+                .await
+                .map_err(err)?;
+            (
+                CacheSlot::registry(name.clone(), ver.clone()),
+                None,
+                ver,
+                true,
+            )
+        }
+    };
 
     let defaults = [
         OverviewSection::Structure,
@@ -95,15 +147,26 @@ pub async fn crate_overview(
     let mut out = format!("# {name} {ver}\n");
 
     if sections.contains(&OverviewSection::Structure) {
-        let krate = cache
-            .get_or_load(&name, &ver, || async {
-                source
-                    .fetch_rustdoc_json(&name, &ver)
-                    .await
-                    .map_err(LoadErr::from)
-            })
-            .await
-            .map_err(err)?;
+        let krate = if is_registry {
+            cache
+                .get_or_load(&name, &ver, || async {
+                    source
+                        .fetch_rustdoc_json(&name, &ver)
+                        .await
+                        .map_err(LoadErr::from)
+                })
+                .await
+                .map_err(err)?
+        } else {
+            cache
+                .get_cached_slot(&slot, member.as_deref(), None)
+                .await
+                .ok_or_else(|| {
+                    format!(
+                        "cached docs not found for `{name}` in requested source; call `cache_crate` first"
+                    )
+                })?
+        };
         let tree = render_structure(&krate, &name, &ver, focus.as_ref(), params.max_depth)?;
         let _ = writeln!(out, "\n## Structure\n\n```text\n{tree}\n```");
     }
@@ -112,7 +175,7 @@ pub async fn crate_overview(
         .iter()
         .any(|s| !matches!(s, OverviewSection::Structure))
     {
-        let meta = load_metadata(cache, &name, &ver).await?;
+        let meta = load_metadata(cache, &slot, &name, &ver, is_registry).await?;
         if sections.contains(&OverviewSection::Features) {
             let _ = writeln!(out, "\n## Features\n\n{}", meta.features);
         }
@@ -440,14 +503,12 @@ impl<'a> StructureCtx<'a> {
 
 async fn load_metadata(
     cache: &DocsCache,
+    slot: &CacheSlot,
     name: &CrateName,
     version: &CrateVersion,
+    allow_sparse_index: bool,
 ) -> Result<CrateMetadata, String> {
-    let json_path = cache.crate_json_path(name, version);
-    let crate_dir = json_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
+    let crate_dir = cache.slot_dir(slot);
     let meta_path = crate_dir.join("metadata.json");
     let (dir, n, v) = (crate_dir, name.clone(), version.clone());
 
@@ -456,6 +517,11 @@ async fn load_metadata(
         .map_err(err)??
     {
         return Ok(meta);
+    }
+    if !allow_sparse_index {
+        return Err(format!(
+            "local source metadata unavailable for `{name}` {version}"
+        ));
     }
 
     let client = HTTP_CLIENT
@@ -495,7 +561,11 @@ fn load_disk_metadata(
     name: &CrateName,
     version: &CrateVersion,
 ) -> Result<Option<CrateMetadata>, String> {
-    let manifest = crate_dir.join("source").join("Cargo.toml");
+    let manifest = sources::read_json::<SourceCrateMeta>(&crate_dir.join("source.json"))
+        .and_then(|m| m.source_path)
+        .map(|p| if p.is_file() { p } else { p.join("Cargo.toml") })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| crate_dir.join("source").join("Cargo.toml"));
     let meta_path = crate_dir.join("metadata.json");
     let has_local = manifest.is_file();
     if let Some(cached) = fs::read(&meta_path)

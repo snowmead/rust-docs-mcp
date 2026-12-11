@@ -1,10 +1,13 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
 use crate::cache::{CacheError, DocsCache};
-use crate::cache_tools::{self, CacheCrateParams, CacheStatusParams, RemoveCrateParams};
+use crate::cache_tools::{
+    self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
+};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, ItemPath, VersionSpec};
 use crate::query::{self, IncludeSection, QueryError};
+use crate::sources::{self, Source, SourceLoadError};
 use crate::surface;
 use rmcp::ErrorData;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -50,13 +53,16 @@ pub enum ToolError {
     /// Item lookup failed inside the parsed crate.
     #[error(transparent)]
     Query(#[from] QueryError),
+    /// Explicit Git or Path source lookup failed.
+    #[error(transparent)]
+    SourceLoad(#[from] SourceLoadError),
 }
 
 /// Wire parameters for the `get_item` tool (shared by MCP and CLI `call`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub struct GetItemParams {
-    /// Crate name on crates.io (for example `"serde"`).
+    /// Crate name (for example `"serde"`).
     #[serde(rename = "crate")]
     pub crate_name: String,
     /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`).
@@ -65,6 +71,12 @@ pub struct GetItemParams {
     pub path: String,
     /// Sections to include (`"signature"`, `"docs"`, `"methods"`). Defaults to all three.
     pub include: Option<Vec<IncludeSection>>,
+    /// Optional explicit source (`registry`, `git`, or `path`) to address cached Git or Path entries.
+    #[serde(default)]
+    pub source: Option<SourceParam>,
+    /// Optional workspace member name when reading a multi-crate Git or Path workspace.
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 /// MCP `ServerHandler` exposing the `rust-docs-mcp` tools.
@@ -201,22 +213,72 @@ impl McpServer {
         params: GetItemParams,
     ) -> Result<RenderedItem, ToolError> {
         let crate_name: CrateName = params.crate_name.parse()?;
-        let version: VersionSpec = match params.version.as_deref() {
-            Some(raw) => raw.parse()?,
-            None => VersionSpec::Latest,
-        };
         let path: ItemPath = params.path.parse()?;
-        let resolved_version = self.resolve_version(&crate_name, &version).await?;
+        let explicit = params
+            .source
+            .map(cache_tools::parse_source_param)
+            .transpose()?;
 
-        let krate = self
-            .cache
-            .get_or_load(&crate_name, &resolved_version, || async {
-                self.source
-                    .fetch_rustdoc_json(&crate_name, &resolved_version)
+        let (resolved_version, krate) = match explicit {
+            Some(
+                ref src @ (Source::Git {
+                    url: _,
+                    reference: _,
+                    name: _,
+                }
+                | Source::Path { path: _, name: _ }),
+            ) => {
+                let (slot, member, ver) = sources::resolve_cached_source(
+                    &self.cache,
+                    src,
+                    &crate_name,
+                    params.member.as_deref(),
+                )?;
+                let krate = self
+                    .cache
+                    .get_cached_slot(&slot, member.as_deref(), None)
                     .await
-                    .map_err(ToolError::from)
-            })
-            .await?;
+                    .ok_or_else(|| {
+                        SourceLoadError::Invalid(format!(
+                            "cached docs not found for `{crate_name}` in requested source; call `cache_crate` first"
+                        ))
+                    })?;
+                (ver, krate)
+            }
+            Some(Source::Registry {
+                name: reg_name,
+                version: reg_spec,
+            }) => {
+                let ver = self.resolve_version(&reg_name, &reg_spec).await?;
+                let krate = self
+                    .cache
+                    .get_or_load(&reg_name, &ver, || async {
+                        self.source
+                            .fetch_rustdoc_json(&reg_name, &ver)
+                            .await
+                            .map_err(ToolError::from)
+                    })
+                    .await?;
+                (ver, krate)
+            }
+            None => {
+                let version: VersionSpec = match params.version.as_deref() {
+                    Some(raw) => raw.parse()?,
+                    None => VersionSpec::Latest,
+                };
+                let ver = self.resolve_version(&crate_name, &version).await?;
+                let krate = self
+                    .cache
+                    .get_or_load(&crate_name, &ver, || async {
+                        self.source
+                            .fetch_rustdoc_json(&crate_name, &ver)
+                            .await
+                            .map_err(ToolError::from)
+                    })
+                    .await?;
+                (ver, krate)
+            }
+        };
 
         let resolved_item = query::resolve_item(&krate, &crate_name, &resolved_version, &path)?;
         let default_sections = IncludeSection::default_set();
