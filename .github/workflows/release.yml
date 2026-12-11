@@ -106,6 +106,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           flags=(--generate-notes --title "${GITHUB_REF_NAME}")
           if [[ "${GITHUB_REF_NAME}" == *-* ]]; then

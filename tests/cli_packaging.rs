@@ -2390,3 +2390,15 @@ async fn attestation_verification_uses_gh_when_present_and_falls_back_when_absen
     );
     assert_eq!(fs::read(sh_fallback_dir.join("rust-docs-mcp")).unwrap(), payload);
 }
+
+#[test]
+fn release_workflow_sets_gh_repo_for_release_create() {
+    let wf = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release.yml"),
+    )
+    .unwrap();
+    assert!(
+        wf.contains("GH_REPO: ${{ github.repository }}"),
+        "publish step must set GH_REPO so gh release create works without a git checkout"
+    );
+}
