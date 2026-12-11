@@ -44,7 +44,10 @@
           filter = path: type:
             (craneLib.filterCargoSources path type)
             || (pkgs.lib.hasInfix "/tests/fixtures" path)
-            || (baseNameOf path == "install.sh");
+            || (baseNameOf path == "install.sh")
+            || (pkgs.lib.hasSuffix "/.github" path)
+            || (pkgs.lib.hasSuffix "/.github/workflows" path)
+            || (pkgs.lib.hasSuffix "/.github/workflows/release.yml" path);
         };
 
         commonArgs = {
@@ -52,6 +55,7 @@
           inherit src;
           strictDeps = true;
           nativeBuildInputs = [pkgs.cmake];
+          nativeCheckInputs = [pkgs.curl pkgs.python3 pkgs.jq];
         };
 
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
