@@ -799,11 +799,7 @@ async fn load_inner(
                 )));
             }
             let canon = fs::canonicalize(path).map_err(io_err(path))?;
-            let canon_dir = if canon.is_file() {
-                canon.parent().unwrap_or(&canon).to_path_buf()
-            } else {
-                canon.clone()
-            };
+            let canon_dir = canonical_dir(&canon);
             let slot = CacheSlot::path(&canon_dir);
             let _slot_lock = cache.lock_slot(&slot).await?;
             emit_progress(
@@ -1876,12 +1872,7 @@ pub(crate) fn resolve_cached_source(
     let slot = match source {
         Source::Path { path, name: _ } => {
             let canon = fs::canonicalize(path).map_err(io_err(path))?;
-            let canon_dir = if canon.is_file() {
-                canon.parent().unwrap_or(&canon).to_path_buf()
-            } else {
-                canon
-            };
-            let slot = CacheSlot::path(&canon_dir);
+            let slot = CacheSlot::path(&canonical_dir(&canon));
             if !cache.slot_dir(&slot).is_dir() {
                 return Err(SourceLoadError::Invalid(format!(
                     "path source `{}` is not cached; call `cache_crate` first",
@@ -1918,6 +1909,13 @@ pub(crate) fn resolve_cached_source(
             candidates.sort_by(|a, b| a.0.cmp(&b.0));
             let has_commit = |commit: &str| candidates.iter().any(|(c, _, _)| c == commit);
             let label = reference.label();
+            let by_label = || {
+                refs_index
+                    .refs
+                    .get(&label)
+                    .filter(|e| has_commit(&e.commit))
+                    .map(|e| e.commit.clone())
+            };
             let newest_matching_meta = |want: &str| {
                 candidates
                     .iter()
@@ -1932,13 +1930,7 @@ pub(crate) fn resolve_cached_source(
                         c == r || (is_hex && r.len() > c.len() && r.starts_with(c.as_str()))
                     }) {
                         Some(c.clone())
-                    } else if let Some(c) = refs_index
-                        .refs
-                        .get(&label)
-                        .filter(|e| has_commit(&e.commit))
-                        .map(|e| e.commit.clone())
-                        .or_else(|| newest_matching_meta(&label))
-                    {
+                    } else if let Some(c) = by_label().or_else(|| newest_matching_meta(&label)) {
                         Some(c)
                     } else if is_hex && r.len() >= 4 {
                         let matches: Vec<&str> = candidates
@@ -1960,17 +1952,10 @@ pub(crate) fn resolve_cached_source(
                         None
                     }
                 }
-                GitRef::Branch(_) | GitRef::Tag(_) => refs_index
-                    .refs
-                    .get(&label)
-                    .filter(|e| has_commit(&e.commit))
-                    .map(|e| e.commit.clone())
-                    .or_else(|| newest_matching_meta(&label)),
-                GitRef::Default => refs_index
-                    .refs
-                    .get(&label)
-                    .filter(|e| has_commit(&e.commit))
-                    .map(|e| e.commit.clone())
+                GitRef::Branch(_) | GitRef::Tag(_) => {
+                    by_label().or_else(|| newest_matching_meta(&label))
+                }
+                GitRef::Default => by_label()
                     .or_else(|| {
                         refs_index
                             .refs
@@ -2196,6 +2181,14 @@ fn collect_source_files(
         }
     }
     Ok(true)
+}
+
+fn canonical_dir(canon: &Path) -> PathBuf {
+    if canon.is_file() {
+        canon.parent().unwrap_or(canon).to_path_buf()
+    } else {
+        canon.to_path_buf()
+    }
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
