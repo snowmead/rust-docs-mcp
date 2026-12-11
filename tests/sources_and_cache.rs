@@ -822,7 +822,16 @@ fn git_source_clones_branch_and_tag_offline_and_builds_docs() {
     let dev_resp = read_json_line(&mut stdout);
     assert_ne!(dev_resp["result"]["isError"], true, "got: {dev_resp}");
     let dev_text = dev_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        dev_text.contains("git-demo 0.1.0+git."),
+        "expected 0.1.0+git. version in:\n{dev_text}"
+    );
     assert!(dev_text.contains("git (branch:dev @"), "got:\n{dev_text}");
+    let dev_ver = dev_text
+        .split_whitespace()
+        .find(|w| w.starts_with("0.1.0+git."))
+        .unwrap()
+        .to_owned();
 
     send_json(
         &mut stdin,
@@ -841,7 +850,17 @@ fn git_source_clones_branch_and_tag_offline_and_builds_docs() {
     let tag_resp = read_json_line(&mut stdout);
     assert_ne!(tag_resp["result"]["isError"], true, "got: {tag_resp}");
     let tag_text = tag_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        tag_text.contains("git-demo 0.1.0+git."),
+        "expected 0.1.0+git. version in:\n{tag_text}"
+    );
     assert!(tag_text.contains("git (tag:v0.1.0 @"), "got:\n{tag_text}");
+    let tag_ver = tag_text
+        .split_whitespace()
+        .find(|w| w.starts_with("0.1.0+git."))
+        .unwrap()
+        .to_owned();
+    assert_ne!(dev_ver, tag_ver, "branch and tag commits must differ");
 
     drop(stdin);
     assert!(child.wait().unwrap().success());
@@ -1562,6 +1581,288 @@ async fn concurrent_loads_and_force_serialize_under_single_flight_lock() {
 }
 
 #[cfg(unix)]
+#[test]
+fn concurrent_git_and_registry_loads_serialize_under_single_flight_lock() {
+    use rust_docs_mcp::cache::write_atomic;
+
+    let call_cache_crate =
+        |cache_dir: &Path, args: Value, extra_env: &[(&str, String)]| -> String {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"));
+            cmd.arg("--cache-dir")
+                .arg(cache_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            send_json(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": { "name": "race-client", "version": "1.0" }
+                    }
+                }),
+            );
+            let _ = read_json_line(&mut stdout);
+            send_json(
+                &mut stdin,
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            );
+            send_json(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "cache_crate", "arguments": args }
+                }),
+            );
+            let resp = read_json_line(&mut stdout);
+            drop(stdin);
+            assert!(child.wait().unwrap().success());
+            assert_ne!(resp["result"]["isError"], true, "got: {resp}");
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+    // 1. Concurrent Git loads across two OS processes sharing one cache dir.
+    let repo_dir = TempDir::new().unwrap();
+    let git_cache_dir = TempDir::new().unwrap();
+    let helper_dir = TempDir::new().unwrap();
+    let fake_ssh = write_fake_ssh_script(helper_dir.path());
+    write_feature_fixture(repo_dir.path(), "git-race");
+    fs::write(
+        repo_dir.path().join("build.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_millis(250)); }\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-m", "init"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(repo_dir.path())
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    let git_url = format!("ssh://test@localhost{}", repo_dir.path().display());
+    let ssh_str = fake_ssh.to_string_lossy().into_owned();
+    let (g1, g2) = std::thread::scope(|s| {
+        let t1 = s.spawn(|| {
+            call_cache_crate(
+                git_cache_dir.path(),
+                json!({ "source": { "type": "git", "url": git_url } }),
+                &[("GIT_SSH_COMMAND", ssh_str.clone())],
+            )
+        });
+        let t2 = s.spawn(|| {
+            call_cache_crate(
+                git_cache_dir.path(),
+                json!({ "source": { "type": "git", "url": git_url } }),
+                &[("GIT_SSH_COMMAND", ssh_str.clone())],
+            )
+        });
+        (t1.join().unwrap(), t2.join().unwrap())
+    });
+    assert_ne!(
+        g1.starts_with("Already cached:"),
+        g2.starts_with("Already cached:"),
+        "expected one git build and one cache hit:\n1: {g1}\n2: {g2}"
+    );
+
+    // Concurrent force + normal git load also serialize cleanly.
+    let (gf, gn) = std::thread::scope(|s| {
+        let t1 = s.spawn(|| {
+            call_cache_crate(
+                git_cache_dir.path(),
+                json!({ "source": { "type": "git", "url": git_url }, "force": true }),
+                &[("GIT_SSH_COMMAND", ssh_str.clone())],
+            )
+        });
+        let t2 = s.spawn(|| {
+            call_cache_crate(
+                git_cache_dir.path(),
+                json!({ "source": { "type": "git", "url": git_url } }),
+                &[("GIT_SSH_COMMAND", ssh_str.clone())],
+            )
+        });
+        (t1.join().unwrap(), t2.join().unwrap())
+    });
+    assert!(gf.contains("git-race"));
+    assert!(gn.contains("git-race"));
+
+    // 2. Concurrent Registry loads (using local crates.io CARGO_HOME dir + explicit feature variant).
+    let reg_cache_dir = TempDir::new().unwrap();
+    let cargo_home = TempDir::new().unwrap();
+    let reg_src = cargo_home
+        .path()
+        .join("registry/src/index.crates.io-6f17d22bba15001f/reg-race-0.1.0");
+    fs::create_dir_all(reg_src.join("src")).unwrap();
+    fs::write(
+        reg_src.join("Cargo.toml"),
+        "[package]\nname = \"reg-race\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        reg_src.join("build.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_millis(250)); }\n",
+    )
+    .unwrap();
+    fs::write(reg_src.join("src/lib.rs"), "pub fn reg_fn() {}\n").unwrap();
+    // Seed default docs.json so exact version 0.1.0 resolves offline without crates.io HTTP.
+    let reg_cache = DocsCache::new(reg_cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let minimal = br#"{"root":0,"format_version":61,"index":{"0":{"id":0,"name":"reg_race","inner":{"module":{"items":[]}}}},"paths":{}}"#;
+    write_atomic(
+        &reg_cache.crate_json_path(
+            &"reg-race".parse().unwrap(),
+            &CrateVersion::new("0.1.0".parse().unwrap()),
+        ),
+        minimal,
+    )
+    .unwrap();
+    let ch_str = cargo_home.path().to_string_lossy().into_owned();
+    let (r1, r2) = std::thread::scope(|s| {
+        let t1 = s.spawn(|| {
+            call_cache_crate(
+                reg_cache_dir.path(),
+                json!({
+                    "source": { "type": "registry", "crate": "reg-race", "version": "0.1.0" },
+                    "all_features": true
+                }),
+                &[("CARGO_HOME", ch_str.clone())],
+            )
+        });
+        let t2 = s.spawn(|| {
+            call_cache_crate(
+                reg_cache_dir.path(),
+                json!({
+                    "source": { "type": "registry", "crate": "reg-race", "version": "0.1.0" },
+                    "all_features": true
+                }),
+                &[("CARGO_HOME", ch_str.clone())],
+            )
+        });
+        (t1.join().unwrap(), t2.join().unwrap())
+    });
+    assert_ne!(
+        r1.starts_with("Already cached:"),
+        r2.starts_with("Already cached:"),
+        "expected one registry build and one cache hit:\n1: {r1}\n2: {r2}"
+    );
+}
+
+#[tokio::test]
+async fn remove_crate_waits_for_in_progress_build_slot_lock() {
+    use std::sync::Arc;
+
+    let src_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let marker = cache_dir.path().join("building");
+    fs::create_dir_all(src_dir.path().join("src")).unwrap();
+    fs::write(
+        src_dir.path().join("Cargo.toml"),
+        "[package]\nname = \"lock-rm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(src_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let cache = Arc::new(DocsCache::new(
+        cache_dir.path().to_path_buf(),
+        DEFAULT_LRU_CAPACITY,
+    ));
+    let docs_rs = DocsRsClient::new().unwrap();
+    let source = Source::Path {
+        path: src_dir.path().to_path_buf(),
+        name: None,
+    };
+    // Initial cache so the slot exists on disk for remove_crate to discover.
+    sources::load(&cache, &docs_rs, &source, &LoadOptions::default(), None)
+        .await
+        .unwrap();
+
+    // Add a slow build.rs that signals once the build holds the slot lock.
+    fs::write(
+        src_dir.path().join("build.rs"),
+        format!(
+            "fn main() {{ std::fs::write(\"{}\", \"1\").unwrap(); std::thread::sleep(std::time::Duration::from_millis(600)); }}\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    let build_cache = Arc::clone(&cache);
+    let build_docs = docs_rs.clone();
+    let build_source = source.clone();
+    let build_task = tokio::spawn(async move {
+        let res = sources::load(
+            &build_cache,
+            &build_docs,
+            &build_source,
+            &LoadOptions {
+                features: FeatureOptions::Auto,
+                members: None,
+                force: true,
+                deadline: None,
+            },
+            None,
+        )
+        .await;
+        (res, Instant::now())
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    while !marker.is_file() {
+        assert!(Instant::now() < wait_deadline, "build.rs did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let rm_cache = Arc::clone(&cache);
+    let rm_task = tokio::spawn(async move {
+        let res = remove_crate(
+            &rm_cache,
+            RemoveCrateParams {
+                crate_name: "lock-rm".into(),
+                version: None,
+            },
+        )
+        .await;
+        (res, Instant::now())
+    });
+
+    let (build_res, build_done_at) = build_task.await.unwrap();
+    let (rm_res, rm_done_at) = rm_task.await.unwrap();
+    assert!(
+        build_res.is_ok(),
+        "build failed during concurrent remove: {build_res:?}"
+    );
+    let rm_msg = rm_res.unwrap();
+    assert!(rm_msg.starts_with("Removed lock-rm"), "got: {rm_msg}");
+    assert!(
+        rm_done_at >= build_done_at,
+        "remove_crate must wait for the slot lock held by the active build"
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn cancel_kills_entire_process_group_leaving_no_orphan() {
     let src_dir = TempDir::new().unwrap();
@@ -1645,24 +1946,57 @@ async fn cancel_kills_entire_process_group_leaving_no_orphan() {
 fn cancel_git_clone_leaves_no_staging_dir() {
     use std::os::unix::fs::PermissionsExt as _;
 
+    // Create a real local git repo so `git clone` completes and cancellation hits `inspect_manifest`
+    // (which leaked `staging/.tmp*` before M7).
+    let repo_dir = TempDir::new().unwrap();
     let cache_dir = TempDir::new().unwrap();
     let helper_dir = TempDir::new().unwrap();
-    let started_marker = helper_dir.path().join("started");
-    let slow_ssh = helper_dir.path().join("slow-ssh.sh");
+    let fake_ssh = write_fake_ssh_script(helper_dir.path());
+    write_feature_fixture(repo_dir.path(), "cancel-meta");
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."],
+        &["commit", "-m", "init"],
+    ] {
+        let out = Command::new("git")
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .current_dir(repo_dir.path())
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let started_marker = helper_dir.path().join("metadata_started");
+    let fake_bin = helper_dir.path().join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let cargo_wrap = fake_bin.join("cargo");
     fs::write(
-        &slow_ssh,
+        &cargo_wrap,
         format!(
-            "#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n",
+            "#!/bin/sh\nif [ \"$1\" = \"metadata\" ]; then\n  touch \"{}\"\n  exec sleep 30\nfi\nexec \"{real_cargo}\" \"$@\"\n",
             started_marker.display()
         ),
     )
     .unwrap();
-    fs::set_permissions(&slow_ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&cargo_wrap, fs::Permissions::from_mode(0o700)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let git_url = format!("ssh://test@localhost{}", repo_dir.path().display());
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
         .arg("--cache-dir")
         .arg(cache_dir.path())
-        .env("GIT_SSH_COMMAND", &slow_ssh)
+        .env("GIT_SSH_COMMAND", &fake_ssh)
+        .env("PATH", &path_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1700,7 +2034,7 @@ fn cancel_git_clone_leaves_no_staging_dir() {
             "params": {
                 "name": "cache_crate",
                 "arguments": {
-                    "source": { "type": "git", "url": "ssh://test@localhost/nonexistent/repo" }
+                    "source": { "type": "git", "url": git_url }
                 }
             }
         }),
@@ -1708,9 +2042,12 @@ fn cancel_git_clone_leaves_no_staging_dir() {
     let created = read_json_line(&mut stdout);
     let task_id = created["result"]["taskId"].as_str().unwrap().to_owned();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !started_marker.is_file() {
-        assert!(Instant::now() < deadline, "git clone did not start in time");
+        assert!(
+            Instant::now() < deadline,
+            "cargo metadata (inspect_manifest) did not start in time"
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 
@@ -1745,7 +2082,7 @@ fn cancel_git_clone_leaves_no_staging_dir() {
         .collect();
     assert!(
         staging_entries.is_empty(),
-        "staging directory must be empty after cancel, found: {staging_entries:?}"
+        "staging directory must be empty after cancel during inspect_manifest, found: {staging_entries:?}"
     );
 }
 
