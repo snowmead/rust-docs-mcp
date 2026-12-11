@@ -1,379 +1,168 @@
 [![rust-docs banner](./assets/rust_docs_banner.jpeg)](https://github.com/snowmead/rust-docs-mcp)
 
-# Rustdocs MCP Server
-
 [![Crates.io](https://img.shields.io/crates/v/rust-docs-mcp.svg)](https://crates.io/crates/rust-docs-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Server-7289DA?logo=discord&logoColor=white)](https://discord.gg/ak2yTNN7)
-[![Build Status](https://github.com/snowmead/rust-docs-mcp/workflows/Rust/badge.svg)](https://github.com/snowmead/rust-docs-mcp/actions)
+[![CI](https://github.com/snowmead/rust-docs-mcp/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/snowmead/rust-docs-mcp/actions/workflows/rust.yml)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/snowmead/rust-docs-mcp)
 
-_Rust is the language of AI_
+# rust-docs-mcp
 
-An MCP (Model Context Protocol) server that provides comprehensive access to
-Rust crate documentation, source code analysis, dependency trees, and module
-structure visualization. Built for agents to gain quality insights into Rust
-projects and build with confidence.
+rust-docs-mcp is an MCP (Model Context Protocol) server that gives AI agents
+accurate documentation for any version of any Rust crate. It reads rustdoc
+JSON, the machine-readable form of a crate's docs, from docs.rs or from a local
+build. It answers with compact signatures, docs, methods, and source code.
 
-## Warning
+## Install
 
-This is an entirely vibe coded project and was created as an experiment to see if LLMs can build a fully functional tool without human oversight.
+### Prebuilt binary
 
-## The Problem: Agents Building in the Dark
-
-The rise of AI agents has revolutionized software development, with new tools
-and libraries emerging at an unprecedented pace. However, this rapid evolution
-creates a critical challenge: **agents cannot reliably build with tools they
-weren't trained on**.
-
-When an agent tries to use a new Rust crate:
-
-- 🚫 **Training data is outdated** — The model hasn't seen recent crates or API
-  changes
-- 🚫 **Documentation scraping is inefficient** — Web scraping GitHub or docs.rs
-  is slow and unreliable
-- 🚫 **Examples aren't enough** — Copy-pasting README examples provides
-  surface-level understanding
-- 🚫 **Internal structure is opaque** — Agents can't explore how modules,
-  traits, and types interconnect
-
-This leads to frustrated developers watching their agents fail repeatedly,
-guessing at APIs, and producing broken code.
-
-## The Solution: Deep Crate Intelligence
-
-This MCP server gives agents the tools they need to **truly understand** Rust
-crates:
-
-- 🔍 **Explore internal structure** — Navigate module hierarchies and type
-  relationships
-- 📖 **Access complete documentation** — Full rustdoc with signatures, fields,
-  and methods
-- 🔗 **Trace dependencies** — Understand what a crate depends on and why
-- 💾 **Work offline** — Cache crates locally for instant, reliable access
-- 🎯 **Query precisely** — Search by pattern, kind, or path to find exactly
-  what's needed
-
-With these capabilities, agents can build confidently with any Rust crate — even
-ones released yesterday.
-
-## Agent Capabilities
-
-- [x] **Multi-source caching** — crates.io, GitHub repositories, local
-      filesystem paths
-- [x] **Workspace support** — Individual member analysis and caching for cargo
-      workspaces
-- [x] **Documentation search** — Pattern matching with kind/path filtering and
-      preview modes
-- [x] **Item inspection** — Detailed signatures, fields, methods, and
-      documentation strings
-- [x] **Source code access** — Line-level precision with parameterized
-      surrounding context
-- [x] **Dependency analysis** — Direct and transitive dependency trees with
-      metadata
-- [x] **Module structure** — Hierarchical tree generation via cargo-modules
-      integration
-- [x] **Offline operation** — Full functionality after initial crate caching
-- [x] **Token management** — Response truncation and preview modes for LLM
-      compatibility
-
-## MCP Tools
-
-### Cache Management
-
-- `cache_crate` - Download and cache a crate from various sources. Set
-  `source_type` to one of: `cratesio`, `github`, or `local`
-  - **For cratesio**: Provide `version` (e.g., `{crate_name: "serde", source_type: "cratesio", version: "1.0.215"}`)
-  - **For github**: Provide `github_url` and either `branch` OR `tag` (e.g., `{crate_name: "my-crate", source_type: "github", github_url: "https://github.com/user/repo", tag: "v1.0.0"}`)
-  - **For local**: Provide `path`, optional `version` (e.g., `{crate_name: "my-crate", source_type: "local", path: "~/projects/my-crate"}`)
-  - **Optional `features`**: Specific features to enable instead of `--all-features`. Use for crates with mutually exclusive features (e.g., `{crate_name: "leptos-use", source_type: "cratesio", version: "0.15.8", features: ["axum"]}`)
-- `remove_crate` - Remove cached crate versions to free disk space
-- `list_cached_crates` - View all cached crates with versions and sizes
-- `list_crate_versions` - List cached versions for a specific crate
-- `get_crates_metadata` - Batch metadata queries for multiple crates
-- `cache_operations` - Manage and monitor background caching operations (list, status, cancel, clear)
-
-Crates.io downloads require an exact version, such as `9.3.1`. If a version is
-rejected, the error lists available non-yanked releases in descending semver
-order. Choose one and retry. Partial versions such as `9` and `9.3` never select
-a release automatically. Cached GitHub and local source versions keep their
-original identifiers.
-
-### Documentation Queries
-
-- `list_crate_items` - Browse all items in a crate with optional filtering
-- `search_items` - Full search with complete documentation (may hit token
-  limits)
-- `search_items_preview` - Lightweight search returning only IDs, names, and
-  types
-- `get_item_details` - Detailed information about specific items (signatures,
-  fields, etc.)
-- `get_item_docs` - Extract just the documentation string for an item
-- `get_item_source` - View source code with configurable context lines
-
-### Dependency Analysis
-
-- `get_dependencies` - Analyze direct and transitive dependencies with filtering
-
-### Structure Analysis
-
-- `structure` - Generate hierarchical module tree using integrated cargo-modules
-
-### Search
-
-- `search_items_fuzzy` - Fuzzy search with typo tolerance and semantic
-  similarity
-
-### Feature selection and re-exports
-
-Cache, documentation, search, and dependency tools accept the same three fields:
-
-| Request | Build behavior |
-| --- | --- |
-| All three fields omitted | Try all features, then Cargo defaults, then no defaults |
-| `features: ["axum"]` | Enable only `axum`, without defaults or fallback |
-| `features: ["axum"], no_default_features: false` | Add `axum` to Cargo defaults |
-| `features: []` or `no_default_features: true` | Disable default features |
-| `no_default_features: false` or `all_features: false` | Use Cargo defaults only |
-| `all_features: true` | Enable every feature, without fallback |
-
-`all_features: true` cannot be combined with a feature list or
-`no_default_features: true`. Explicit requests never fall back to another set.
-
-Feature selections are separate cache variants. Names are sorted and
-deduplicated before computing the cache key. A query must supply the same
-feature options as the cache request to use that variant. Omitted options read
-the automatic fallback variant when it is cached. Otherwise they read the only
-cached variant. For `latest` or a range, they pick the newest version they can
-read without a choice, and they fail with an error only when every matching
-cached version has several variants. Queries do not build missing variants; run
-`cache_crate` with the same options first. Item IDs belong to a variant; pass
-its feature options when requesting an item's docs, details, or source.
-
-```json
-{"crate_name":"leptos-use","version":"0.15.8","features":["axum"],"pattern":"use_"}
-```
-
-Use this request with `search_items_preview` to search a selected feature set.
-`list_cached_crates` and `list_crate_versions` report each variant's requested
-features, effective features, and toolchain. In `crate_overview`, feature
-options select the docs that `structure` reads; `tree` resolves Cargo's default
-features.
-
-Search and listing include public `use` declarations and renamed imports.
-`get_item_details` returns the import signature and a `reexport` object containing
-its source, target path, target crate, and target ID when rustdoc provides them.
-For `pub use graphql_client`, search for `graphql_client` in the wrapper crate.
-To find `GraphQLQuery` inside that dependency, use `get_dependencies` to resolve
-its package/version, then query that crate explicitly. Searching a wrapper does
-not download or recursively search its dependencies. External target IDs refer
-to the wrapper's rustdoc data; search the target crate for its own item IDs.
-
-## Configuration
-
-### Cache Directory
-
-By default, crates are cached in the platform-specific user cache directory
-(for example, the XDG cache directory on Linux). You can customize
-this location using:
-
-```bash
-# Command line option
-rust-docs-mcp --cache-dir /custom/path/to/cache
-# or set the environment variable
-export RUST_DOCS_MCP_CACHE_DIR=/custom/path/to/cache
-rust-docs-mcp
-```
-
-### GitHub Authentication
-
-To access private repositories or increase GitHub API rate limits, set the
-`GITHUB_TOKEN` environment variable:
-
-```bash
-export GITHUB_TOKEN=your_github_personal_access_token
-```
-
-Benefits of authentication:
-
-- **Access private repositories** — Cache and analyze private Rust crates
-- **Higher rate limits** — 5,000 requests/hour (vs 60 unauthenticated)
-- **Avoid rate limit errors** — Essential for caching multiple GitHub-hosted
-  crates
-
-### Each crate version stores
-
-- Complete source code in `source/` directory
-- Cache metadata and timestamps in `metadata.json`
-- `variants/{fingerprint}/` contains `docs.json`, `dependencies.json`,
-  `search_index/`, and `build.json` for each completed feature selection.
-- Workspace members use `members/{member-name}/variants/{fingerprint}/`.
-  Their source and member metadata remain shared.
-
-Documentation from older releases has no recorded feature selection. It remains
-on disk but is regenerated on the first query, using the existing source. A
-failed build leaves completed variants intact. `cache_crate` with `update: true`
-refreshes the source and invalidates all variants of that crate/version on
-success; `remove_crate` removes the source and all its variants.
-
-## Installation
-
-### Quick Install
-
-```bash
+```sh
 curl -sSL https://raw.githubusercontent.com/snowmead/rust-docs-mcp/main/install.sh | bash
 ```
 
-### Installation Options
+The installer:
 
-#### One-liner (Recommended)
+- Downloads the binary for your platform from the latest GitHub release into
+  `~/.local/bin`.
+- Checks the binary against the release's `SHA256SUMS.txt`. If `gh` is
+  installed and signed in, it also verifies the GitHub build attestation.
+- Falls back to `cargo install --git` on platforms with no prebuilt binary,
+  such as musl Linux.
+- Renames old `mcp__rust-docs__*` entries in the `permissions.allow` list of
+  `~/.claude/settings.json` to the 1.0 tool names, and saves a backup as
+  `settings.json.bak`.
+- Offers to register the server with Claude Code.
 
-```bash
-curl -sSL https://raw.githubusercontent.com/snowmead/rust-docs-mcp/main/install.sh | bash
-```
+Prebuilt binaries exist for macOS (arm64, x86_64), Linux with glibc 2.35 or
+newer (x86_64, arm64), and Windows x86_64 (run the installer from Git Bash or
+MSYS2). Installer options: `--install-dir DIR`, `--version vX.Y.Z`,
+`--claude-settings PATH`, and `--dry-run`. Pass them after `bash -s --`.
 
-#### Custom install directory
+### Cargo
 
-```bash
-curl -sSL https://raw.githubusercontent.com/snowmead/rust-docs-mcp/main/install.sh | bash -s -- --install-dir /usr/local/bin
-```
-
-#### Cargo Install
-
-```bash
+```sh
 cargo install rust-docs-mcp
 ```
 
-#### Building from Source
+This needs Rust 1.100 or newer. It does not change your Claude Code settings.
 
-##### Requirements
+### Nix
 
-- Rust nightly toolchain (for Rustdoc JSON generation)
-
-  ```bash
-  rustup toolchain install nightly-2026-05-22
-  ```
-
-  Runtime prefers `nightly-2026-05-22`, which provides rustc
-  `1.97.0-nightly (e96c36b6f 2026-05-21)`, so documentation generation can
-  compile modern crates. The `rustdoc-types` dependency is kept in sync with
-  that rustdoc JSON format. If the dated toolchain is missing, the runtime
-  falls back to plain `nightly`, but only when it emits the same rustdoc JSON
-  format version (57). A newer nightly is accepted only if its JSON format is compatible. You can override the
-  choice with:
-
-  ```bash
-  export RUST_DOCS_MCP_TOOLCHAIN=nightly
-  ```
-
-  This override selects the compiler for documentation and dependency metadata;
-  it does not change the toolchain used to compile this executable. There is no
-  automatic compiler switch after an MSRV or unstable-syntax failure. Such errors
-  report the selected toolchain and the override needed to try a newer installed
-  nightly. An incompatible JSON format still requires an application update.
-  `rust-docs-mcp --version` reports the tested pin and configured override without
-  compiling a probe. `rust-docs-mcp doctor` checks the actual selected compiler.
-  Restart a running MCP server after changing the environment variable.
-
-
-- Network access to download crates from [crates.io](https://crates.io)
-
-```bash
-git clone https://github.com/snowmead/rust-docs-mcp
-cd rust-docs-mcp/rust-docs-mcp
-cargo build --release
-./target/release/rust-docs-mcp install
+```sh
+nix profile install github:snowmead/rust-docs-mcp
 ```
 
-### CLI Commands
+## Connect an agent
 
-```bash
-rust-docs-mcp                   # Start MCP server (same as `serve`)
-rust-docs-mcp serve             # Start MCP server explicitly
+**Claude Code.** If you answer `y`, the installer runs:
 
-# Blocking cache commands, with JSON results on stdout
-rust-docs-mcp cache list
-rust-docs-mcp cache add serde serde_json@1 chrono rand tokio
-rust-docs-mcp cache add semver@1.0.0
-rust-docs-mcp cache add leptos-use@0.15.8 --features axum
-rust-docs-mcp cache update --all
-rust-docs-mcp cache update serde tokio
-
-# One-shot operations (stateless – print JSON to stdout and exit)
-rust-docs-mcp call cache-crate \
-  --params '{"crate_name":"serde","source_type":"cratesio","version":"1.0.215"}'
-
-rust-docs-mcp call search-items-fuzzy \
-  --params '{"crate_name":"serde","version":"1.0.215","query":"Deserialize","limit":10}'
-
-rust-docs-mcp call list-cached-crates
-
-rust-docs-mcp call list-crate-versions \
-  --params '{"crate_name":"serde"}'
-
-# Maintenance commands
-rust-docs-mcp install           # Install to ~/.local/bin
-rust-docs-mcp install --force   # Force overwrite existing installation
-rust-docs-mcp doctor            # Verify system environment and dependencies
-rust-docs-mcp doctor --json     # Output diagnostic results in JSON format
-rust-docs-mcp update            # Update to latest version from GitHub
-rust-docs-mcp --help            # Show help
+```sh
+claude mcp add rust-docs -s user ~/.local/bin/rust-docs-mcp -t stdio
 ```
 
-`cache add` resolves an omitted version to the latest non-yanked stable release.
-A complete version such as `1.0.0` pins that version exactly; `1`, `1.2`, and
-quoted requirements such as `'serde@>=1,<2'` select the highest matching release.
-Prereleases require an explicit matching prerelease requirement.
+To skip permission prompts, add these entries to `permissions.allow`:
+`mcp__rust-docs__get_item`, `mcp__rust-docs__search_items`,
+`mcp__rust-docs__crate_overview`, `mcp__rust-docs__cache_status`, and
+`mcp__rust-docs__cache_crate`.
 
-`cache update` adds the latest stable crates.io release with the cached feature
-selections. It retains older versions, skips local/Git sources, and skips variants
-already present at the latest version. Both batch commands continue after an
-individual failure, print every result in a JSON `results` array, and exit with
-status 1 if any crate failed. Progress goes to stderr. `cache list` needs no network.
-`--cache-dir` works before or after the subcommand.
-
-> **Note:** `call cache-crate` is **blocking** — it downloads the crate,
-> generates documentation, and builds the search index before returning.
-> This is different from MCP mode where `cache_crate` returns a task ID
-> immediately and completes in the background. If a one-shot tool returns
-> an error JSON response, the CLI prints that JSON to stdout and exits with
-> status 1.
->
-> Available one-shot tools: `cache-crate`, `search-items-fuzzy`,
-> `search-items-preview`, `search-items`, `list-crate-items`,
-> `get-item-details`, `get-item-docs`, `get-item-source`,
-> `list-cached-crates`, `list-crate-versions`, `get-dependencies`,
-> `structure`.
-
-### Troubleshooting
-
-If you encounter issues during installation or runtime, run the doctor command
-to diagnose common problems:
-
-```bash
-rust-docs-mcp doctor
-```
-
-The doctor command checks:
-
-- Rust toolchain availability (stable + nightly)
-- Git installation
-- Network connectivity to crates.io and GitHub
-- Cache directory permissions and disk space
-- Rustdoc JSON generation capability
-- Optional dependencies (e.g., codesign on macOS)
-
-For programmatic integration, use `--json` flag to get structured output.
-
-### MCP Configuration
-
-Add the server to your MCP configuration:
+**Other MCP clients.** The server speaks MCP over stdio and needs no arguments:
 
 ```json
 {
-  "rust-docs": {
-    "command": "/path/to/rust-docs-mcp/target/release/rust-docs-mcp",
-    "transport": "stdio"
+  "mcpServers": {
+    "rust-docs": {
+      "command": "/home/you/.local/bin/rust-docs-mcp"
+    }
   }
 }
 ```
+
+## Tools
+
+The read tools take `crate` and an optional `version`: an exact version, a
+semver requirement such as `^1.0`, or `latest` (the default). They fetch and
+cache a crate the first time you ask for it.
+
+| Tool | What it does |
+|---|---|
+| `get_item` | Returns the signature, docs, methods, and optional source of an item, by path (`serde::de::Deserialize`) or ID (`#75`). Takes up to 25 items per call. |
+| `search_items` | Searches the items of a crates.io crate, fuzzy or exact, with kind and path filters. Omit `query` to browse. |
+| `crate_overview` | Returns the module tree, Cargo features, and direct dependencies. For path and Git crates it can also return the full dependency tree. |
+| `cache_crate` | Caches docs ahead of time from crates.io, a Git repository, or a local path, including workspace members. |
+| `remove_crate` | Deletes one cached version of a crate, or all of them. |
+| `cache_status` | Lists cached crates, versions, workspace members, and disk use. |
+
+`get_item` and `crate_overview` read cached Git and path crates through their
+`source` and `member` parameters. Cached docs are also MCP resources under
+`rustdoc://cache`, `rustdoc://{crate}/{version}/item/{path}`, and
+`rustdoc://{crate}/{version}/source/{file}`.
+
+## How it works
+
+```text
+get_item / search_items / crate_overview
+        │
+        ▼
+  on-disk cache ──── hit ────▶ answer
+        │ miss
+        ▼
+  docs.rs rustdoc JSON ── found ──▶ cache it, answer
+        │ not on docs.rs
+        ▼
+  error ──▶ run cache_crate ──▶ local nightly `cargo rustdoc` ──▶ cache
+```
+
+- **Versions.** The crates.io sparse index resolves `latest` and semver
+  requirements to an exact, non-yanked release. The server keeps each
+  resolution for five minutes.
+- **docs.rs first.** docs.rs serves prebuilt rustdoc JSON for releases it
+  built since 2025-05-23. A download needs no Rust toolchain.
+- **Local build as the fallback.** `cache_crate` builds the docs with nightly
+  `cargo rustdoc` when docs.rs has no JSON, and for Git and path sources. It
+  tries all features, then the default features, then none. It uses any
+  nightly installed through rustup, or the toolchain named in
+  `RUST_DOCS_MCP_TOOLCHAIN`. A local build runs the crate's build scripts and
+  proc macros, so build only code you trust. A build with chosen `features`
+  is cached beside the default one; pass the same `features` options to the
+  read tools to read it.
+- **Sources.** `registry` is a crates.io crate. `git` is a shallow clone of a
+  branch, tag, or commit; set `GITHUB_TOKEN` to read private GitHub
+  repositories. `path` is a crate or workspace on disk.
+- **Cache.** Docs stay on disk in the platform cache directory, for example
+  `~/.cache/rust-docs-mcp/v1` on Linux and `~/Library/Caches/rust-docs-mcp/v1`
+  on macOS. Change it with `--cache-dir` or `RUST_DOCS_MCP_CACHE_DIR`. The 8
+  most recently used crates also stay parsed in memory.
+- **Source code.** `get_item` reads source files from the cache or from
+  Cargo's registry (`~/.cargo/registry/src`). When neither has a crates.io
+  crate's source, it downloads the `.crate` archive, checks its checksum, and
+  caches it.
+
+## CLI
+
+```sh
+rust-docs-mcp            # run the MCP server over stdio (same as `serve`)
+rust-docs-mcp call get_item --params '{"crate":"serde","path":"serde::Serialize"}'
+rust-docs-mcp doctor     # check docs.rs, crates.io, the cache, git, nightly, GITHUB_TOKEN
+rust-docs-mcp update     # replace this binary with the latest release
+```
+
+- `call` runs one tool, prints its text output, and exits. It exits with
+  status 1 if the tool fails.
+- `doctor` exits with status 1 if docs.rs or crates.io is unreachable, the
+  cache is not writable, or GitHub rejects `GITHUB_TOKEN`. `--json` prints the
+  report as JSON.
+- `update` verifies the SHA-256 checksum and, if `gh` can check it, the GitHub
+  attestation. Use `--version vX.Y.Z` to pick a release. `update` does not
+  replace a symlink or a binary that Nix or Homebrew manages; upgrade those
+  through the package manager.
+
+## Upgrading from 0.x
+
+1.0 replaces the 15 tools of 0.x with 6; the
+[1.0.0 release notes](https://github.com/snowmead/rust-docs-mcp/releases/tag/v1.0.0)
+map each old tool to its replacement and explain how to migrate.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

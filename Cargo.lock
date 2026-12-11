@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "rust-docs-mcp"
-version = "1.0.0-dev"
+version = "1.0.0"
 dependencies = [
  "clap",
  "etcetera",
