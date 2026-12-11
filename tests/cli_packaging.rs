@@ -2650,37 +2650,47 @@ fn release_workflow_sets_gh_repo_for_release_create() {
 
 #[test]
 fn release_workflow_pins_all_actions_by_sha_and_disables_checkout_credentials() {
-    let wf = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release.yml"),
-    )
-    .unwrap();
-    let mut uses_count = 0usize;
-    for line in wf.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed
-            .strip_prefix("uses:")
-            .or_else(|| trimmed.strip_prefix("- uses:"))
-        else {
-            continue;
-        };
-        uses_count += 1;
-        let rest = rest.trim();
-        let (action_ref, comment) = rest
-            .split_once('#')
-            .expect("pinned action must include a version comment");
-        assert!(!comment.trim().is_empty(), "empty version comment: {line}");
-        let (_, sha) = action_ref
-            .trim()
-            .split_once('@')
-            .expect("action must specify @SHA");
+    let workflows_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".github/workflows");
+    for name in ["release.yml", "rust.yml", "nix.yml"] {
+        let wf = fs::read_to_string(workflows_dir.join(name)).unwrap();
+        let mut uses_count = 0usize;
+        for line in wf.lines() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("uses:")
+                .or_else(|| trimmed.strip_prefix("- uses:"))
+            else {
+                continue;
+            };
+            uses_count += 1;
+            let rest = rest.trim();
+            let (action_ref, comment) = rest.split_once('#').unwrap_or_else(|| {
+                panic!("{name}: pinned action must include a version comment: {line}")
+            });
+            assert!(
+                !comment.trim().is_empty(),
+                "{name}: empty version comment: {line}"
+            );
+            let (_, sha) = action_ref
+                .trim()
+                .split_once('@')
+                .unwrap_or_else(|| panic!("{name}: action must specify @SHA: {line}"));
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{name}: action must be pinned to a 40-char commit SHA, got: {line}"
+            );
+        }
         assert!(
-            sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "action must be pinned to a 40-char commit SHA, got: {line}"
+            uses_count >= 3,
+            "{name}: expected at least 3 pinned actions"
+        );
+        assert!(
+            wf.contains("persist-credentials: false"),
+            "{name}: checkout must disable credential persistence"
         );
     }
-    assert!(uses_count >= 5, "expected at least 5 pinned actions");
-    assert!(wf.contains("persist-credentials: false"));
-    assert!(wf.contains("toolchain:"));
+    let release_wf = fs::read_to_string(workflows_dir.join("release.yml")).unwrap();
+    assert!(release_wf.contains("toolchain:"));
 }
 
 #[cfg(unix)]

@@ -46,8 +46,7 @@
             || (pkgs.lib.hasInfix "/tests/fixtures" path)
             || (baseNameOf path == "install.sh")
             || (pkgs.lib.hasSuffix "/.github" path)
-            || (pkgs.lib.hasSuffix "/.github/workflows" path)
-            || (pkgs.lib.hasSuffix "/.github/workflows/release.yml" path);
+            || (pkgs.lib.hasInfix "/.github/workflows" path);
         };
 
         commonArgs = {
