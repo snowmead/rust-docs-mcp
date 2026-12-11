@@ -161,7 +161,7 @@ async fn resolve_version_prefers_highest_matching_cached_version_offline() {
         .unwrap();
 
     // A newer version cached only as a feature variant has no automatic docs for
-    // `cache_crate`, so it must not count.
+    // `cache_crate`, so `latest` must not pick it. An exact request for it needs no lookup.
     let v29 = CrateVersion::new("1.0.29".parse().unwrap());
     write_atomic(
         &cache.variant_json_path(&name, &v29, None, Some("feature-only")),
@@ -176,6 +176,17 @@ async fn resolve_version_prefers_highest_matching_cached_version_offline() {
         .await
         .unwrap();
     assert_eq!(latest, v28);
+    let exact = cache
+        .resolve_version::<CacheError, _, _>(
+            &name,
+            &VersionSpec::Exact(v29.as_semver().clone()),
+            || async {
+                panic!("should resolve an exact cached version without network");
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact, v29);
 
     let req: VersionSpec = "<1.0.28".parse().unwrap();
     let bounded = cache

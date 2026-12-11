@@ -547,7 +547,7 @@ fn completions_for_crate_version_and_item_path_work_offline() {
 }
 
 #[test]
-fn item_path_completion_uses_the_docs_that_item_reads_load() {
+fn completion_offers_what_reads_load_including_variant_only_versions() {
     let dir = TempDir::new().unwrap();
     seed_semver(dir.path(), "1.0.27");
     let source_only = dir.path().join("crates/semver/1.0.28/source/src/lib.rs");
@@ -608,6 +608,27 @@ fn item_path_completion_uses_the_docs_that_item_reads_load() {
         json!(["itoa::Buffer"]),
         "got: {resp}"
     );
+
+    // Crate and version completion list the variant-only version too.
+    for (id, argument, value, expected) in [
+        (4, "crate", "ito", json!(["itoa"])),
+        (5, "version", "1.", json!(["1.0.19"])),
+    ] {
+        let resp = client.request(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+                "argument": { "name": argument, "value": value },
+                "context": { "arguments": { "crate": "itoa" } }
+            }
+        }));
+        assert_eq!(
+            resp["result"]["completion"]["values"], expected,
+            "got: {resp}"
+        );
+    }
     client.shutdown();
 }
 

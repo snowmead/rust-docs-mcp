@@ -355,7 +355,12 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CrateVersion, E>>,
     {
-        self.resolve_version_for(name, spec, CachedDocs::Automatic, resolve_remote)
+        // An exact version is the answer either way; any cached docs only spare the request.
+        let docs = match spec {
+            VersionSpec::Exact(_) => CachedDocs::Any,
+            VersionSpec::Latest | VersionSpec::Req(_) => CachedDocs::Automatic,
+        };
+        self.resolve_version_for(name, spec, docs, resolve_remote)
             .await
     }
 
@@ -689,7 +694,8 @@ impl DocsCache {
 }
 
 impl CachedDocs {
-    fn is_cached_in(&self, dir: &Path) -> bool {
+    /// Returns `true` when the slot or member directory `dir` holds these docs.
+    pub(crate) fn is_cached_in(&self, dir: &Path) -> bool {
         match self {
             Self::Automatic => dir.join("docs.json").is_file(),
             Self::Readable => match ReadableDocs::in_dir(dir) {
@@ -733,14 +739,6 @@ fn cached_variants_in(dir: &Path) -> Vec<String> {
         .collect();
     keys.sort();
     keys
-}
-
-/// Returns `true` when `dir` holds a cached `docs.json` for `variant` (or default/any variant when `None`).
-pub(crate) fn has_cached_docs(dir: &Path, variant: Option<&str>) -> bool {
-    match variant {
-        Some(vk) => dir.join("variants").join(vk).join("docs.json").is_file(),
-        None => dir.join("docs.json").is_file() || !cached_variants_in(dir).is_empty(),
-    }
 }
 
 /// Writes `bytes` to a sibling temporary file and renames it over `dest` so

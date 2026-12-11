@@ -524,30 +524,15 @@ pub(crate) async fn resolve_target(
             (name, spec)
         }
     };
-    let docs = variant
-        .clone()
-        .map_or(CachedDocs::Readable, CachedDocs::Variant);
-    let version = cache
-        .resolve_version_for(&reg_name, &spec, docs, || async {
-            // Read tools never build a feature variant, so a remote version cannot be loaded
-            // for one, and caching it would hide the version that `cache_crate` builds.
-            // A cached version whose variants need a choice still beats crates.io, so the
-            // ambiguity error appears offline.
-            match &variant {
-                Some(_) => Err(variant_not_cached(&reg_name, &features)),
-                None => match cache
-                    .find_cached_version(&reg_name, &spec, CachedDocs::Any)
-                    .await?
-                {
-                    Some(version) => Ok(version),
-                    None => docs_rs
-                        .resolve_version(&reg_name, &spec)
-                        .await
-                        .map_err(ToolError::from),
-                },
-            }
-        })
-        .await?;
+    let version = resolve_read_version(
+        cache,
+        docs_rs,
+        &reg_name,
+        &spec,
+        variant.as_deref(),
+        &features,
+    )
+    .await?;
     let slot = CacheSlot::registry(reg_name.clone(), version.clone());
     Ok(CrateTarget {
         name: reg_name,
@@ -557,6 +542,46 @@ pub(crate) async fn resolve_target(
         features,
         variant,
     })
+}
+
+/// Resolves the registry version that a read tool loads, preferring cached docs.
+async fn resolve_read_version(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    name: &CrateName,
+    spec: &VersionSpec,
+    variant: Option<&str>,
+    features: &FeatureOptions,
+) -> Result<CrateVersion, ToolError> {
+    if let Some(key) = variant {
+        // Read tools never build a feature variant, so a crates.io version could not load,
+        // and caching one would hide the version that `cache_crate` builds.
+        return cache
+            .resolve_version_for(name, spec, CachedDocs::Variant(key.to_owned()), || async {
+                Err(variant_not_cached(name, features))
+            })
+            .await;
+    }
+    // A cached version whose variants need a choice beats crates.io, so the ambiguity error
+    // appears offline. It stays out of the resolution TTL, which keeps readable answers only.
+    if cache
+        .find_cached_version(name, spec, CachedDocs::Readable)
+        .await?
+        .is_none()
+        && let Some(version) = cache
+            .find_cached_version(name, spec, CachedDocs::Any)
+            .await?
+    {
+        return Ok(version);
+    }
+    cache
+        .resolve_version_for(name, spec, CachedDocs::Readable, || async {
+            docs_rs
+                .resolve_version(name, spec)
+                .await
+                .map_err(ToolError::from)
+        })
+        .await
 }
 
 pub(crate) async fn load_target(

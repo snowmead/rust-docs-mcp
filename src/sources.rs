@@ -1,7 +1,9 @@
 //! Unified crate source loading (`Registry`, `Git`, `Path`), safe `.crate` extraction,
 //! `git` CLI cloning, local nightly `cargo rustdoc` builds, and feature variants.
 
-use crate::cache::{CacheError, CacheSlot, DocsCache, io_err, short_sha256_hex, write_atomic};
+use crate::cache::{
+    CacheError, CacheSlot, CachedDocs, DocsCache, io_err, short_sha256_hex, write_atomic,
+};
 use crate::docs_rs::{DocsRsClient, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use core::mem::DropGuard;
@@ -2039,15 +2041,13 @@ pub(crate) fn resolve_cached_source(
         }
     };
     let slot_dir = cache.slot_dir(&slot);
+    let docs = variant.map_or(CachedDocs::Any, |key| CachedDocs::Variant(key.to_owned()));
     let resolved_member = if let Some(m) = member {
         crate::cache::validate_member_name(m)?;
         Some(m.to_owned())
-    } else if crate::cache::has_cached_docs(&slot_dir, variant) {
+    } else if docs.is_cached_in(&slot_dir) {
         None
-    } else if crate::cache::has_cached_docs(
-        &slot_dir.join("members").join(crate_name.as_str()),
-        variant,
-    ) {
+    } else if docs.is_cached_in(&slot_dir.join("members").join(crate_name.as_str())) {
         Some(crate_name.as_str().to_owned())
     } else {
         return Err(SourceLoadError::Invalid(format!(

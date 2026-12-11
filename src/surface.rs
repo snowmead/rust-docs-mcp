@@ -751,7 +751,7 @@ fn scan_variants(base: &Path) -> Vec<CachedVariant> {
 
 fn cached_versions_in(crate_dir: &Path) -> Vec<Version> {
     let mut vers: Vec<Version> = dir_entries(crate_dir)
-        .filter(|e| e.path().join("docs.json").is_file() || e.path().join("source").is_dir())
+        .filter(|e| CachedDocs::Any.is_cached_in(&e.path()) || e.path().join("source").is_dir())
         .filter_map(|e| Version::parse(&e.file_name().into_string().ok()?).ok())
         .collect();
     vers.sort_by(|a, b| b.cmp(a));

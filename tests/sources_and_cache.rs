@@ -2723,8 +2723,8 @@ async fn read_tools_read_feature_variant_builds() {
     assert!(!actix_md.contains("axum_handler"), "got:\n{actix_md}");
 
     // Registry `reg-feat`: 0.1.0 holds automatic docs and `axum`; 0.2.0 holds `axum` and
-    // `actix`. `reg-pick` 0.1.0 holds only `axum` and `actix`. The axum build stands in for
-    // the automatic docs.
+    // `actix`. `reg-sole` 0.1.0 holds automatic docs; 0.2.0 holds only `axum`. `reg-pick`
+    // 0.1.0 holds only `axum` and `actix`. The axum build stands in for automatic docs.
     let variant_path = |name: &str, version: &str, feature: Option<&str>| {
         let slot = CacheSlot::registry(
             name.parse().unwrap(),
@@ -2743,6 +2743,8 @@ async fn read_tools_read_feature_variant_builds() {
             variant_path("reg-feat", "0.2.0", Some("actix")),
             &actix_json,
         ),
+        (variant_path("reg-sole", "0.1.0", None), &axum_json),
+        (variant_path("reg-sole", "0.2.0", Some("axum")), &axum_json),
         (variant_path("reg-pick", "0.1.0", Some("axum")), &axum_json),
         (
             variant_path("reg-pick", "0.1.0", Some("actix")),
@@ -2751,8 +2753,9 @@ async fn read_tools_read_feature_variant_builds() {
     ] {
         write_atomic(&path, json).unwrap();
     }
-    // Written later, as `cache_crate` would build it next to the newest automatic docs.
+    // Written later, as `cache_crate` would build them.
     let default_feat_path = variant_path("reg-feat", "0.1.0", Some("default_feat"));
+    let pick_automatic_path = variant_path("reg-pick", "0.2.0", None);
     let pick_keys =
         ["axum", "actix"].map(|f| feature_opts(f).features.variant_key().unwrap().unwrap());
 
@@ -2835,6 +2838,11 @@ async fn read_tools_read_feature_variant_builds() {
         .await
         .unwrap();
     assert!(readable.contains("reg-feat 0.1.0"), "got:\n{readable}");
+    // A version whose only build is one variant is readable, so it beats older automatic docs.
+    let sole = get_item("reg-sole", None, "axum_handler", None, None)
+        .await
+        .unwrap();
+    assert!(sole.contains("reg-sole 0.2.0"), "got:\n{sole}");
 
     // When every cached version needs that choice, the read asks for it without crates.io.
     let err = get_item("reg-pick", None, "axum_handler", None, None)
@@ -2847,6 +2855,12 @@ async fn read_tools_read_feature_variant_builds() {
         pick_keys.iter().all(|key| msg.contains(key.as_str())),
         "got: {msg}"
     );
+    // Once readable docs exist, the next read uses them at once.
+    write_atomic(&pick_automatic_path, &axum_json).unwrap();
+    let picked = get_item("reg-pick", None, "axum_handler", None, None)
+        .await
+        .unwrap();
+    assert!(picked.contains("reg-pick 0.2.0"), "got:\n{picked}");
 
     // 4. Each feature set resolves `latest` on its own, even right after another one did.
     let latest_actix = get_item(
