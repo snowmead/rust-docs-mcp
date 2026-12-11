@@ -139,6 +139,11 @@ impl DocsCache {
         }
     }
 
+    /// Returns the root directory of this on-disk cache.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Returns the on-disk path for a crate version's `docs.json`.
     pub fn crate_json_path(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
         self.root
