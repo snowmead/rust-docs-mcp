@@ -14,7 +14,9 @@ use rust_docs_mcp::search::{
     SearchQuery, format_results,
 };
 use rust_docs_mcp::source::{self, SourceReadError};
+use rust_docs_mcp::sources;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -405,9 +407,26 @@ fn source_lookup_reads_cached_and_registry_and_rejects_escapes() {
     )
     .unwrap();
 
+    assert_eq!(
+        sources::find_cargo_registry_source_in(&cargo_home, &name, &version).as_deref(),
+        Some(reg_crate.as_path())
+    );
+
     // Candidate roots put the cached slot `source/` directory first.
     let roots = source::candidate_source_roots(dir.path(), &name, &version);
     assert_eq!(roots[0], dir.path().join("crates/semver/1.0.28/source"));
+
+    // A missing cached root falls back to the registry; a cached copy takes precedence.
+    let cached_src = dir.path().join("cached_source");
+    fs::create_dir_all(cached_src.join("src")).unwrap();
+    fs::write(cached_src.join("src/lib.rs"), "cached\n").unwrap();
+    let read_lib = |roots: &[PathBuf]| {
+        source::read_source_file(roots, Path::new("src/lib.rs"), &name, &version).unwrap()
+    };
+    assert!(
+        read_lib(&[dir.path().join("no_cached_source"), reg_crate.clone()]).starts_with("line1")
+    );
+    assert_eq!(read_lib(&[cached_src, reg_crate.clone()]), "cached\n");
 
     // Valid span read with 1 context line.
     let span: Span =

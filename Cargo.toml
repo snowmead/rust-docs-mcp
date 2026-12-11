@@ -36,6 +36,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [lints.rust]
 unreachable_pub = "warn"
 missing_docs = "warn"
