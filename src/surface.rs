@@ -641,31 +641,23 @@ pub(crate) fn scan_cache_sync(cache_root: &Path, allowed: Option<&HashSet<String
             raw_entries.push((name.clone(), ver, ver_dir));
         }
     }
-    for (_, url_dir) in sorted_subdirs(&cache_root.join("git")) {
-        for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+    let push_slot =
+        |raw_entries: &mut Vec<_>, default_name: &str, fallback_ver: String, slot_dir: PathBuf| {
             let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
             let name = meta
                 .as_ref()
                 .and_then(|m| m.crate_name.clone())
-                .unwrap_or_else(|| "git".into());
-            let ver = meta
-                .as_ref()
-                .and_then(|m| m.version.clone())
-                .unwrap_or(commit);
+                .unwrap_or_else(|| default_name.into());
+            let ver = meta.and_then(|m| m.version).unwrap_or(fallback_ver);
             raw_entries.push((name, ver, slot_dir));
+        };
+    for (_, url_dir) in sorted_subdirs(&cache_root.join("git")) {
+        for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+            push_slot(&mut raw_entries, "git", commit, slot_dir);
         }
     }
     for (hash, slot_dir) in sorted_subdirs(&cache_root.join("path")) {
-        let meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
-        let name = meta
-            .as_ref()
-            .and_then(|m| m.crate_name.clone())
-            .unwrap_or_else(|| "path".into());
-        let ver = meta
-            .as_ref()
-            .and_then(|m| m.version.clone())
-            .unwrap_or(hash);
-        raw_entries.push((name, ver, slot_dir));
+        push_slot(&mut raw_entries, "path", hash, slot_dir);
     }
 
     raw_entries.retain(|(n, _, _)| allowed.is_none_or(|set| set.contains(n)));
