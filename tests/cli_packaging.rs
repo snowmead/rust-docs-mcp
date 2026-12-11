@@ -1213,3 +1213,61 @@ fn version_tag_validation_accepts_semver_tags_and_rejects_invalid_strings() {
         }
     }
 }
+
+#[tokio::test]
+async fn release_downloads_refuse_http_urls_by_default() {
+    let tmp = TempDir::new().unwrap();
+    let target = tmp.path().join("rust-docs-mcp");
+
+    let err = cli::run_update_with_transport(
+        None,
+        Some("http://127.0.0.1:1/releases"),
+        &target,
+        cli::TransportSecurity::HttpsOnly,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, CliError::InsecureReleaseUrl { url: _ }),
+        "expected InsecureReleaseUrl, got {err:?}"
+    );
+
+    let bin = env!("CARGO_BIN_EXE_rust-docs-mcp");
+    let out = Command::new(bin)
+        .args([
+            "update",
+            "--release-url",
+            "http://example.com/releases",
+            "--target",
+        ])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("non-HTTPS"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        let script = fs::read_to_string(install_sh_path()).unwrap();
+        assert!(script.contains("--proto '=https' --tlsv1.2"));
+        for url in ["http://example.com/releases", "http://127.0.0.1:1/releases"] {
+            let out = Command::new("bash")
+                .arg(install_sh_path())
+                .args(["--dry-run", "--release-url", url])
+                .env_remove("RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "install.sh must refuse {url}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("non-HTTPS"),
+                "stderr for {url}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}

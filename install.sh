@@ -75,6 +75,27 @@ validate_version_tag() {
     fi
 }
 
+validate_release_url() {
+    local url="$1"
+    case "${url}" in
+        https://*)
+            return 0
+            ;;
+        file://*)
+            return 0
+            ;;
+        http://127.0.0.1:*|http://localhost:*)
+            if [[ "${RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP:-0}" == "1" ]]; then
+                return 0
+            fi
+            error "Refusing non-HTTPS release URL: ${url} (https:// is required)"
+            ;;
+        *)
+            error "Refusing non-HTTPS release URL: ${url} (https:// is required)"
+            ;;
+    esac
+}
+
 release_base_url() {
     if [[ -n "${RELEASE_URL}" ]]; then
         printf '%s' "${RELEASE_URL%/}"
@@ -127,13 +148,18 @@ fetch_url() {
         if [[ ! -f "${local_path}" ]]; then
             return 2
         fi
-        curl -fsSL -o "${dest}" "${url}" || return 1
+        cp "${local_path}" "${dest}" || return 1
         printf '%s' "${url}"
         return 0
     fi
 
+    local -a proto_args=(--proto '=https' --tlsv1.2)
+    if [[ "${RUST_DOCS_MCP_ALLOW_INSECURE_TEST_HTTP:-0}" == "1" ]] && [[ "${url}" == http://127.0.0.1:* || "${url}" == http://localhost:* ]]; then
+        proto_args=(--proto '=http,https')
+    fi
+
     local meta http_code effective_url
-    if ! meta="$(curl -sSL -w '%{http_code} %{url_effective}' -o "${dest}" "${url}")"; then
+    if ! meta="$(curl "${proto_args[@]}" -sSL -w '%{http_code} %{url_effective}' -o "${dest}" "${url}")"; then
         return 1
     fi
     http_code="${meta%% *}"
@@ -567,6 +593,9 @@ main() {
     INSTALL_DIR="$(make_abs_path "${INSTALL_DIR}")"
     if [[ "${VERSION}" != "latest" ]]; then
         validate_version_tag "${VERSION}"
+    fi
+    if [[ -n "${RELEASE_URL}" ]]; then
+        validate_release_url "${RELEASE_URL}"
     fi
     local base_url asset=""
     base_url="$(release_base_url)"

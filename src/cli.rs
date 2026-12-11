@@ -92,6 +92,12 @@ pub enum CliError {
         /// Rejected version tag string.
         tag: String,
     },
+    /// Release URL used a non-HTTPS scheme.
+    #[error("refusing non-HTTPS release URL `{url}`; only https:// is permitted")]
+    InsecureReleaseUrl {
+        /// Rejected release URL.
+        url: String,
+    },
     /// Filesystem I/O failure while replacing the binary.
     #[error("I/O error at `{path}`: {source}")]
     Io {
@@ -200,8 +206,13 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 Some(p) => p,
                 None => std::env::current_exe().map_err(io_err(Path::new("current_exe")))?,
             };
-            let (asset, sha) =
-                run_update(version.as_deref(), release_url.as_deref(), &path).await?;
+            let (asset, sha) = run_update_with_transport(
+                version.as_deref(),
+                release_url.as_deref(),
+                &path,
+                TransportSecurity::HttpsOnly,
+            )
+            .await?;
             println!("Updated {} ({asset}, sha256 {sha})", path.display());
             Ok(ExitCode::SUCCESS)
         }
@@ -343,13 +354,36 @@ pub fn validate_release_tag(tag: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-async fn run_update(
+/// Transport security policy for release downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportSecurity {
+    /// Enforce HTTPS for both initial URLs and redirects.
+    HttpsOnly,
+    /// Permit plain HTTP against local test servers.
+    AllowInsecureHttpForTests,
+}
+
+/// Downloads and verifies a release binary and replaces `target`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if validation, download, verification, or replacement fails.
+pub async fn run_update_with_transport(
     version: Option<&str>,
     release_url: Option<&str>,
     target: &Path,
+    transport: TransportSecurity,
 ) -> Result<(&'static str, String), CliError> {
     if let Some(tag) = version {
         validate_release_tag(tag)?;
+    }
+    if transport == TransportSecurity::HttpsOnly
+        && let Some(url) = release_url
+        && !url.starts_with("https://")
+    {
+        return Err(CliError::InsecureReleaseUrl {
+            url: url.to_owned(),
+        });
     }
     let asset = release_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
     let base = match (release_url, version) {
@@ -359,6 +393,7 @@ async fn run_update(
     };
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .https_only(transport == TransportSecurity::HttpsOnly)
         .timeout(UPDATE_TIMEOUT)
         .build()?;
     let (sums, resolved) = fetch_bytes(&client, &format!("{base}/{CHECKSUMS_FILE}")).await?;
