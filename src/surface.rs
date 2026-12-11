@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{Display, Write as _};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -265,6 +265,28 @@ impl CacheStatus {
     }
 }
 
+/// Source file path from a `rustdoc://` URI: non-empty and only normal components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelativeSourcePath {
+    path: PathBuf,
+}
+
+impl FromStr for RelativeSourcePath {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let path = Path::new(raw);
+        let ok = !raw.is_empty()
+            && !raw.contains(['\0', '\\'])
+            && path.components().next().is_some()
+            && path.components().all(|c| matches!(c, Component::Normal(_)));
+        ok.then(|| Self {
+            path: path.to_path_buf(),
+        })
+        .ok_or_else(|| format!("invalid source path `{raw}`"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResourceUri {
     Cache,
@@ -276,7 +298,7 @@ pub(crate) enum ResourceUri {
     Source {
         crate_name: CrateName,
         version: VersionSpec,
-        file: PathBuf,
+        file: RelativeSourcePath,
     },
 }
 
@@ -304,17 +326,11 @@ impl FromStr for ResourceUri {
                 version,
                 path: decode_parse(t)?,
             }),
-            "source" => {
-                let file: PathBuf = decode_parse(t)?;
-                if !source::is_safe_relative(&file) {
-                    return Err(bad());
-                }
-                Ok(Self::Source {
-                    crate_name,
-                    version,
-                    file,
-                })
-            }
+            "source" => Ok(Self::Source {
+                crate_name,
+                version,
+                file: decode_parse(t)?,
+            }),
             _ => Err(bad()),
         }
     }
@@ -403,7 +419,7 @@ pub(crate) async fn read_resource(
                 .map_err(tool_to_resource_err)?;
             let root = server.cache().root().to_path_buf();
             let (src, mime) =
-                blocking(move || load_source_sync(&root, &crate_name, &ver, &file)).await??;
+                blocking(move || load_source_sync(&root, &crate_name, &ver, &file.path)).await??;
             (src, mime, version_ttl(&version), CacheScope::Public)
         }
     };
@@ -853,6 +869,10 @@ mod tests {
             "rustdoc://serde/1.0.219/source/%2e%2e/Cargo.toml",
             "rustdoc://serde/1.0.219/source//etc/passwd",
             "rustdoc://serde/1.0.219/source/src%5Clib.rs",
+            "rustdoc://serde/1.0.219/source/",
+            "rustdoc://serde/1.0.219/source/%00",
+            "rustdoc://serde/1.0.219/source/.",
+            "rustdoc://serde/1.0.219/source/./src/lib.rs",
             "rustdoc://../escape/1.0.0/item/Foo",
         ] {
             assert!(

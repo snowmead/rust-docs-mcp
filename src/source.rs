@@ -250,7 +250,7 @@ fn format_span_snippet(
     Ok(out)
 }
 
-pub(crate) fn is_safe_relative(path: &Path) -> bool {
+fn is_safe_relative(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     if raw.is_empty() || raw.contains(['\0', '\\']) {
         return false;
