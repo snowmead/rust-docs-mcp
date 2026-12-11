@@ -562,17 +562,13 @@ async fn resolve_read_version(
             })
             .await;
     }
-    // A cached version whose variants need a choice beats crates.io, so the ambiguity error
-    // appears offline. It stays out of the resolution TTL, which keeps readable answers only.
-    if cache
-        .find_cached_version(name, spec, CachedDocs::Readable)
-        .await?
-        .is_none()
-        && let Some(version) = cache
-            .find_cached_version(name, spec, CachedDocs::Any)
-            .await?
-    {
-        return Ok(version);
+    // Disk answers are read fresh, so docs that `cache_crate` adds count at once. A cached
+    // version whose variants need a choice still beats crates.io, so the ambiguity error
+    // appears offline. Only crates.io answers enter the resolution TTL.
+    for docs in [CachedDocs::Readable, CachedDocs::Any] {
+        if let Some(version) = cache.find_cached_version(name, spec, docs).await? {
+            return Ok(version);
+        }
     }
     cache
         .resolve_version_for(name, spec, CachedDocs::Readable, || async {

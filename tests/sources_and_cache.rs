@@ -2854,6 +2854,7 @@ async fn read_tools_read_feature_variant_builds() {
     // Written later, as `cache_crate` would build them.
     let default_feat_path = variant_path("reg-feat", "0.1.0", Some("default_feat"));
     let pick_automatic_path = variant_path("reg-pick", "0.2.0", None);
+    let sole_actix_path = variant_path("reg-sole", "0.2.0", Some("actix"));
     let pick_keys =
         ["axum", "actix"].map(|f| feature_opts(f).features.variant_key().unwrap().unwrap());
 
@@ -2941,6 +2942,12 @@ async fn read_tools_read_feature_variant_builds() {
         .await
         .unwrap();
     assert!(sole.contains("reg-sole 0.2.0"), "got:\n{sole}");
+    // Once a second build makes 0.2.0 need a choice, the next read falls back to 0.1.0.
+    write_atomic(&sole_actix_path, &actix_json).unwrap();
+    let older = get_item("reg-sole", None, "axum_handler", None, None)
+        .await
+        .unwrap();
+    assert!(older.contains("reg-sole 0.1.0"), "got:\n{older}");
 
     // When every cached version needs that choice, the read asks for it without crates.io.
     let err = get_item("reg-pick", None, "axum_handler", None, None)
