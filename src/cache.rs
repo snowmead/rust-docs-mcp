@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// Default number of parsed crates kept hot in memory.
 pub const DEFAULT_LRU_CAPACITY: NonZeroUsize =
@@ -176,11 +176,31 @@ impl LruCache {
     }
 }
 
+/// Exclusive in-process and cross-process file lock for a [`CacheSlot`].
+pub(crate) struct SlotLock {
+    file_lock: Option<File>,
+    guard: Option<OwnedMutexGuard<()>>,
+    slot: CacheSlot,
+    locks: Arc<StdMutex<HashMap<CacheSlot, Weak<Mutex<()>>>>>,
+}
+
+impl Drop for SlotLock {
+    fn drop(&mut self) {
+        drop(self.file_lock.take());
+        drop(self.guard.take());
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.slot).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.slot);
+        }
+    }
+}
+
 /// Disk-backed and memory-cached store of parsed rustdoc [`Crate`] documents.
 pub struct DocsCache {
     root: PathBuf,
     lru: Mutex<LruCache>,
     locks: StdMutex<HashMap<CacheKey, Weak<Mutex<()>>>>,
+    slot_locks: Arc<StdMutex<HashMap<CacheSlot, Weak<Mutex<()>>>>>,
     versions: StdMutex<HashMap<VersionCacheKey, CachedVersion>>,
 }
 
@@ -191,6 +211,7 @@ impl DocsCache {
             root,
             lru: Mutex::new(LruCache::new(lru_capacity)),
             locks: StdMutex::new(HashMap::new()),
+            slot_locks: Arc::new(StdMutex::new(HashMap::new())),
             versions: StdMutex::new(HashMap::new()),
         }
     }
@@ -464,6 +485,35 @@ impl DocsCache {
             .await
             .entries
             .retain(|entry| entry.key.slot != *slot);
+    }
+
+    /// Acquires the exclusive in-process and cross-process file lock for `slot`.
+    ///
+    /// Used to serialize source staging, local builds, and cache removals for a slot.
+    pub(crate) async fn lock_slot(&self, slot: &CacheSlot) -> Result<SlotLock, CacheError> {
+        let mutex = {
+            let mut map = self.slot_locks.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = map.get(slot).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                map.insert(slot.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        let guard = mutex.lock_owned().await;
+        let lock_path = self.root.join("locks").join(format!(
+            "slot-{}.lock",
+            short_sha256_hex(slot.lock_tag().as_bytes(), 16)
+        ));
+        let file_lock = acquire_file_lock(lock_path).await?;
+        Ok(SlotLock {
+            file_lock: Some(file_lock),
+            guard: Some(guard),
+            slot: slot.clone(),
+            locks: Arc::clone(&self.slot_locks),
+        })
     }
 
     fn lock_path(&self, key: &CacheKey) -> PathBuf {

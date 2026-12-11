@@ -633,6 +633,7 @@ async fn load_inner(
                     .await?
             };
             let slot = CacheSlot::registry(name.clone(), ver.clone());
+            let _slot_lock = cache.lock_slot(&slot).await?;
             if let Some(entry) = warm_entry(cache, &slot, None, options, None).await {
                 let meta = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"));
                 return Ok(LoadedCrate {
@@ -759,9 +760,10 @@ async fn load_inner(
             )
             .await?;
             let slot = CacheSlot::git(url.as_str(), commit.clone());
+            let _slot_lock = cache.lock_slot(&slot).await?;
             let src_dir = cache.slot_dir(&slot).join("source");
             if options.force || !src_dir.join("Cargo.toml").is_file() {
-                commit_staged_dir(staged, &src_dir)?;
+                commit_staged_dir(staged, &src_dir, options.force)?;
             } else {
                 let _ = fs::remove_dir_all(&staged);
             }
@@ -807,6 +809,8 @@ async fn load_inner(
             } else {
                 canon.clone()
             };
+            let slot = CacheSlot::path(&canon_dir);
+            let _slot_lock = cache.lock_slot(&slot).await?;
             emit(
                 LoadPhase::Downloading,
                 format!("Inspecting local crate at {}", canon.display()),
@@ -821,7 +825,6 @@ async fn load_inner(
                 Some(root) => root.semver(),
                 None => with_build(Version::new(0, 0, 0), "workspace"),
             });
-            let slot = CacheSlot::path(&canon_dir);
             let ws_root = ws.workspace_root.clone();
             let fp = tokio::task::spawn_blocking(move || fingerprint_source_tree(&ws_root))
                 .await
@@ -922,7 +925,7 @@ pub fn extract_crate_tar_gz(
         }
         written = written.saturating_add(copied);
     }
-    commit_staged_dir(staging.keep(), dest)
+    commit_staged_dir(staging.keep(), dest, true)
 }
 
 fn strip_normal_path(raw: &Path, top: &mut Option<PathBuf>) -> Result<PathBuf, SourceLoadError> {
@@ -1568,15 +1571,30 @@ async fn run_cmd(
         .map_err(|e| SourceLoadError::Command(format!("{program} failed to run: {e}")))
 }
 
-fn commit_staged_dir(staged: PathBuf, dest: &Path) -> Result<(), SourceLoadError> {
+fn commit_staged_dir(staged: PathBuf, dest: &Path, replace: bool) -> Result<(), SourceLoadError> {
     let guard = DropGuard::new(staged.clone(), |p| {
         let _ = fs::remove_dir_all(p);
     });
-    if let Some(p) = dest.parent() {
-        fs::create_dir_all(p).map_err(SourceLoadError::io(p))?;
-    }
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(SourceLoadError::io(parent))?;
     if dest.exists() {
-        fs::remove_dir_all(dest).map_err(SourceLoadError::io(dest))?;
+        if !replace {
+            // Destination already exists and `force` is off: discard staged copy on drop.
+            return Ok(());
+        }
+        // Move the previous directory aside under the caller's slot lock before swapping in `staged`.
+        let aside_dir = tempfile::Builder::new()
+            .prefix(".old-")
+            .tempdir_in(parent)
+            .map_err(SourceLoadError::io(parent))?;
+        let aside = aside_dir.path().join("prev");
+        fs::rename(dest, &aside).map_err(SourceLoadError::io(dest))?;
+        if let Err(err) = fs::rename(&staged, dest) {
+            let _ = fs::rename(&aside, dest);
+            return Err(SourceLoadError::io(dest)(err));
+        }
+        DropGuard::dismiss(guard);
+        return Ok(());
     }
     fs::rename(&staged, dest).map_err(SourceLoadError::io(dest))?;
     DropGuard::dismiss(guard);

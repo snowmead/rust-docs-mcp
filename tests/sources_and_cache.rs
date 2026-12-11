@@ -935,6 +935,56 @@ async fn task_ttl_covers_load_deadline_and_load_enforces_deadline() {
     );
 }
 
+#[tokio::test]
+async fn concurrent_loads_and_force_serialize_under_single_flight_lock() {
+    use std::sync::Arc;
+
+    let src_dir = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    write_feature_fixture(src_dir.path(), "race-demo");
+    fs::write(
+        src_dir.path().join("build.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_millis(250)); }\n",
+    )
+    .unwrap();
+
+    let cache = Arc::new(DocsCache::new(
+        cache_dir.path().to_path_buf(),
+        DEFAULT_LRU_CAPACITY,
+    ));
+    let docs_rs = DocsRsClient::new().unwrap();
+    let source = Source::Path {
+        path: src_dir.path().to_path_buf(),
+        name: None,
+    };
+
+    // Two concurrent non-force loads both succeed; one builds and the other hits cache.
+    let default_opts = LoadOptions::default();
+    let (a, b) = tokio::join!(
+        sources::load(&cache, &docs_rs, &source, &default_opts, None),
+        sources::load(&cache, &docs_rs, &source, &default_opts, None),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(
+        a.from_cache, b.from_cache,
+        "expected exactly one build and one cache hit under single-flight lock"
+    );
+
+    // A concurrent `force: true` load during an in-flight build also serializes cleanly.
+    let force_opts = LoadOptions {
+        features: FeatureOptions::Auto,
+        members: None,
+        force: true,
+        deadline: None,
+    };
+    let (c, d) = tokio::join!(
+        sources::load(&cache, &docs_rs, &source, &force_opts, None),
+        sources::load(&cache, &docs_rs, &source, &default_opts, None),
+    );
+    assert!(c.is_ok(), "force load failed: {c:?}");
+    assert!(d.is_ok(), "concurrent load during force failed: {d:?}");
+}
+
 #[test]
 fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
     let src_dir = TempDir::new().unwrap();
