@@ -298,14 +298,10 @@ pub async fn remove_crate(
         })
         .transpose()?;
     let root = cache.root().to_path_buf();
-    let name_str = name.as_str().to_owned();
-    let ver_str = version.as_ref().map(ToString::to_string);
 
     // Discover matching slots, then lock each slot with the same single-flight lock used by builds.
     let (slots_to_remove, crate_root_is_symlink) = {
-        let root_c = root.clone();
-        let name_c = name.clone();
-        let ver_c = version.clone();
+        let (root_c, name_c, ver_c) = (root.clone(), name.clone(), version.clone());
         tokio::task::spawn_blocking(move || {
             let mut slots = Vec::new();
             let crate_root = root_c.join("crates").join(name_c.as_str());
@@ -330,10 +326,10 @@ pub async fn remove_crate(
                     }
                 }
             }
-            let ver_s = ver_c.as_ref().map(ToString::to_string);
+            let ver_filter = ver_c.as_ref().map(ToString::to_string);
             for (url_hash, url_dir) in surface::sorted_subdirs(&root_c.join("git")) {
                 for (commit, slot_dir) in surface::sorted_subdirs(&url_dir) {
-                    if slot_matches(&slot_dir, name_c.as_str(), ver_s.as_deref()) {
+                    if slot_matches(&slot_dir, name_c.as_str(), ver_filter.as_deref()) {
                         slots.push((
                             CacheSlot::Git {
                                 url_hash: url_hash.clone(),
@@ -345,7 +341,7 @@ pub async fn remove_crate(
                 }
             }
             for (path_hash, slot_dir) in surface::sorted_subdirs(&root_c.join("path")) {
-                if slot_matches(&slot_dir, name_c.as_str(), ver_s.as_deref()) {
+                if slot_matches(&slot_dir, name_c.as_str(), ver_filter.as_deref()) {
                     slots.push((CacheSlot::Path { path_hash }, slot_dir));
                 }
             }
@@ -358,8 +354,8 @@ pub async fn remove_crate(
     let mut freed_total = 0u64;
     let mut removed_any = false;
 
-    if crate_root_is_symlink && ver_str.is_none() {
-        let link_path = root.join("crates").join(&name_str);
+    if crate_root_is_symlink && version.is_none() {
+        let link_path = root.join("crates").join(name.as_str());
         tokio::task::spawn_blocking(move || {
             fs::remove_file(&link_path).map_err(io_err(&link_path))
         })
@@ -399,8 +395,8 @@ pub async fn remove_crate(
     }
 
     // Remove empty crate directory if all versions were removed.
-    if ver_str.is_none() && !crate_root_is_symlink {
-        let crate_root = root.join("crates").join(&name_str);
+    if version.is_none() && !crate_root_is_symlink {
+        let crate_root = root.join("crates").join(name.as_str());
         let _ = tokio::task::spawn_blocking(move || {
             if fs::symlink_metadata(&crate_root).is_ok_and(|m| m.is_dir())
                 && fs::read_dir(&crate_root).is_ok_and(|mut it| it.next().is_none())
