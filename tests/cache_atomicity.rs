@@ -1,44 +1,22 @@
 //! Cache atomicity, per-crate lock deduplication, and in-memory LRU tests.
 
 use rust_docs_mcp::cache::{CacheError, DocsCache, write_atomic};
-use rust_docs_mcp::domain::{CrateName, CrateVersion};
+use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
+use tempfile::TempDir;
 
 const ITOA_V61: &[u8] = include_bytes!("fixtures/itoa-1.0.19-v61.json.zst");
+const SEMVER_V53: &[u8] = include_bytes!("fixtures/semver-1.0.26-v53.json.zst");
 const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
-
-struct TestDir {
-    path: PathBuf,
-}
-
-impl TestDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rust-docs-mcp-test-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 #[test]
 fn write_atomic_never_exposes_partial_contents_or_leaks_temp_files() {
-    let dir = TestDir::new("atomic");
-    let target = dir.path.join("nested").join("docs.json");
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("nested").join("docs.json");
 
     let payload_a = "A".repeat(64 * 1024);
     let payload_b = "B".repeat(64 * 1024);
@@ -83,8 +61,8 @@ fn write_atomic_never_exposes_partial_contents_or_leaks_temp_files() {
 
 #[tokio::test]
 async fn per_crate_lock_deduplicates_concurrent_fetches_and_persists_to_disk() {
-    let dir = TestDir::new("dedup");
-    let cache = Arc::new(DocsCache::new(dir.path.clone(), NonZeroUsize::MIN));
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(DocsCache::new(dir.path().to_path_buf(), NonZeroUsize::MIN));
     let name: CrateName = "itoa".parse().unwrap();
     let version = CrateVersion::new("1.0.19".parse().unwrap());
     let fetch_count = Arc::new(AtomicUsize::new(0));
@@ -131,4 +109,71 @@ async fn per_crate_lock_deduplicates_concurrent_fetches_and_persists_to_disk() {
         .await
         .unwrap();
     assert_eq!(reloaded.format_version, 61);
+}
+
+#[tokio::test]
+async fn corrupt_cached_json_is_treated_as_miss_and_refetched() {
+    let dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), NonZeroUsize::MIN);
+    let name: CrateName = "itoa".parse().unwrap();
+    let version = CrateVersion::new("1.0.19".parse().unwrap());
+
+    write_atomic(&cache.crate_json_path(&name, &version), b"{corrupt json").unwrap();
+
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let fetched_clone = Arc::clone(&fetched);
+    let krate = cache
+        .get_or_load::<CacheError, _, _>(&name, &version, || async move {
+            fetched_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(ITOA_V61.to_vec())
+        })
+        .await
+        .unwrap();
+    assert_eq!(krate.format_version, 61);
+    assert_eq!(fetched.load(Ordering::SeqCst), 1);
+
+    // Repaired file on disk should now load without fetching again.
+    let fresh_cache = DocsCache::new(dir.path().to_path_buf(), NonZeroUsize::MIN);
+    let repaired = fresh_cache
+        .get_or_load::<CacheError, _, _>(&name, &version, || async {
+            panic!("repaired cache file should load without refetching");
+        })
+        .await
+        .unwrap();
+    assert_eq!(repaired.format_version, 61);
+}
+
+#[tokio::test]
+async fn resolve_version_prefers_highest_matching_cached_version_offline() {
+    let dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), NonZeroUsize::MIN);
+    let name: CrateName = "semver".parse().unwrap();
+    let v26 = CrateVersion::new("1.0.26".parse().unwrap());
+    let v28 = CrateVersion::new("1.0.28".parse().unwrap());
+
+    cache
+        .get_or_load::<CacheError, _, _>(&name, &v26, || async { Ok(SEMVER_V53.to_vec()) })
+        .await
+        .unwrap();
+    cache
+        .get_or_load::<CacheError, _, _>(&name, &v28, || async { Ok(SEMVER_V61.to_vec()) })
+        .await
+        .unwrap();
+
+    let latest = cache
+        .resolve_version::<CacheError, _, _>(&name, &VersionSpec::Latest, || async {
+            panic!("should resolve latest from cache without network");
+        })
+        .await
+        .unwrap();
+    assert_eq!(latest, v28);
+
+    let req: VersionSpec = "<1.0.28".parse().unwrap();
+    let bounded = cache
+        .resolve_version::<CacheError, _, _>(&name, &req, || async {
+            panic!("should resolve semver req from cache without network");
+        })
+        .await
+        .unwrap();
+    assert_eq!(bounded, v26);
 }

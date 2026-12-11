@@ -183,3 +183,65 @@ fn ignores_unknown_future_fields_and_enum_variants() {
     );
     assert!(md.contains("fn weird_fn<T>(arg: _)"));
 }
+
+#[test]
+fn resolves_glob_reexports_and_package_lib_name_mismatch() {
+    let json = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": {
+                "id": 0,
+                "name": "md5",
+                "visibility": "public",
+                "inner": { "module": { "items": [1, 2] } }
+            },
+            "1": {
+                "id": 1,
+                "name": "private",
+                "visibility": "default",
+                "inner": { "module": { "items": [3] } }
+            },
+            "2": {
+                "id": 2,
+                "visibility": "public",
+                "inner": {
+                    "use": {
+                        "source": "private",
+                        "name": "private",
+                        "id": 1,
+                        "is_glob": true
+                    }
+                }
+            },
+            "3": {
+                "id": 3,
+                "name": "Md5",
+                "visibility": "public",
+                "docs": "MD5 hasher.",
+                "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } }
+            }
+        },
+        "paths": {
+            "3": { "crate_id": 0, "path": ["md5", "private", "Md5"] }
+        }
+    }"#;
+
+    let krate = rustdoc::parse_bytes(json).unwrap();
+    let crate_name: CrateName = "md-5".parse().unwrap();
+    let version = CrateVersion::new("0.10.6".parse().unwrap());
+
+    for raw in ["md-5::Md5", "md_5::Md5", "md5::Md5", "Md5"] {
+        let item_path: ItemPath = raw.parse().unwrap();
+        let resolved = resolve_item(&krate, &crate_name, &version, &item_path)
+            .unwrap_or_else(|err| panic!("failed to resolve `{raw}`: {err}"));
+        let md = render_item(
+            &krate,
+            &crate_name,
+            &version,
+            &resolved,
+            &[IncludeSection::Signature],
+        );
+        assert!(md.contains("pub struct Md5;"), "for `{raw}` got:\n{md}");
+    }
+}

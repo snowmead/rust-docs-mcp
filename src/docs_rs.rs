@@ -101,9 +101,6 @@ impl DocsRsClient {
         name: &CrateName,
         spec: &VersionSpec,
     ) -> Result<CrateVersion, SourceError> {
-        if let VersionSpec::Exact(version) = spec {
-            return Ok(CrateVersion::new(version.clone()));
-        }
         let url = format!("{INDEX_BASE_URL}/{}", name.sparse_index_path());
         let bytes = self
             .get_bytes(url, |status| {
@@ -180,7 +177,7 @@ pub(crate) fn resolve_from_index_lines(
     spec: &VersionSpec,
     crate_name: &CrateName,
 ) -> Result<CrateVersion, SourceError> {
-    let mut versions: Vec<Version> = body
+    let versions: Vec<Version> = body
         .lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
@@ -188,21 +185,7 @@ pub(crate) fn resolve_from_index_lines(
         .filter_map(|entry| Version::parse(&entry.vers).ok())
         .collect();
 
-    versions.sort();
-
-    let picked = match spec {
-        VersionSpec::Exact(exact) => versions.into_iter().find(|v| v == exact),
-        VersionSpec::Latest => versions
-            .iter()
-            .rev()
-            .find(|v| v.pre.is_empty())
-            .or_else(|| versions.last())
-            .cloned(),
-        VersionSpec::Req(req) => versions.into_iter().rev().find(|v| req.matches(v)),
-    };
-
-    picked
-        .map(CrateVersion::new)
+    spec.select(&versions)
         .ok_or_else(|| SourceError::VersionNotFound {
             crate_name: crate_name.clone(),
             spec: spec.clone(),
@@ -232,6 +215,26 @@ mod tests {
         let spec: VersionSpec = "<1.0.219".parse().unwrap();
         let resolved = resolve_from_index_lines(SAMPLE_INDEX, &spec, &name).unwrap();
         assert_eq!(resolved.to_string(), "1.0.218");
+    }
+
+    #[test]
+    fn resolves_exact_and_rejects_missing_version() {
+        let name: CrateName = "serde".parse().unwrap();
+        let ok_spec: VersionSpec = "1.0.219".parse().unwrap();
+        assert_eq!(
+            resolve_from_index_lines(SAMPLE_INDEX, &ok_spec, &name)
+                .unwrap()
+                .to_string(),
+            "1.0.219"
+        );
+        let missing: VersionSpec = "9.9.9".parse().unwrap();
+        assert!(matches!(
+            resolve_from_index_lines(SAMPLE_INDEX, &missing, &name),
+            Err(SourceError::VersionNotFound {
+                crate_name: _,
+                spec: _,
+            })
+        ));
     }
 
     #[test]

@@ -8,36 +8,12 @@ use rust_docs_mcp::mcp::{GetItemParams, McpServer, ToolError};
 use rust_docs_mcp::query::IncludeSection;
 use rust_docs_mcp::rustdoc;
 use serde_json::{Value, json};
-use std::fs;
 use std::io::BufReader;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use tempfile::TempDir;
 
 const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
-
-struct TestDir {
-    path: PathBuf,
-}
-
-impl TestDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rust-docs-mcp-stdio-{label}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn seed_semver_fixture(cache_root: &Path) {
     let cache = DocsCache::new(cache_root.to_path_buf(), DEFAULT_LRU_CAPACITY);
@@ -62,12 +38,12 @@ fn read_json_line(reader: &mut impl std::io::BufRead) -> Value {
 
 #[test]
 fn mcp_stdio_get_item_and_errors_against_fixture() {
-    let cache_dir = TestDir::new("mcp");
-    seed_semver_fixture(&cache_dir.path);
+    let cache_dir = TempDir::new().unwrap();
+    seed_semver_fixture(cache_dir.path());
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
         .arg("--cache-dir")
-        .arg(&cache_dir.path)
+        .arg(cache_dir.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -187,6 +163,36 @@ fn mcp_stdio_get_item_and_errors_against_fixture() {
     let bad_resp = read_json_line(&mut stdout);
     assert_eq!(bad_resp["result"]["isError"], true);
 
+    // 6. Omitted version ("latest") and empty `include: []` work offline and omit all sections.
+    send_json(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "get_item",
+                "arguments": {
+                    "crate": "semver",
+                    "path": "Version",
+                    "include": []
+                }
+            }
+        }),
+    );
+    let empty_inc_resp = read_json_line(&mut stdout);
+    assert_ne!(empty_inc_resp["result"]["isError"], true);
+    let header_only = empty_inc_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        header_only.contains("# semver::Version"),
+        "got:\n{header_only}"
+    );
+    assert!(!header_only.contains("```rust"), "got:\n{header_only}");
+    assert!(!header_only.contains("## Docs"), "got:\n{header_only}");
+    assert!(!header_only.contains("## Methods"), "got:\n{header_only}");
+
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "server exited with {status}");
@@ -194,16 +200,16 @@ fn mcp_stdio_get_item_and_errors_against_fixture() {
 
 #[test]
 fn cli_call_get_item_works_offline_on_fixture() {
-    let cache_dir = TestDir::new("cli");
-    seed_semver_fixture(&cache_dir.path);
+    let cache_dir = TempDir::new().unwrap();
+    seed_semver_fixture(cache_dir.path());
 
     let output = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
         .arg("--cache-dir")
-        .arg(&cache_dir.path)
+        .arg(cache_dir.path())
         .arg("call")
         .arg("get_item")
         .arg("--params")
-        .arg(r#"{"crate":"semver","version":"1.0.28","path":"semver::Op","include":["signature"]}"#)
+        .arg(r#"{"crate":"semver","version":"^1.0","path":"semver::Op","include":["signature"]}"#)
         .output()
         .unwrap();
 
@@ -218,7 +224,7 @@ fn cli_call_get_item_works_offline_on_fixture() {
 
     let fail = Command::new(env!("CARGO_BIN_EXE_rust-docs-mcp"))
         .arg("--cache-dir")
-        .arg(&cache_dir.path)
+        .arg(cache_dir.path())
         .arg("call")
         .arg("get_item")
         .arg("--params")
@@ -231,9 +237,9 @@ fn cli_call_get_item_works_offline_on_fixture() {
 #[tokio::test]
 #[ignore = "requires network access to crates.io and docs.rs"]
 async fn live_docs_rs_get_item_serde_deserialize() {
-    let cache_dir = TestDir::new("live");
+    let cache_dir = TempDir::new().unwrap();
     let server = McpServer::new(
-        DocsCache::new(cache_dir.path.clone(), DEFAULT_LRU_CAPACITY),
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
         DocsRsClient::new().unwrap(),
     );
 

@@ -1,16 +1,20 @@
 //! Versioned on-disk rustdoc JSON cache with atomic writes, per-crate locks,
 //! and an in-memory LRU of parsed crates.
 
-use crate::domain::{CrateName, CrateVersion};
+use crate::domain::{CrateName, CrateVersion, VersionSpec};
 use crate::rustdoc::{self, Crate, RustdocError};
-use etcetera::{BaseStrategy as _, choose_base_strategy};
+use core::mem::DropGuard;
+use etcetera::HomeDirError;
+use etcetera::base_strategy::{BaseStrategy as _, choose_native_strategy};
+use semver::Version;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::Write as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -23,12 +27,15 @@ pub const DEFAULT_LRU_CAPACITY: NonZeroUsize =
 /// pre-1.0 `cache/` directories.
 const CACHE_SCHEMA_DIR: &str = "v1";
 
+/// Time-to-live for cached version resolutions (`latest` and semver ranges).
+const VERSION_RESOLUTION_TTL: Duration = Duration::from_secs(300);
+
 /// Errors produced by cache operations.
 #[derive(Debug, Error)]
 pub enum CacheError {
     /// Unable to determine the default OS cache directory.
     #[error("failed to locate cache directory: {0}")]
-    CacheDirUnavailable(String),
+    CacheDirUnavailable(#[from] HomeDirError),
     /// Filesystem I/O failure.
     #[error("cache I/O error at `{path}`: {source}")]
     Io {
@@ -46,15 +53,14 @@ pub enum CacheError {
     Rustdoc(#[from] RustdocError),
 }
 
-/// Returns the default versioned cache directory (`<base_cache>/rust-docs-mcp/v1`).
+/// Returns the default versioned cache directory (`<native_cache>/rust-docs-mcp/v1`).
 ///
 /// # Errors
 ///
 /// Returns [`CacheError::CacheDirUnavailable`] if the platform home/cache directory
 /// cannot be determined.
 pub fn default_cache_dir() -> Result<PathBuf, CacheError> {
-    let strategy =
-        choose_base_strategy().map_err(|err| CacheError::CacheDirUnavailable(err.to_string()))?;
+    let strategy = choose_native_strategy()?;
     Ok(strategy
         .cache_dir()
         .join("rust-docs-mcp")
@@ -65,6 +71,17 @@ pub fn default_cache_dir() -> Result<PathBuf, CacheError> {
 struct CacheKey {
     crate_name: CrateName,
     version: CrateVersion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VersionCacheKey {
+    crate_name: CrateName,
+    spec: VersionSpec,
+}
+
+struct CachedVersion {
+    version: CrateVersion,
+    expires_at: Instant,
 }
 
 struct LruEntry {
@@ -107,7 +124,8 @@ impl LruCache {
 pub struct DocsCache {
     root: PathBuf,
     lru: Mutex<LruCache>,
-    locks: Mutex<HashMap<CacheKey, Arc<Mutex<()>>>>,
+    locks: StdMutex<HashMap<CacheKey, Weak<Mutex<()>>>>,
+    versions: StdMutex<HashMap<VersionCacheKey, CachedVersion>>,
 }
 
 impl DocsCache {
@@ -116,7 +134,8 @@ impl DocsCache {
         Self {
             root,
             lru: Mutex::new(LruCache::new(lru_capacity)),
-            locks: Mutex::new(HashMap::new()),
+            locks: StdMutex::new(HashMap::new()),
+            versions: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -127,6 +146,46 @@ impl DocsCache {
             .join(name.as_str())
             .join(version.to_string())
             .join("docs.json")
+    }
+
+    /// Resolves `(name, spec)` from the in-memory TTL cache or on-disk cached
+    /// versions first, calling `resolve_remote` only on a cache miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `resolve_remote` or a blocking worker task failure.
+    pub async fn resolve_version<E, F, Fut>(
+        &self,
+        name: &CrateName,
+        spec: &VersionSpec,
+        resolve_remote: F,
+    ) -> Result<CrateVersion, E>
+    where
+        E: From<CacheError>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CrateVersion, E>>,
+    {
+        let cache_key = VersionCacheKey {
+            crate_name: name.clone(),
+            spec: spec.clone(),
+        };
+        let now = Instant::now();
+        {
+            let mut map = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, entry| entry.expires_at > now);
+            if let Some(entry) = map.get(&cache_key) {
+                return Ok(entry.version.clone());
+            }
+        }
+
+        if let Some(local) = self.find_cached_version(name, spec).await? {
+            self.cache_version(cache_key, local.clone());
+            return Ok(local);
+        }
+
+        let resolved = resolve_remote().await?;
+        self.cache_version(cache_key, resolved.clone());
+        Ok(resolved)
     }
 
     /// Returns a parsed [`Crate`] from memory, from disk, or by running `fetch`
@@ -155,7 +214,15 @@ impl DocsCache {
             return Ok(hit);
         }
 
-        let crate_lock = self.crate_mutex(&key).await;
+        // Drop order: `_in_proc_guard`, then `crate_lock`, then `_cleanup`.
+        // When the last holder drops `crate_lock`, `_cleanup` removes the dead map entry.
+        let _cleanup = DropGuard::new(key.clone(), |k| {
+            let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&k).is_some_and(|weak| weak.strong_count() == 0) {
+                map.remove(&k);
+            }
+        });
+        let crate_lock = self.crate_mutex(&key);
         let _in_proc_guard = crate_lock.lock().await;
 
         if let Some(hit) = self.lru.lock().await.get(&key) {
@@ -186,12 +253,62 @@ impl DocsCache {
         Ok(krate)
     }
 
-    async fn crate_mutex(&self, key: &CacheKey) -> Arc<Mutex<()>> {
-        let mut map = self.locks.lock().await;
-        Arc::clone(
-            map.entry(key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+    fn crate_mutex(&self, key: &CacheKey) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(key.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn cache_version(&self, key: VersionCacheKey, version: CrateVersion) {
+        let expires_at = Instant::now() + VERSION_RESOLUTION_TTL;
+        let mut map = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            key,
+            CachedVersion {
+                version,
+                expires_at,
+            },
+        );
+    }
+
+    async fn find_cached_version(
+        &self,
+        name: &CrateName,
+        spec: &VersionSpec,
+    ) -> Result<Option<CrateVersion>, CacheError> {
+        if let VersionSpec::Exact(ver) = spec {
+            let exact = CrateVersion::new(ver.clone());
+            let key = CacheKey {
+                crate_name: name.clone(),
+                version: exact.clone(),
+            };
+            if self.lru.lock().await.get(&key).is_some() {
+                return Ok(Some(exact));
+            }
+            let path = self.crate_json_path(name, &exact);
+            let exists = tokio::task::spawn_blocking(move || path.is_file()).await?;
+            return Ok(exists.then_some(exact));
+        }
+
+        let crate_dir = self.root.join("crates").join(name.as_str());
+        let cached_versions = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = fs::read_dir(&crate_dir) else {
+                return Vec::new();
+            };
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().join("docs.json").is_file())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter_map(|raw| Version::parse(&raw).ok())
+                .collect::<Vec<_>>()
+        })
+        .await?;
+        Ok(spec.select(&cached_versions))
     }
 }
 
@@ -223,9 +340,7 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> CacheError + '_ {
 
 async fn read_cached_crate(path: PathBuf) -> Result<Option<Crate>, CacheError> {
     tokio::task::spawn_blocking(move || match fs::read(&path) {
-        Ok(bytes) => rustdoc::parse_bytes(&bytes)
-            .map(Some)
-            .map_err(CacheError::from),
+        Ok(bytes) => Ok(rustdoc::parse_bytes(&bytes).ok()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(io_err(&path)(source)),
     })
@@ -258,4 +373,36 @@ async fn decode_parse_and_store(path: PathBuf, raw_bytes: Vec<u8>) -> Result<Cra
         Ok(parsed)
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn locks_map_drops_unused_entries_after_load_and_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let name: CrateName = "demo".parse().unwrap();
+        let version = CrateVersion::new("0.1.0".parse().unwrap());
+
+        let minimal = br#"{"root":0,"format_version":61,"index":{"0":{"id":0,"name":"demo","inner":{"module":{"items":[]}}}},"paths":{}}"#;
+        cache
+            .get_or_load::<CacheError, _, _>(&name, &version, || async { Ok(minimal.to_vec()) })
+            .await
+            .unwrap();
+        assert!(cache.locks.lock().unwrap().is_empty());
+
+        let other = CrateVersion::new("0.2.0".parse().unwrap());
+        let err = cache
+            .get_or_load::<CacheError, _, _>(&name, &other, || async {
+                Err(CacheError::Io {
+                    path: PathBuf::from("boom"),
+                    source: std::io::Error::other("fetch failed"),
+                })
+            })
+            .await;
+        assert!(err.is_err());
+        assert!(cache.locks.lock().unwrap().is_empty());
+    }
 }

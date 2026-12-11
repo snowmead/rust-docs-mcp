@@ -105,14 +105,30 @@ impl fmt::Display for CrateName {
 }
 
 /// A caller-supplied version selector before resolution against crates.io.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum VersionSpec {
     /// Resolve to the highest non-yanked release.
     Latest,
-    /// Use an exact semantic version without querying the index.
+    /// Use an exact semantic version.
     Exact(Version),
     /// Resolve to the highest non-yanked release matching a semver requirement.
     Req(VersionReq),
+}
+
+impl VersionSpec {
+    /// Picks the highest version from `versions` matching this specification.
+    pub(crate) fn select(&self, versions: &[Version]) -> Option<CrateVersion> {
+        let picked = match self {
+            Self::Exact(exact) => versions.iter().find(|v| *v == exact),
+            Self::Latest => versions
+                .iter()
+                .filter(|v| v.pre.is_empty())
+                .max()
+                .or_else(|| versions.iter().max()),
+            Self::Req(req) => versions.iter().filter(|v| req.matches(v)).max(),
+        };
+        picked.cloned().map(CrateVersion::new)
+    }
 }
 
 impl FromStr for VersionSpec {

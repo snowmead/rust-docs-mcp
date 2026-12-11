@@ -6,8 +6,9 @@ use crate::domain::{CrateName, CrateVersion, ItemPath};
 use crate::rustdoc::{
     Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, FunctionHeader,
     FunctionSignature, GenericArg, GenericArgs, GenericBound, GenericParam, GenericParamKind,
-    Generics, Item, ItemId, ItemKind, Lenient, Path, PreciseCapturingArg, StructKind, Term,
-    TraitBoundModifier, Type, VariantKind, Visibility, WherePredicate,
+    Generics, Item, ItemId, ItemKind, LOCAL_CRATE_ID, Lenient, MacroKind, Module, Path,
+    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, VariantKind, Visibility,
+    WherePredicate,
 };
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -77,24 +78,20 @@ pub fn resolve_item<'a>(
         .map(str::to_owned)
         .unwrap_or_else(|| crate_name.lib_ident());
 
-    let candidates = build_candidate_paths(&root_ident, crate_name, item_path);
-    for candidate in &candidates {
-        if let Some(found) = lookup_exact(krate, candidate) {
-            return Ok(found);
-        }
+    let candidate = normalize_path(&root_ident, crate_name, item_path);
+    if let Some(found) = lookup_exact(krate, &candidate) {
+        return Ok(found);
     }
 
-    for candidate in &candidates {
-        if let Some((assoc_name, parent_segments)) = candidate.split_last()
-            && !parent_segments.is_empty()
-            && let Some(parent) = lookup_exact(krate, parent_segments)
-            && let Some(member) = find_associated_item(krate, parent.item, assoc_name)
-        {
-            return Ok(ResolvedItem {
-                item: member,
-                path: format!("{}::{assoc_name}", parent.path),
-            });
-        }
+    if let Some((assoc_name, parent_segments)) = candidate.split_last()
+        && !parent_segments.is_empty()
+        && let Some(parent) = lookup_exact(krate, parent_segments)
+        && let Some(member) = find_associated_item(krate, parent.item, assoc_name)
+    {
+        return Ok(ResolvedItem {
+            item: member,
+            path: format!("{}::{assoc_name}", parent.path),
+        });
     }
 
     Err(QueryError::ItemNotFound {
@@ -143,30 +140,20 @@ pub fn render_item(
     out.trim_end().to_owned()
 }
 
-fn build_candidate_paths(
-    root_ident: &str,
-    crate_name: &CrateName,
-    item_path: &ItemPath,
-) -> Vec<Vec<String>> {
+fn normalize_path(root_ident: &str, crate_name: &CrateName, item_path: &ItemPath) -> Vec<String> {
     let raw = item_path.segments();
-    let mut candidates = vec![raw.to_vec()];
-
-    if let Some((first, rest)) = raw.split_first() {
-        let first_ident = first.replace('-', "_");
-        if first_ident == root_ident && first != root_ident {
-            let mut normalized = Vec::with_capacity(raw.len());
-            normalized.push(root_ident.to_owned());
-            normalized.extend(rest.iter().cloned());
-            candidates.push(normalized);
+    let lib_ident = crate_name.lib_ident();
+    let mut normalized = Vec::with_capacity(raw.len() + 1);
+    normalized.push(root_ident.to_owned());
+    match raw.split_first() {
+        Some((first, rest))
+            if first == root_ident || first == crate_name.as_str() || *first == lib_ident =>
+        {
+            normalized.extend_from_slice(rest);
         }
-        if first_ident != root_ident && first != crate_name.as_str() {
-            let mut prefixed = Vec::with_capacity(raw.len() + 1);
-            prefixed.push(root_ident.to_owned());
-            prefixed.extend(raw.iter().cloned());
-            candidates.push(prefixed);
-        }
+        Some(_) | None => normalized.extend_from_slice(raw),
     }
-    candidates
+    normalized
 }
 
 fn lookup_exact<'a>(krate: &'a Crate, segments: &[String]) -> Option<ResolvedItem<'a>> {
@@ -179,7 +166,7 @@ fn lookup_exact<'a>(krate: &'a Crate, segments: &[String]) -> Option<ResolvedIte
                 item,
                 path: summary.path.join("::"),
             };
-            if summary.crate_id == 0 {
+            if summary.crate_id == LOCAL_CRATE_ID {
                 return Some(found);
             }
             best = Some(found);
@@ -209,30 +196,8 @@ fn walk_module_path<'a>(krate: &'a Crate, segments: &[String]) -> Option<Resolve
         let ItemKind::Module(module) = &current.inner else {
             return None;
         };
-        let mut next_item: Option<&'a Item> = None;
-        let mut fallback_use: Option<&'a Item> = None;
-
-        for child_id in &module.items {
-            let Some(child) = krate.index.get(child_id) else {
-                continue;
-            };
-            if let ItemKind::Use(import) = &child.inner {
-                if !import.is_glob && import.name == *seg {
-                    if let Some(target_id) = import.id
-                        && let Some(target) = krate.index.get(&target_id)
-                    {
-                        next_item = Some(target);
-                        break;
-                    }
-                    fallback_use = Some(child);
-                }
-            } else if child.name.as_deref() == Some(seg.as_str()) {
-                next_item = Some(child);
-                break;
-            }
-        }
-
-        let chosen = next_item.or(fallback_use)?;
+        let mut visited_globs = HashSet::from([current.id]);
+        let chosen = find_module_child(krate, module, seg, &mut visited_globs)?;
         if idx + 1 == rest.len() {
             return Some(ResolvedItem {
                 item: chosen,
@@ -245,6 +210,81 @@ fn walk_module_path<'a>(krate: &'a Crate, segments: &[String]) -> Option<Resolve
         current = chosen;
     }
     None
+}
+
+fn find_module_child<'a>(
+    krate: &'a Crate,
+    module: &'a Module,
+    seg: &str,
+    visited_globs: &mut HashSet<ItemId>,
+) -> Option<&'a Item> {
+    let mut glob_targets = Vec::new();
+    let mut fallback_use: Option<&'a Item> = None;
+
+    for child_id in &module.items {
+        let Some(child) = krate.index.get(child_id) else {
+            continue;
+        };
+        if let ItemKind::Use(import) = &child.inner {
+            if import.is_glob {
+                if let Some(target_id) = import.id {
+                    glob_targets.push(target_id);
+                }
+            } else if import.name == seg {
+                if let Some(target_id) = import.id
+                    && let Some(target) = krate.index.get(&target_id)
+                {
+                    return Some(target);
+                }
+                fallback_use = Some(child);
+            }
+        } else if child.name.as_deref() == Some(seg) {
+            return Some(child);
+        }
+    }
+
+    for target_id in glob_targets {
+        if !visited_globs.insert(target_id) {
+            continue;
+        }
+        let Some(target) = krate.index.get(&target_id) else {
+            continue;
+        };
+        match &target.inner {
+            ItemKind::Module(glob_mod) => {
+                if let Some(found) = find_module_child(krate, glob_mod, seg, visited_globs) {
+                    return Some(found);
+                }
+            }
+            ItemKind::Enum(glob_enum) => {
+                if let Some(found) = find_named(krate, &glob_enum.variants, seg) {
+                    return Some(found);
+                }
+            }
+            ItemKind::Use(_)
+            | ItemKind::Struct(_)
+            | ItemKind::StructField(_)
+            | ItemKind::Variant(_)
+            | ItemKind::Union(_)
+            | ItemKind::Function(_)
+            | ItemKind::Trait(_)
+            | ItemKind::TraitAlias(_)
+            | ItemKind::Impl(_)
+            | ItemKind::TypeAlias(_)
+            | ItemKind::Constant(_)
+            | ItemKind::Static(_)
+            | ItemKind::Macro(_)
+            | ItemKind::ProcMacro(_)
+            | ItemKind::AssocConst(_)
+            | ItemKind::AssocType(_)
+            | ItemKind::ExternCrate(_)
+            | ItemKind::ExternType
+            | ItemKind::Primitive(_)
+            | ItemKind::Unknown { tag: _ } => {}
+        }
+    }
+
+    fallback_use
 }
 
 fn find_named<'a>(krate: &'a Crate, ids: &[ItemId], name: &str) -> Option<&'a Item> {
@@ -470,11 +510,15 @@ fn render_signature(krate: &Crate, item: &Item) -> String {
             format!("{vis}static {mut_kw}{name}: {};", format_type(&st.ty))
         }
         ItemKind::Macro(def) => def.clone(),
-        ItemKind::ProcMacro(pm) => match pm.kind.as_str() {
-            "derive" if pm.helpers.is_empty() => format!("#[derive({name})]"),
-            "derive" => format!("#[derive({name})] // helpers: {}", pm.helpers.join(", ")),
-            "attr" => format!("#[{name}]"),
-            _ => format!("{name}!(...)"),
+        ItemKind::ProcMacro(pm) => match pm.kind {
+            Lenient::Known(MacroKind::Derive) if pm.helpers.is_empty() => {
+                format!("#[derive({name})]")
+            }
+            Lenient::Known(MacroKind::Derive) => {
+                format!("#[derive({name})] // helpers: {}", pm.helpers.join(", "))
+            }
+            Lenient::Known(MacroKind::Attr) => format!("#[{name}]"),
+            Lenient::Known(MacroKind::Bang) | Lenient::Unknown => format!("{name}!(...)"),
         },
         ItemKind::AssocConst(ac) => {
             let rhs = wrap_non_empty(" = ", ac.value.as_deref().unwrap_or(""), "");
@@ -636,22 +680,25 @@ fn format_abi(abi: &Lenient<Abi>) -> Option<String> {
 
 fn format_fn_param(param: &FnParam) -> String {
     if param.name == "self" {
-        return match &param.ty {
-            Lenient::Known(Type::Generic(g)) if g == "Self" => "self".to_owned(),
-            Lenient::Known(Type::BorrowedRef {
-                lifetime,
-                is_mutable,
-                ty,
-            }) if matches!(ty.as_ref(), Lenient::Known(Type::Generic(g)) if g == "Self") => {
-                let lt = lifetime
-                    .as_deref()
-                    .map(|l| format!("{l} "))
-                    .unwrap_or_default();
-                let mut_kw = if *is_mutable { "mut " } else { "" };
-                format!("&{lt}{mut_kw}self")
-            }
-            _ => format!("self: {}", format_type(&param.ty)),
-        };
+        if let Lenient::Known(Type::Generic(g)) = &param.ty
+            && g == "Self"
+        {
+            return "self".to_owned();
+        }
+        if let Lenient::Known(Type::BorrowedRef {
+            lifetime,
+            is_mutable,
+            ty,
+        }) = &param.ty
+            && matches!(ty.as_ref(), Lenient::Known(Type::Generic(g)) if g == "Self")
+        {
+            let lt = lifetime
+                .as_deref()
+                .map(|l| format!("{l} "))
+                .unwrap_or_default();
+            let mut_kw = if *is_mutable { "mut " } else { "" };
+            return format!("&{lt}{mut_kw}self");
+        }
     }
     format!("{}: {}", param.name, format_type(&param.ty))
 }

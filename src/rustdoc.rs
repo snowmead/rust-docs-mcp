@@ -5,6 +5,7 @@
 //! every format version served by docs.rs parses without pinning `rustdoc-types`.
 
 use ruzstd::decoding::StreamingDecoder;
+use ruzstd::decoding::errors::FrameDecoderError;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -19,12 +20,18 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// Upper bound on a decompressed rustdoc JSON payload (512 MiB).
 const MAX_JSON_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Rustdoc `crate_id` for items defined in the local crate.
+pub(crate) const LOCAL_CRATE_ID: u32 = 0;
+
 /// Errors produced when decoding or parsing rustdoc JSON.
 #[derive(Debug, Error)]
 pub enum RustdocError {
-    /// Zstandard decompression failed.
+    /// Zstandard frame header decoding failed.
+    #[error("failed to initialize zstd decoder: {0}")]
+    DecompressInit(#[from] FrameDecoderError),
+    /// Zstandard stream decompression failed.
     #[error("failed to decompress zstd rustdoc JSON: {0}")]
-    Decompress(String),
+    DecompressRead(#[from] std::io::Error),
     /// The decompressed payload exceeded the safety limit.
     #[error("rustdoc JSON payload exceeded {limit_bytes} bytes")]
     TooLarge {
@@ -402,10 +409,18 @@ pub(crate) struct Static {
     pub is_mutable: bool,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MacroKind {
+    Bang,
+    Attr,
+    Derive,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct ProcMacro {
-    pub kind: String,
+    pub kind: Lenient<MacroKind>,
     pub helpers: Vec<String>,
 }
 
@@ -655,8 +670,9 @@ pub(crate) enum Type {
 ///
 /// # Errors
 ///
-/// Returns [`RustdocError::Decompress`] if zstd decoding fails or
-/// [`RustdocError::TooLarge`] if the decoded payload exceeds 512 MiB.
+/// Returns [`RustdocError::DecompressInit`] or [`RustdocError::DecompressRead`]
+/// if zstd decoding fails, or [`RustdocError::TooLarge`] if the decoded payload
+/// exceeds 512 MiB.
 pub fn decode_bytes(raw: &[u8]) -> Result<Cow<'_, [u8]>, RustdocError> {
     if !raw.starts_with(&ZSTD_MAGIC) {
         if raw.len() as u64 > MAX_JSON_BYTES {
@@ -666,13 +682,10 @@ pub fn decode_bytes(raw: &[u8]) -> Result<Cow<'_, [u8]>, RustdocError> {
         }
         return Ok(Cow::Borrowed(raw));
     }
-    let decoder =
-        StreamingDecoder::new(raw).map_err(|err| RustdocError::Decompress(err.to_string()))?;
+    let decoder = StreamingDecoder::new(raw)?;
     let mut limited = decoder.take(MAX_JSON_BYTES + 1);
     let mut out = Vec::new();
-    limited
-        .read_to_end(&mut out)
-        .map_err(|err| RustdocError::Decompress(err.to_string()))?;
+    limited.read_to_end(&mut out)?;
     if out.len() as u64 > MAX_JSON_BYTES {
         return Err(RustdocError::TooLarge {
             limit_bytes: MAX_JSON_BYTES,

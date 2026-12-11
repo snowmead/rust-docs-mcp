@@ -7,6 +7,7 @@ use crate::query::{self, IncludeSection, QueryError};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::service::ServerInitializeError;
 use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ and a Rust item path such as serde::de::Deserialize.";
 pub enum McpError {
     /// Failed to initialize the MCP transport/session.
     #[error("failed to start MCP server: {0}")]
-    Initialize(String),
+    Initialize(#[from] Box<ServerInitializeError>),
     /// Server task terminated with an error.
     #[error("MCP server task failed: {0}")]
     Join(#[from] tokio::task::JoinError),
@@ -112,7 +113,15 @@ impl McpServer {
             None => VersionSpec::Latest,
         };
         let path: ItemPath = params.path.parse()?;
-        let resolved_version = self.source.resolve_version(&crate_name, &version).await?;
+        let resolved_version = self
+            .cache
+            .resolve_version(&crate_name, &version, || async {
+                self.source
+                    .resolve_version(&crate_name, &version)
+                    .await
+                    .map_err(ToolError::from)
+            })
+            .await?;
 
         let krate = self
             .cache
@@ -126,10 +135,7 @@ impl McpServer {
 
         let resolved_item = query::resolve_item(&krate, &crate_name, &resolved_version, &path)?;
         let default_sections = IncludeSection::default_set();
-        let sections: &[IncludeSection] = match params.include.as_deref() {
-            Some(list) if !list.is_empty() => list,
-            Some(_) | None => &default_sections,
-        };
+        let sections = params.include.as_deref().unwrap_or(&default_sections);
         Ok(query::render_item(
             &krate,
             &crate_name,
@@ -160,7 +166,7 @@ pub async fn serve_stdio(server: McpServer) -> Result<(), McpError> {
     let running = server
         .serve(rmcp::transport::stdio())
         .await
-        .map_err(|err| McpError::Initialize(err.to_string()))?;
+        .map_err(Box::new)?;
     let _quit_reason = running.waiting().await?;
     Ok(())
 }
