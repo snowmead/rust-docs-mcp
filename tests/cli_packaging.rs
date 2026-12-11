@@ -1129,3 +1129,27 @@ fn install_sh_uses_mktemp_for_staging_and_cleans_up_on_failure() {
         "staging files must be cleaned up on exit, found: {leftover:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_resolves_relative_install_dir_to_absolute_path() {
+    let tmp = TempDir::new().unwrap();
+    let canonical_tmp = fs::canonicalize(tmp.path()).unwrap();
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .current_dir(tmp.path())
+        .args(["--dry-run", "--install-dir", "./sub/../rel-bin"])
+        .args(["--claude-settings"])
+        .arg(tmp.path().join("missing.json"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let expected = canonical_tmp.join("rel-bin/rust-docs-mcp");
+    assert!(
+        stdout.contains(&expected.display().to_string()),
+        "expected absolute install path {} in stdout:\n{stdout}",
+        expected.display()
+    );
+}

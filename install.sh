@@ -528,7 +528,36 @@ PY
     fi
 }
 
+make_abs_path() {
+    local p="$1"
+    case "${p}" in
+        /*) ;;
+        *) p="$(pwd -P)/${p}" ;;
+    esac
+    local IFS='/' part
+    local -a raw parts=()
+    read -r -a raw <<< "${p}"
+    for part in "${raw[@]}"; do
+        case "${part}" in
+            ""|".") ;;
+            "..")
+                if [[ "${#parts[@]}" -gt 0 ]]; then
+                    unset "parts[$((${#parts[@]} - 1))]"
+                    parts=("${parts[@]+"${parts[@]}"}")
+                fi
+                ;;
+            *) parts+=("${part}") ;;
+        esac
+    done
+    local out=""
+    for part in "${parts[@]+"${parts[@]}"}"; do
+        out="${out}/${part}"
+    done
+    printf '%s' "${out:-/}"
+}
+
 main() {
+    INSTALL_DIR="$(make_abs_path "${INSTALL_DIR}")"
     local base_url asset=""
     base_url="$(release_base_url)"
 
