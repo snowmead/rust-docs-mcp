@@ -347,16 +347,20 @@ impl FeatureOptions {
     }
 
     /// Cache variant directory key (`None` for the canonical [`Self::Auto`] slot).
-    pub fn variant_key(&self) -> Option<String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceLoadError::Json`] if serializing the variant key fails.
+    pub fn variant_key(&self) -> Result<Option<String>, SourceLoadError> {
         match self {
-            Self::Auto => None,
+            Self::Auto => Ok(None),
             Self::All
             | Self::Selected {
                 features: _,
                 no_default_features: _,
             } => {
-                let raw = serde_json::to_vec(self).unwrap_or_default();
-                Some(format!("v1-{}", short_sha256_hex(&raw, 8)))
+                let raw = serde_json::to_vec(self)?;
+                Ok(Some(format!("v1-{}", short_sha256_hex(&raw, 8))))
             }
         }
     }
@@ -548,6 +552,15 @@ pub enum SourceLoadError {
     /// External command (`git`, `cargo`) failed or timed out.
     #[error("{0}")]
     Command(String),
+    /// External command failed to spawn or wait due to an OS I/O error.
+    #[error("{program} failed to run: {source}")]
+    CommandIo {
+        /// Program name.
+        program: &'static str,
+        /// Underlying OS I/O error.
+        #[source]
+        source: io::Error,
+    },
     /// No nightly toolchain available for local rustdoc builds.
     #[error(
         "no nightly Rust toolchain found (install with `rustup toolchain install nightly` or set `RUST_DOCS_MCP_TOOLCHAIN`)"
@@ -640,7 +653,7 @@ async fn load_inner(
             };
             let slot = CacheSlot::registry(name.clone(), ver.clone());
             let _slot_lock = cache.lock_slot(&slot).await?;
-            if let Some(entry) = warm_entry(cache, &slot, None, options, None).await {
+            if let Some(entry) = warm_entry(cache, &slot, None, options, None).await? {
                 let meta = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"));
                 return Ok(LoadedCrate {
                     crate_name: name.clone(),
@@ -719,7 +732,9 @@ async fn load_inner(
             } else {
                 let cached = cache.slot_dir(&slot).join("source");
                 if options.force || !cached.join("Cargo.toml").is_file() {
+                    let expected_cksum = docs_rs.fetch_crate_checksum(name, &ver).await?;
                     let bytes = download_crate_archive(docs_rs.http_client(), name, &ver).await?;
+                    verify_sha256_hex(&bytes, &expected_cksum)?;
                     let dest = cached.clone();
                     tokio::task::spawn_blocking(move || {
                         extract_crate_tar_gz(&bytes, &dest, MAX_EXTRACTED_BYTES)
@@ -857,7 +872,12 @@ pub fn find_cargo_registry_source(name: &CrateName, version: &CrateVersion) -> O
     find_cargo_registry_source_in(&home, name, version)
 }
 
-/// Looks up `<cargo_home>/registry/src/<index>/<name>-<version>/Cargo.toml`.
+/// Returns `true` if `dir_name` under `$CARGO_HOME/registry/src` belongs to crates.io.
+pub(crate) fn is_crates_io_registry_dir(dir_name: &str) -> bool {
+    dir_name.starts_with("index.crates.io-") || dir_name == "github.com-1ecc6299db9ec823"
+}
+
+/// Looks up `<cargo_home>/registry/src/<crates.io-index>/<name>-<version>/Cargo.toml`.
 pub fn find_cargo_registry_source_in(
     cargo_home: &Path,
     name: &CrateName,
@@ -868,8 +888,12 @@ pub fn find_cargo_registry_source_in(
         .ok()?
         .filter_map(Result::ok)
         .find_map(|e| {
+            let dir_name = e.file_name().into_string().ok()?;
             let c = e.path().join(&target);
-            (e.file_type().ok()?.is_dir() && c.join("Cargo.toml").is_file()).then_some(c)
+            (is_crates_io_registry_dir(&dir_name)
+                && e.file_type().ok()?.is_dir()
+                && c.join("Cargo.toml").is_file())
+            .then_some(c)
         })
 }
 
@@ -994,6 +1018,17 @@ fn strip_normal_path(raw: &Path, top: &mut Option<PathBuf>) -> Result<PathBuf, S
     Ok(rest.iter().collect())
 }
 
+fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), SourceLoadError> {
+    let actual = short_sha256_hex(bytes, 32);
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if actual != expected {
+        return Err(SourceLoadError::Invalid(format!(
+            "crate archive checksum mismatch (expected {expected}, got {actual})"
+        )));
+    }
+    Ok(())
+}
+
 async fn download_crate_archive(
     client: &reqwest::Client,
     name: &CrateName,
@@ -1083,6 +1118,9 @@ fn build_git_command(
 ) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "https:ssh")
         .env("GIT_PROTOCOL_FROM_USER", "0")
@@ -1148,10 +1186,17 @@ impl Toolchain {
     }
 }
 
-fn strip_git_tokens(cmd: &mut Command) {
+pub(crate) fn sanitize_cargo_env(cmd: &mut Command) {
     cmd.env_remove("GITHUB_TOKEN")
         .env_remove("GIT_TOKEN")
-        .env_remove("RUST_DOCS_MCP_GIT_TOKEN");
+        .env_remove("RUST_DOCS_MCP_GIT_TOKEN")
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+}
+
+fn strip_git_tokens(cmd: &mut Command) {
+    sanitize_cargo_env(cmd);
 }
 
 async fn discover_nightly() -> Result<Toolchain, SourceLoadError> {
@@ -1331,7 +1376,7 @@ async fn build_workspace(
 
     for pkg in &selected {
         let member = is_ws.then_some(pkg.name.as_str());
-        if let Some(hit) = warm_entry(cache, slot, member, options, source_fingerprint).await {
+        if let Some(hit) = warm_entry(cache, slot, member, options, source_fingerprint).await? {
             entries.push(hit);
             continue;
         }
@@ -1399,6 +1444,11 @@ fn select_members(
     requested: Option<&[String]>,
 ) -> Result<Vec<CargoPackage>, SourceLoadError> {
     if let Some(names) = requested {
+        if names.is_empty() {
+            return Err(SourceLoadError::Invalid(
+                "`members` must not be empty; omit it to build all library members".into(),
+            ));
+        }
         let mut out = Vec::new();
         for req in names {
             let norm = req.trim().trim_matches('/');
@@ -1495,13 +1545,7 @@ async fn build_rustdoc_json(
         if stderr.contains("no library targets found") {
             return Err(SourceLoadError::BinaryOnly(pkg.name.clone()));
         }
-        let t = stderr.trim();
-        let cut = t
-            .char_indices()
-            .take_while(|(i, _)| *i < 2000)
-            .last()
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        failures.push(format!("{strategy}: {}", &t[..cut]));
+        failures.push(format!("{strategy}: {}", stderr_tail(&stderr, 2000)));
     }
     Err(SourceLoadError::Command(format!(
         "local rustdoc build failed for `{}` with `{}`:\n{}",
@@ -1509,6 +1553,15 @@ async fn build_rustdoc_json(
         tc.as_str(),
         failures.join("\n---\n")
     )))
+}
+
+fn stderr_tail(stderr: &str, max_bytes: usize) -> &str {
+    let t = stderr.trim();
+    if t.len() <= max_bytes {
+        return t;
+    }
+    let start = t.ceil_char_boundary(t.len() - max_bytes);
+    &t[start..]
 }
 
 fn build_rustdoc_command(
@@ -1547,7 +1600,7 @@ async fn store_entry(
     toolchain: Option<String>,
     source_fingerprint: Option<String>,
 ) -> Result<LoadedEntry, SourceLoadError> {
-    let vk = options.features.variant_key();
+    let vk = options.features.variant_key()?;
     let json_path = cache.slot_variant_json_path(slot, member, vk.as_deref());
     let krate = cache
         .get_or_load_slot::<SourceLoadError, _, _>(slot, member, vk.as_deref(), true, || async {
@@ -1580,20 +1633,25 @@ async fn warm_entry(
     member: Option<&str>,
     options: &LoadOptions,
     expected_fingerprint: Option<&str>,
-) -> Option<LoadedEntry> {
+) -> Result<Option<LoadedEntry>, SourceLoadError> {
     if options.force {
-        return None;
+        return Ok(None);
     }
-    let vk = options.features.variant_key();
+    let vk = options.features.variant_key()?;
     let json_path = cache.slot_variant_json_path(slot, member, vk.as_deref());
-    let meta = read_json::<VariantMetadata>(&json_path.parent()?.join("variant.json"));
+    let Some(parent) = json_path.parent() else {
+        return Ok(None);
+    };
+    let meta = read_json::<VariantMetadata>(&parent.join("variant.json"));
     if let Some(expected) = expected_fingerprint
         && meta.as_ref().and_then(|m| m.source_fingerprint.as_deref()) != Some(expected)
     {
-        return None;
+        return Ok(None);
     }
-    let krate = cache.get_cached_slot(slot, member, vk.as_deref()).await?;
-    Some(LoadedEntry {
+    let Some(krate) = cache.get_cached_slot(slot, member, vk.as_deref()).await else {
+        return Ok(None);
+    };
+    Ok(Some(LoadedEntry {
         member: member.map(str::to_owned),
         effective_features: meta
             .as_ref()
@@ -1601,7 +1659,7 @@ async fn warm_entry(
         toolchain: meta.and_then(|m| m.toolchain),
         format_version: krate.format_version,
         json_path,
-    })
+    }))
 }
 
 #[cfg(unix)]
@@ -1632,7 +1690,7 @@ pub(crate) async fn run_cmd(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| SourceLoadError::Command(format!("{program} failed to run: {e}")))?;
+        .map_err(|source| SourceLoadError::CommandIo { program, source })?;
     // Declared after `child` so `killpg` runs before `child` is dropped/reaped on cancel or timeout.
     #[cfg(unix)]
     let pgid_guard = DropGuard::new(child.id(), kill_process_group);
@@ -1667,7 +1725,7 @@ pub(crate) async fn run_cmd(
         .map_err(|_| {
             SourceLoadError::Command(format!("{program} timed out after {}s", timeout.as_secs()))
         })?
-        .map_err(|e| SourceLoadError::Command(format!("{program} failed to run: {e}")))?;
+        .map_err(|source| SourceLoadError::CommandIo { program, source })?;
     #[cfg(unix)]
     DropGuard::dismiss(pgid_guard);
     Ok(output)
@@ -2017,8 +2075,12 @@ mod tests {
     fn feature_options_normalization_and_keys() {
         let auto = FeatureOptions::new(None, None, None).unwrap();
         assert_eq!(auto, FeatureOptions::Auto);
-        assert_eq!(auto.variant_key(), None);
+        assert_eq!(auto.variant_key().unwrap(), None);
         assert_eq!(auto.strategies().len(), 3);
+        assert_eq!(
+            FeatureOptions::All.variant_key().unwrap().as_deref(),
+            Some("v1-2885692ece9ea50d")
+        );
 
         let explicit =
             FeatureOptions::new(Some(vec!["b, a".into(), "a".into()]), None, None).unwrap();
@@ -2029,12 +2091,15 @@ mod tests {
                 no_default_features: true,
             }
         );
-        let key_a = explicit.variant_key().unwrap();
-        assert!(key_a.starts_with("v1-"));
+        let key_a = explicit.variant_key().unwrap().unwrap();
+        assert_eq!(key_a, "v1-e7169d98137e639f");
 
         let with_defaults =
             FeatureOptions::new(Some(vec!["a".into(), "b".into()]), Some(false), None).unwrap();
-        assert_ne!(with_defaults.variant_key().unwrap(), key_a);
+        assert_eq!(
+            with_defaults.variant_key().unwrap().as_deref(),
+            Some("v1-3f22cfa09edabcdc")
+        );
 
         assert!(FeatureOptions::new(Some(vec!["a".into()]), None, Some(true)).is_err());
         assert!(FeatureOptions::new(None, Some(true), Some(true)).is_err());
@@ -2121,6 +2186,9 @@ beta-aarch64-apple-darwin
                 .and_then(|v| v.as_deref()),
             Some(secret)
         );
+        assert_eq!(gh_envs.get("GIT_DIR"), Some(&None));
+        assert_eq!(gh_envs.get("GIT_WORK_TREE"), Some(&None));
+        assert_eq!(gh_envs.get("GIT_INDEX_FILE"), Some(&None));
         assert!(!gh_envs.contains_key("GIT_ASKPASS"));
 
         let no_tok_envs = env_map(&build_git_command(
@@ -2140,6 +2208,8 @@ beta-aarch64-apple-darwin
         ));
         assert_eq!(cargo_envs.get("GITHUB_TOKEN"), Some(&None));
         assert_eq!(cargo_envs.get("GIT_TOKEN"), Some(&None));
+        assert_eq!(cargo_envs.get("CARGO_BUILD_TARGET"), Some(&None));
+        assert_eq!(cargo_envs.get("RUSTFLAGS"), Some(&None));
     }
 
     #[cfg(unix)]
@@ -2229,5 +2299,26 @@ beta-aarch64-apple-darwin
             "got: {err:?}"
         );
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn stderr_tail_checksum_and_command_error_source_chain() {
+        use std::error::Error as _;
+
+        let long = format!("{}FINAL_ERROR_MARKER", "x".repeat(3000));
+        let tail = stderr_tail(&long, 2000);
+        assert!(tail.len() <= 2000);
+        assert!(tail.ends_with("FINAL_ERROR_MARKER"));
+
+        let data = b"hello crate";
+        let good = short_sha256_hex(data, 32);
+        assert!(verify_sha256_hex(data, &good).is_ok());
+        assert!(verify_sha256_hex(data, &"0".repeat(64)).is_err());
+
+        let err = SourceLoadError::CommandIo {
+            program: "git",
+            source: io::Error::new(io::ErrorKind::NotFound, "missing binary"),
+        };
+        assert!(err.source().is_some());
     }
 }

@@ -146,6 +146,11 @@ pub fn parse_cache_request(
     params: CacheCrateParams,
 ) -> Result<(Source, LoadOptions), SourceLoadError> {
     let source = parse_source_param(params.source)?;
+    if params.members.as_ref().is_some_and(Vec::is_empty) {
+        return Err(SourceLoadError::Invalid(
+            "`members` must not be empty; omit it to build all library members".into(),
+        ));
+    }
     let features = FeatureOptions::new(
         params.features,
         params.no_default_features,
@@ -183,7 +188,7 @@ pub async fn handle_cache_crate(
 ) -> CallToolResponse {
     let (source, options) = match parse_cache_request(params) {
         Ok(parsed) => parsed,
-        Err(err) => return CallToolResponse::Complete(text_result(true, err.to_string())),
+        Err(err) => return CallToolResponse::Complete(text_result(true, format_error_chain(&err))),
     };
     if context
         .client_capabilities()
@@ -206,7 +211,7 @@ pub async fn handle_cache_crate(
                     .await
                     {
                         Some(Ok(loaded)) => Ok(text_result(false, format_loaded(&loaded))),
-                        Some(Err(err)) => Ok(text_result(true, err.to_string())),
+                        Some(Err(err)) => Ok(text_result(true, format_error_chain(&err))),
                         None => Err(TaskExit::Cancelled),
                     }
                 })
@@ -226,7 +231,7 @@ pub async fn handle_cache_crate(
     .await
     {
         Some(Ok(loaded)) => text_result(false, format_loaded(&loaded)),
-        Some(Err(err)) => text_result(true, err.to_string()),
+        Some(Err(err)) => text_result(true, format_error_chain(&err)),
         None => text_result(true, "cache_crate cancelled"),
     };
     CallToolResponse::Complete(result)
@@ -291,70 +296,119 @@ pub async fn remove_crate(
     let root = cache.root().to_path_buf();
     let name_str = name.as_str().to_owned();
     let ver_str = version.as_ref().map(ToString::to_string);
-    let (removed, evicted_slots) = tokio::task::spawn_blocking(
-        move || -> Result<(Option<u64>, Vec<CacheSlot>), SourceLoadError> {
-            let mut freed_total = 0u64;
-            let mut removed_any = false;
+
+    // Discover matching slots, then lock each slot with the same single-flight lock used by builds.
+    let (slots_to_remove, crate_root_is_symlink) = {
+        let root_c = root.clone();
+        let name_c = name.clone();
+        let ver_c = version.clone();
+        tokio::task::spawn_blocking(move || {
             let mut slots = Vec::new();
-
-            // 1. Registry namespace (`crates/<name>[/<version>]`).
-            let crate_root = root.join("crates").join(&name_str);
-            let target = ver_str
-                .as_deref()
-                .map_or_else(|| crate_root.clone(), |v| crate_root.join(v));
-            if let Ok(meta) = fs::symlink_metadata(&target) {
-                removed_any = true;
-                if meta.file_type().is_symlink() {
-                    fs::remove_file(&target).map_err(SourceLoadError::io(&target))?;
-                } else {
-                    freed_total = freed_total.saturating_add(dir_size(&target));
-                    fs::remove_dir_all(&target).map_err(SourceLoadError::io(&target))?;
-                }
-                if crate_root.is_dir()
-                    && fs::read_dir(&crate_root).is_ok_and(|mut it| it.next().is_none())
-                {
-                    let _ = fs::remove_dir(&crate_root);
-                }
-            }
-
-            // 2. Git namespace (`git/<url-hash>/<commit>`).
-            for (url_hash, url_dir) in sorted_subdirs(&root.join("git")) {
-                for (commit, slot_dir) in sorted_subdirs(&url_dir) {
-                    if slot_matches(&slot_dir, &name_str, ver_str.as_deref()) {
-                        removed_any = true;
-                        freed_total = freed_total.saturating_add(dir_size(&slot_dir));
-                        fs::remove_dir_all(&slot_dir).map_err(SourceLoadError::io(&slot_dir))?;
-                        slots.push(CacheSlot::Git {
-                            url_hash: url_hash.clone(),
-                            commit,
-                        });
+            let crate_root = root_c.join("crates").join(name_c.as_str());
+            let symlink_root =
+                fs::symlink_metadata(&crate_root).is_ok_and(|m| m.file_type().is_symlink());
+            if !symlink_root {
+                if let Some(ver) = &ver_c {
+                    let target = crate_root.join(ver.to_string());
+                    if fs::symlink_metadata(&target).is_ok() {
+                        slots.push((CacheSlot::registry(name_c.clone(), ver.clone()), target));
+                    }
+                } else if let Ok(rd) = fs::read_dir(&crate_root) {
+                    for e in rd.flatten() {
+                        if let Ok(raw) = e.file_name().into_string()
+                            && let Ok(v) = Version::parse(&raw)
+                        {
+                            slots.push((
+                                CacheSlot::registry(name_c.clone(), CrateVersion::new(v)),
+                                e.path(),
+                            ));
+                        }
                     }
                 }
-                if fs::read_dir(&url_dir).is_ok_and(|mut it| it.next().is_none()) {
-                    let _ = fs::remove_dir(&url_dir);
+            }
+            let ver_s = ver_c.as_ref().map(ToString::to_string);
+            for (url_hash, url_dir) in sorted_subdirs(&root_c.join("git")) {
+                for (commit, slot_dir) in sorted_subdirs(&url_dir) {
+                    if slot_matches(&slot_dir, name_c.as_str(), ver_s.as_deref()) {
+                        slots.push((
+                            CacheSlot::Git {
+                                url_hash: url_hash.clone(),
+                                commit,
+                            },
+                            slot_dir,
+                        ));
+                    }
                 }
             }
-
-            // 3. Path namespace (`path/<canonical-path-hash>`).
-            for (path_hash, slot_dir) in sorted_subdirs(&root.join("path")) {
-                if slot_matches(&slot_dir, &name_str, ver_str.as_deref()) {
-                    removed_any = true;
-                    freed_total = freed_total.saturating_add(dir_size(&slot_dir));
-                    fs::remove_dir_all(&slot_dir).map_err(SourceLoadError::io(&slot_dir))?;
-                    slots.push(CacheSlot::Path { path_hash });
+            for (path_hash, slot_dir) in sorted_subdirs(&root_c.join("path")) {
+                if slot_matches(&slot_dir, name_c.as_str(), ver_s.as_deref()) {
+                    slots.push((CacheSlot::Path { path_hash }, slot_dir));
                 }
             }
+            (slots, symlink_root)
+        })
+        .await
+        .map_err(CacheError::from)?
+    };
 
-            Ok((removed_any.then_some(freed_total), slots))
-        },
-    )
-    .await
-    .map_err(CacheError::from)??;
+    let mut freed_total = 0u64;
+    let mut removed_any = false;
 
-    cache.evict(&name, version.as_ref()).await;
-    for slot in &evicted_slots {
-        cache.evict_slot(slot).await;
+    if crate_root_is_symlink && ver_str.is_none() {
+        let link_path = root.join("crates").join(&name_str);
+        tokio::task::spawn_blocking(move || {
+            fs::remove_file(&link_path).map_err(SourceLoadError::io(&link_path))
+        })
+        .await
+        .map_err(CacheError::from)??;
+        removed_any = true;
     }
+
+    for (slot, target) in &slots_to_remove {
+        let _lock = cache.lock_slot(slot).await?;
+        let target_c = target.clone();
+        let removed_bytes =
+            tokio::task::spawn_blocking(move || -> Result<Option<u64>, SourceLoadError> {
+                let Ok(meta) = fs::symlink_metadata(&target_c) else {
+                    return Ok(None);
+                };
+                if meta.file_type().is_symlink() {
+                    fs::remove_file(&target_c).map_err(SourceLoadError::io(&target_c))?;
+                    return Ok(Some(0));
+                }
+                let freed = dir_size(&target_c);
+                fs::remove_dir_all(&target_c).map_err(SourceLoadError::io(&target_c))?;
+                if let Some(parent) = target_c.parent()
+                    && fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none())
+                {
+                    let _ = fs::remove_dir(parent);
+                }
+                Ok(Some(freed))
+            })
+            .await
+            .map_err(CacheError::from)??;
+        if let Some(b) = removed_bytes {
+            removed_any = true;
+            freed_total = freed_total.saturating_add(b);
+            cache.evict_slot(slot).await;
+        }
+    }
+
+    // Remove empty crate directory if all versions were removed.
+    if ver_str.is_none() && !crate_root_is_symlink {
+        let crate_root = root.join("crates").join(&name_str);
+        let _ = tokio::task::spawn_blocking(move || {
+            if fs::symlink_metadata(&crate_root).is_ok_and(|m| m.is_dir())
+                && fs::read_dir(&crate_root).is_ok_and(|mut it| it.next().is_none())
+            {
+                let _ = fs::remove_dir(&crate_root);
+            }
+        })
+        .await;
+    }
+
+    let removed = removed_any.then_some(freed_total);
+    cache.evict(&name, version.as_ref()).await;
     let label = version.as_ref().map_or_else(
         || format!("{name} (all versions)"),
         |v| format!("{name} {v}"),
@@ -548,6 +602,19 @@ pub fn format_loaded(loaded: &LoadedCrate) -> String {
     out
 }
 
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut msg = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !msg.contains(&s) {
+            let _ = write!(msg, "\ncaused by: {s}");
+        }
+        cur = src.source();
+    }
+    msg
+}
+
 fn text_result(is_error: bool, msg: impl Into<String>) -> CallToolResult {
     let block = vec![ContentBlock::text(msg)];
     if is_error {
@@ -585,4 +652,40 @@ fn human_bytes(bytes: u64) -> String {
         }
     }
     format!("{bytes} B")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+    use std::fmt;
+
+    #[derive(Debug)]
+    struct InnerErr;
+    impl fmt::Display for InnerErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("root TLS failure")
+        }
+    }
+    impl Error for InnerErr {}
+
+    #[derive(Debug)]
+    struct OuterErr(InnerErr);
+    impl fmt::Display for OuterErr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("request failed")
+        }
+    }
+    impl Error for OuterErr {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn format_error_chain_preserves_nested_sources() {
+        let msg = format_error_chain(&OuterErr(InnerErr));
+        assert!(msg.contains("request failed"), "got: {msg}");
+        assert!(msg.contains("caused by: root TLS failure"), "got: {msg}");
+    }
 }

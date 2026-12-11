@@ -261,14 +261,26 @@ fn tar_extraction_enforces_size_cap_atomically() {
 #[test]
 fn cargo_registry_lookup_finds_crate_in_place() {
     let cargo_home = TempDir::new().unwrap();
+    // Non-crates.io registry directories must be ignored (L4).
+    let third_party = cargo_home
+        .path()
+        .join("registry/src/custom.example.com-deadbeef/demo-0.1.0");
+    fs::create_dir_all(&third_party).unwrap();
+    fs::write(third_party.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+
+    let name: CrateName = "demo".parse().unwrap();
+    let ver = CrateVersion::new("0.1.0".parse().unwrap());
+    assert!(
+        find_cargo_registry_source_in(cargo_home.path(), &name, &ver).is_none(),
+        "third-party registry folder must not be used for crates.io lookups"
+    );
+
     let crate_dir = cargo_home
         .path()
         .join("registry/src/index.crates.io-6f17d22bba15001f/demo-0.1.0");
     fs::create_dir_all(&crate_dir).unwrap();
     fs::write(crate_dir.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
 
-    let name: CrateName = "demo".parse().unwrap();
-    let ver = CrateVersion::new("0.1.0".parse().unwrap());
     assert_eq!(
         find_cargo_registry_source_in(cargo_home.path(), &name, &ver).as_deref(),
         Some(crate_dir.as_path())
@@ -1355,6 +1367,12 @@ fn mcp_stdio_cache_crate_progress_status_remove_and_conditional_tasks() {
     assert_eq!(rm["annotations"]["destructiveHint"], true);
     let st = tools.iter().find(|t| t["name"] == "cache_status").unwrap();
     assert_eq!(st["annotations"]["readOnlyHint"], true);
+    let cc = tools.iter().find(|t| t["name"] == "cache_crate").unwrap();
+    let cc_desc = cc["description"].as_str().unwrap();
+    assert!(
+        cc_desc.contains("build locally") && cc_desc.contains("build code"),
+        "cache_crate description must warn about local build execution: {cc_desc}"
+    );
 
     // Call cache_crate with progressToken -> must emit notifications/progress then Complete result.
     send_json(
@@ -1657,6 +1675,20 @@ fn parse_cache_request_rejects_invalid_tagged_sources() {
         force: false,
     };
     assert!(parse_cache_request(bad).is_err());
+
+    // Empty `members: []` must be rejected (L9).
+    let empty_members = CacheCrateParams {
+        source: SourceParam::Path {
+            path: "/tmp/ws".into(),
+            crate_name: None,
+        },
+        members: Some(Vec::new()),
+        features: None,
+        no_default_features: None,
+        all_features: None,
+        force: false,
+    };
+    assert!(parse_cache_request(empty_members).is_err());
 
     let ok = CacheCrateParams {
         source: SourceParam::Registry {

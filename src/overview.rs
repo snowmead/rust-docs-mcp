@@ -15,10 +15,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::process::Command;
 use tokio::sync::OnceCell;
 
 static HTTP_CLIENT: OnceCell<reqwest::Client> = OnceCell::const_new();
@@ -510,12 +510,8 @@ async fn load_metadata(
 ) -> Result<CrateMetadata, String> {
     let crate_dir = cache.slot_dir(slot);
     let meta_path = crate_dir.join("metadata.json");
-    let (dir, n, v) = (crate_dir, name.clone(), version.clone());
 
-    if let Some(meta) = tokio::task::spawn_blocking(move || load_disk_metadata(&dir, &n, &v))
-        .await
-        .map_err(err)??
-    {
+    if let Some(meta) = load_disk_metadata(&crate_dir, name, version).await? {
         return Ok(meta);
     }
     if !allow_sparse_index {
@@ -556,33 +552,53 @@ async fn load_metadata(
     Ok(meta)
 }
 
-fn load_disk_metadata(
+async fn load_disk_metadata(
     crate_dir: &Path,
     name: &CrateName,
     version: &CrateVersion,
 ) -> Result<Option<CrateMetadata>, String> {
-    let manifest = sources::read_json::<SourceCrateMeta>(&crate_dir.join("source.json"))
-        .and_then(|m| m.source_path)
-        .map(|p| if p.is_file() { p } else { p.join("Cargo.toml") })
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| crate_dir.join("source").join("Cargo.toml"));
-    let meta_path = crate_dir.join("metadata.json");
-    let has_local = manifest.is_file();
-    if let Some(cached) = fs::read(&meta_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<CrateMetadata>(&b).ok())
+    let dir = crate_dir.to_path_buf();
+    let (cached, manifest) =
+        tokio::task::spawn_blocking(move || -> (Option<CrateMetadata>, Option<PathBuf>) {
+            let manifest = sources::read_json::<SourceCrateMeta>(&dir.join("source.json"))
+                .and_then(|m| m.source_path)
+                .map(|p| if p.is_file() { p } else { p.join("Cargo.toml") })
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let fallback = dir.join("source").join("Cargo.toml");
+                    fallback.is_file().then_some(fallback)
+                });
+            let cached = fs::read(dir.join("metadata.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<CrateMetadata>(&b).ok());
+            (cached, manifest)
+        })
+        .await
+        .map_err(err)?;
+
+    let has_local = manifest.is_some();
+    if let Some(cached) = cached
         && (!has_local || cached.tree.is_some())
     {
         return Ok(Some(cached));
     }
-    if !has_local {
+    let Some(manifest) = manifest else {
         return Ok(None);
-    }
-    let out = Command::new("cargo")
-        .args(["metadata", "--format-version", "1", "--manifest-path"])
-        .arg(&manifest)
-        .output()
-        .map_err(|e| format!("failed to execute `cargo metadata`: {e}"))?;
+    };
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "metadata",
+        "--format-version",
+        "1",
+        "--offline",
+        "--manifest-path",
+    ])
+    .arg(&manifest)
+    .env("CARGO_TERM_COLOR", "never");
+    sources::sanitize_cargo_env(&mut cmd);
+    let out = sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata")
+        .await
+        .map_err(err)?;
     if !out.status.success() {
         return Err(format!(
             "`cargo metadata` failed (exit {:?}): {}",
@@ -591,7 +607,12 @@ fn load_disk_metadata(
         ));
     }
     let meta = extract_cargo_metadata(&out.stdout, name, version)?;
-    cache::write_atomic(&meta_path, &serde_json::to_vec(&meta).map_err(err)?).map_err(err)?;
+    let bytes = serde_json::to_vec(&meta).map_err(err)?;
+    let meta_path = crate_dir.join("metadata.json");
+    tokio::task::spawn_blocking(move || cache::write_atomic(&meta_path, &bytes))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
     Ok(Some(meta))
 }
 

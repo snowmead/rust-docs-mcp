@@ -129,7 +129,7 @@ impl McpServer {
         crate::overview::crate_overview(&self.cache, &self.source, params).await
     }
 
-    /// Cache rustdoc JSON for a crates.io crate, Git repository, or local path (with optional workspace members and Cargo features).
+    /// Cache rustdoc JSON for a crates.io crate, Git repository, or local path (with optional workspace members and Cargo features). Explicit features, Git, and path sources build locally with nightly `cargo rustdoc`, which runs the crate's build code.
     #[tool]
     pub async fn cache_crate(
         &self,
