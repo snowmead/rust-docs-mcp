@@ -539,19 +539,28 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
         },
         ToolError::Cache(_) => internal_err(err),
         ToolError::Search(_) => invalid_err(err),
-        ToolError::SourceRead(src_err) => match src_err {
-            SourceReadError::UnsafeSpanPath { filename: _ }
-            | SourceReadError::FileTooLarge {
-                filename: _,
-                limit_bytes: _,
-            } => invalid_err(err),
-            SourceReadError::MissingSpan | SourceReadError::Unavailable { reason: _ } => {
-                ErrorData::resource_not_found(err.to_string(), None)
-            }
-            SourceReadError::Io { path: _, source: _ } => internal_err(err),
-        },
+        ToolError::SourceRead(src_err) => source_read_to_error_data(src_err),
         ToolError::SourceLoad(_) => invalid_err(err),
         ToolError::TaskJoin(_) => internal_err(err),
+    }
+}
+
+fn source_read_to_error_data(err: &SourceReadError) -> ErrorData {
+    match err {
+        SourceReadError::UnsafeSpanPath { filename: _ }
+        | SourceReadError::FileTooLarge {
+            filename: _,
+            limit_bytes: _,
+        } => invalid_err(err),
+        SourceReadError::MissingSpan | SourceReadError::Unavailable { reason: _ } => {
+            ErrorData::resource_not_found(err.to_string(), None)
+        }
+        SourceReadError::Io { path: _, source }
+            if source.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            invalid_err(err)
+        }
+        SourceReadError::Io { path: _, source: _ } => internal_err(err),
     }
 }
 
@@ -742,25 +751,8 @@ fn load_source_sync(
     rel_file: &Path,
 ) -> Result<(String, &'static str), ErrorData> {
     let roots = source::candidate_source_roots(cache_root, crate_name, version);
-    let text =
-        source::read_source_file(&roots, rel_file, crate_name, version).map_err(
-            |err| match err {
-                SourceReadError::UnsafeSpanPath { filename: _ }
-                | SourceReadError::FileTooLarge {
-                    filename: _,
-                    limit_bytes: _,
-                } => invalid_err(err),
-                SourceReadError::MissingSpan | SourceReadError::Unavailable { reason: _ } => {
-                    ErrorData::resource_not_found(err.to_string(), None)
-                }
-                SourceReadError::Io { path: _, source }
-                    if source.kind() == std::io::ErrorKind::InvalidData =>
-                {
-                    invalid_err(source)
-                }
-                SourceReadError::Io { path: _, source } => internal_err(source),
-            },
-        )?;
+    let text = source::read_source_file(&roots, rel_file, crate_name, version)
+        .map_err(|err| source_read_to_error_data(&err))?;
     let mime = match rel_file.extension().and_then(|e| e.to_str()) {
         Some("rs") => "text/x-rust",
         Some("toml") => "text/toml",
