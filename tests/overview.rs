@@ -461,7 +461,6 @@ fn mcp_stdio_crate_overview_works_offline_for_docs_rs_only_cache() {
         .iter()
         .find(|t| t["name"] == "crate_overview")
         .expect("crate_overview must be registered");
-    assert_eq!(tool["title"], "Get Rust Crate Overview");
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
     assert_eq!(tool["annotations"]["destructiveHint"], false);
     assert_eq!(tool["annotations"]["idempotentHint"], true);

@@ -120,8 +120,12 @@ fn protocol_negotiation_legacy_2024_11_05_client() {
     }));
     assert!(list["result"].get("resultType").is_none());
     assert!(list["result"].get("ttlMs").is_none());
-    let tool = &list["result"]["tools"][0];
-    assert_eq!(tool["name"], "get_item");
+    let tool = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "get_item")
+        .expect("get_item is listed");
     assert_eq!(tool["title"], "Get Rust Item Documentation");
     assert!(tool.get("outputSchema").is_none());
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
