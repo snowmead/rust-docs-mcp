@@ -1764,3 +1764,63 @@ fn install_sh_cargo_fallback_passes_tag_and_errors_on_404_explicit_version() {
     );
     assert!(ok_dir.join("rust-docs-mcp").exists());
 }
+
+#[test]
+fn hidden_install_subcommand_supports_legacy_updater() {
+    let bin = env!("CARGO_BIN_EXE_rust-docs-mcp");
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        !help_text.contains("\n  install"),
+        "install subcommand must stay hidden from --help:\n{help_text}"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let target_dir = tmp.path().join("legacy-bin");
+    let dest = target_dir.join(if cfg!(windows) {
+        "rust-docs-mcp.exe"
+    } else {
+        "rust-docs-mcp"
+    });
+
+    // First install copies binary into target_dir.
+    let first = Command::new(bin)
+        .args(["install", "--target-dir"])
+        .arg(&target_dir)
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(dest.exists());
+    let ver = Command::new(&dest).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+
+    // Without --force, existing binary is preserved and command exits non-zero.
+    fs::write(&dest, b"sentinel").unwrap();
+    let refused = Command::new(bin)
+        .args(["install", "--target-dir"])
+        .arg(&target_dir)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(&dest).unwrap(), b"sentinel");
+
+    // With --force (as invoked by legacy `update`), binary is overwritten cleanly.
+    let forced = Command::new(bin)
+        .args(["install", "--target-dir"])
+        .arg(&target_dir)
+        .arg("--force")
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let ver2 = Command::new(&dest).arg("--version").output().unwrap();
+    assert!(ver2.status.success());
+}

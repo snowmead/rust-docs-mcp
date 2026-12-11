@@ -114,6 +114,12 @@ pub enum CliError {
         /// Target release version.
         target: String,
     },
+    /// Target binary already exists and `--force` was not passed to `install`.
+    #[error("target `{path}` already exists; pass --force to overwrite")]
+    TargetExists {
+        /// Existing destination path.
+        path: PathBuf,
+    },
     /// Filesystem I/O failure while replacing the binary.
     #[error("I/O error at `{path}`: {source}")]
     Io {
@@ -174,6 +180,16 @@ pub enum Command {
         /// Override the release download base URL.
         #[arg(long, env = "RUST_DOCS_MCP_RELEASE_URL", hide = true)]
         release_url: Option<String>,
+    },
+    /// Copy the running binary to a target directory (compatibility shim for legacy `update`).
+    #[command(hide = true)]
+    Install {
+        /// Directory to install the binary into (defaults to `~/.local/bin`).
+        #[arg(long)]
+        target_dir: Option<PathBuf>,
+        /// Overwrite an existing binary at the destination.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -249,6 +265,21 @@ pub async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     println!("Updated {} ({asset}, sha256 {sha256})", path.display());
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Install { target_dir, force } => {
+            let dir = match target_dir {
+                Some(d) => d,
+                None => etcetera::home_dir()
+                    .map_err(|err| CliError::Io {
+                        path: PathBuf::from("~"),
+                        source: std::io::Error::other(err),
+                    })?
+                    .join(".local")
+                    .join("bin"),
+            };
+            let dest = install_self_to_dir(&dir, force)?;
+            println!("Installed {}", dest.display());
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -569,6 +600,29 @@ async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, Cli
         });
     }
     Ok(resp.bytes().await?.to_vec())
+}
+
+/// Copies the currently running executable into `target_dir`.
+///
+/// # Errors
+///
+/// Returns [`CliError::TargetExists`] when the destination already exists and
+/// `force` is `false`, or [`CliError::Io`] on filesystem failure.
+pub fn install_self_to_dir(target_dir: &Path, force: bool) -> Result<PathBuf, CliError> {
+    let bin_name = if cfg!(windows) {
+        "rust-docs-mcp.exe"
+    } else {
+        "rust-docs-mcp"
+    };
+    let dest = target_dir.join(bin_name);
+    if dest.exists() && !force {
+        return Err(CliError::TargetExists { path: dest });
+    }
+    std::fs::create_dir_all(target_dir).map_err(io_err(target_dir))?;
+    let current = std::env::current_exe().map_err(io_err(Path::new("current_exe")))?;
+    let bytes = std::fs::read(&current).map_err(io_err(&current))?;
+    replace_binary_atomic(&dest, &bytes)?;
+    Ok(dest)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
