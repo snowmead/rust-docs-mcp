@@ -3,7 +3,8 @@
 //! `cache_crate` (progress, cancellation, conditional MCP Tasks), `remove_crate`,
 //! and `cache_status`, plus `#[ignore]` live network checks.
 
-mod common;
+#[path = "common/mock_http.rs"]
+mod mock_http;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -2640,7 +2641,7 @@ async fn path_build_does_not_mark_concurrent_source_edit_as_fresh_but_absorbs_ca
 
 #[tokio::test]
 async fn read_tools_read_feature_variant_builds() {
-    use common::mock_http::{MockHttp, response};
+    use mock_http::{MockHttp, response};
     use rmcp::handler::server::wrapper::Parameters;
     use rust_docs_mcp::cache::{CacheSlot, write_atomic};
     use rust_docs_mcp::docs_rs::Endpoints;

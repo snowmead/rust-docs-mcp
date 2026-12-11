@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::crate_archive::{crate_archive, sha256_hex};
 use common::mock_http::{MockHttp, response};
 use rmcp::handler::server::wrapper::Parameters;
 use rust_docs_mcp::cache::{CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
@@ -797,11 +798,6 @@ async fn get_item_include_source_uses_git_and_path_slot_roots() {
 
 #[tokio::test]
 async fn get_item_include_source_fetches_missing_registry_crate_archive() {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use sha2::{Digest as _, Sha256};
-    use tar::{Builder, EntryType, Header};
-
     // Source text whose `src/lib.rs` covers `Version`'s span (158..164).
     let lib_rs = |marker: &str| {
         let mut lines: Vec<String> = (1..=180).map(|n| format!("// line {n}")).collect();
@@ -809,26 +805,17 @@ async fn get_item_include_source_fetches_missing_registry_crate_archive() {
         lines[163] = "}".to_owned();
         lines.join("\n")
     };
-    let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-    for (path, body) in [
-        (
-            "pkg-0.1.0/Cargo.toml",
-            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n".to_owned(),
-        ),
-        ("pkg-0.1.0/src/lib.rs", lib_rs("FETCHED_CRATE_ARCHIVE")),
-    ] {
-        let mut h = Header::new_gnu();
-        h.set_entry_type(EntryType::Regular);
-        h.set_size(body.len() as u64);
-        h.set_mode(0o644);
-        h.set_cksum();
-        builder.append_data(&mut h, path, body.as_bytes()).unwrap();
-    }
-    let archive = builder.into_inner().unwrap().finish().unwrap();
-    let cksum: String = Sha256::digest(&archive)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let archive = crate_archive(
+        "pkg-0.1.0",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", &lib_rs("FETCHED_CRATE_ARCHIVE")),
+        ],
+    );
+    let cksum = sha256_hex(&archive);
     let zero_cksum = "0".repeat(64);
     let served_zero_cksum = zero_cksum.clone();
 

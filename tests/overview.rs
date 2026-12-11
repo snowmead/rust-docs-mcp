@@ -4,8 +4,9 @@
 
 mod common;
 
+use common::crate_archive::{crate_archive, sha256_hex};
 use common::mock_http::{MockHttp, response};
-use rust_docs_mcp::cache::{DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
+use rust_docs_mcp::cache::{CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::{DocsRsClient, Endpoints};
 use rust_docs_mcp::domain::{CrateName, CrateVersion, ItemPath};
@@ -867,40 +868,21 @@ fn tree_runs_cargo_metadata_after_cached_sparse_index_metadata() {
 
 #[tokio::test]
 async fn tree_fetches_registry_source_only_when_missing_and_retries_failures() {
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use sha2::{Digest as _, Sha256};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tar::{Builder, EntryType, Header};
 
     let archive = |name: &str| {
-        let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-        for (path, body) in [
-            (
-                "Cargo.toml",
-                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-            ),
-            ("src/lib.rs", String::new()),
-        ] {
-            let mut h = Header::new_gnu();
-            h.set_entry_type(EntryType::Regular);
-            h.set_size(body.len() as u64);
-            h.set_mode(0o644);
-            h.set_cksum();
-            builder
-                .append_data(&mut h, format!("{name}-0.1.0/{path}"), body.as_bytes())
-                .unwrap();
-        }
-        builder.into_inner().unwrap().finish().unwrap()
+        let manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        crate_archive(
+            &format!("{name}-0.1.0"),
+            &[("Cargo.toml", &manifest), ("src/lib.rs", "")],
+        )
     };
     let index_line = |name: &str, bytes: &[u8]| {
-        let sum: String = Sha256::digest(bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         format!(
-            r#"{{"name":"{name}","vers":"0.1.0","cksum":"{sum}","deps":[],"features":{{"default":[]}},"yanked":false}}"#
+            r#"{{"name":"{name}","vers":"0.1.0","cksum":"{}","deps":[],"features":{{"default":[]}},"yanked":false}}"#,
+            sha256_hex(bytes)
         )
     };
     let (fetch_archive, flaky_archive) = (archive("tree-fetch"), archive("tree-flaky"));

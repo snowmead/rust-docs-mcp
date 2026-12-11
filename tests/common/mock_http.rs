@@ -5,6 +5,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Serves requests on `127.0.0.1` until it is dropped, so a test never waits on a fixed
 /// request count.
@@ -67,6 +68,9 @@ pub(crate) fn response(status: &str, body: &[u8]) -> Vec<u8> {
 }
 
 fn serve(mut stream: TcpStream, route: &impl Fn(&str) -> Vec<u8>) {
+    // A stuck client must not block the thread that `Drop` joins.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut head = Vec::new();
     let mut buf = [0u8; 1024];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
