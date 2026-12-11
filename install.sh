@@ -258,6 +258,10 @@ print_suggested_allow_list() {
 EOF
 }
 
+python3_json_available() {
+    command_exists python3 && python3 -c 'import json' >/dev/null 2>&1
+}
+
 rewrite_claude_allow_list() {
     local settings_path="$1"
 
@@ -267,7 +271,7 @@ rewrite_claude_allow_list() {
         return 0
     fi
 
-    if command_exists python3; then
+    if python3_json_available; then
         local rc=0
         python3 - "${settings_path}" "${DRY_RUN}" <<'PY' || rc=$?
 import json
@@ -302,24 +306,31 @@ real_parent = os.path.dirname(real_target)
 
 with open(real_target, "rb") as fh:
     orig_bytes = fh.read()
-data = json.loads(orig_bytes.decode("utf-8"))
+try:
+    data = json.loads(orig_bytes.decode("utf-8"))
+except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    sys.stderr.write(
+        f"[WARN] Could not parse {settings_path} as JSON ({exc}); leaving file unchanged\n"
+    )
+    sys.exit(0)
+
 if not isinstance(data, dict):
-    sys.stderr.write(f"[ERROR] {settings_path} must contain a JSON object\n")
-    sys.exit(1)
+    sys.stderr.write(f"[WARN] {settings_path} does not contain a JSON object; leaving file unchanged\n")
+    sys.exit(0)
 
 permissions = data.get("permissions")
 if permissions is None:
     permissions = {}
 elif not isinstance(permissions, dict):
-    sys.stderr.write(f"[ERROR] permissions in {settings_path} must be a JSON object\n")
-    sys.exit(1)
+    sys.stderr.write(f"[WARN] permissions in {settings_path} is not a JSON object; leaving file unchanged\n")
+    sys.exit(0)
 
 before = permissions.get("allow")
 if before is None:
     before = []
 elif not isinstance(before, list):
-    sys.stderr.write(f"[ERROR] permissions.allow in {settings_path} must be a JSON array\n")
-    sys.exit(1)
+    sys.stderr.write(f"[WARN] permissions.allow in {settings_path} is not a JSON array; leaving file unchanged\n")
+    sys.exit(0)
 
 has_rdm = any(isinstance(entry, str) and entry.startswith("mcp__rust-docs__") for entry in before)
 if not has_rdm:
@@ -412,6 +423,14 @@ PY
         real_target="$(resolve_path "${settings_path}")"
         real_dir="$(dirname "${real_target}")"
         current="$(cat "${real_target}")"
+        if ! printf '%s' "${current}" | jq -e '
+            type == "object"
+            and (.permissions == null or (.permissions | type) == "object")
+            and ((.permissions.allow // null) == null or ((.permissions.allow) | type) == "array")
+        ' >/dev/null 2>&1; then
+            warn "Could not parse ${settings_path} as valid settings JSON; leaving file unchanged"
+            return 0
+        fi
         local has_rdm
         has_rdm="$(printf '%s' "${current}" | jq -r '
             ((.permissions.allow // []) | any(type == "string" and startswith("mcp__rust-docs__")))

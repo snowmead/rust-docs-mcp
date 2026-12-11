@@ -895,3 +895,91 @@ fn install_sh_settings_preserves_symlink_mode_backup_non_ascii_and_readonly() {
         assert_eq!(fs::read_to_string(&ro_settings).unwrap(), orig_content);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn install_sh_warns_on_invalid_json_or_jsonc_and_probes_python3() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let asset = cli::release_asset_for(std::env::consts::OS, std::env::consts::ARCH).unwrap();
+    let tmp = TempDir::new().unwrap();
+    let release_dir = tmp.path().join("release");
+    let install_dir = tmp.path().join("bin");
+    fs::create_dir_all(&release_dir).unwrap();
+    let payload = b"#!/bin/sh\necho rust-docs-mcp-fixture\n";
+    let sum = sha256_hex(payload);
+    fs::write(release_dir.join(asset), payload).unwrap();
+    fs::write(release_dir.join("SHA256SUMS.txt"), format!("{sum}  {asset}\n")).unwrap();
+    let release_url = format!("file://{}", release_dir.display());
+
+    // Failing python3 stub (like macOS Xcode CLT stub) must fall back to jq.
+    let stub_bin = tmp.path().join("stub-bin");
+    fs::create_dir_all(&stub_bin).unwrap();
+    let fake_py = stub_bin.join("python3");
+    fs::write(&fake_py, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+    let stub_path = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let cases: &[(&str, &str)] = &[
+        ("invalid-json", "{not valid json"),
+        (
+            "jsonc",
+            "// comment\n{\"permissions\":{\"allow\":[\"mcp__rust-docs__structure\",]}}\n",
+        ),
+    ];
+    for (branch, custom_path) in [("python3", None), ("jq-via-stub-python3", Some(&stub_path))] {
+        for (name, content) in cases {
+            let settings = tmp.path().join(format!("{branch}-{name}.json"));
+            fs::write(&settings, content).unwrap();
+            let mut cmd = Command::new("bash");
+            cmd.arg(install_sh_path())
+                .args(["--install-dir"])
+                .arg(&install_dir)
+                .args(["--claude-settings"])
+                .arg(&settings)
+                .args(["--release-url", &release_url])
+                .stdin(Stdio::null());
+            if let Some(p) = custom_path {
+                cmd.env("PATH", p);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "[{branch}/{name}] expected warn+continue, got stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("[WARN]"), "[{branch}/{name}] stderr: {stderr}");
+            assert_eq!(fs::read_to_string(&settings).unwrap(), *content);
+        }
+    }
+
+    // Valid settings still migrate via jq when python3 is a failing stub.
+    let valid = tmp.path().join("valid-with-stub-py.json");
+    fs::write(
+        &valid,
+        r#"{"permissions":{"allow":["mcp__rust-docs__structure"]}}"#,
+    )
+    .unwrap();
+    let out = Command::new("bash")
+        .arg(install_sh_path())
+        .env("PATH", &stub_path)
+        .args(["--install-dir"])
+        .arg(&install_dir)
+        .args(["--claude-settings"])
+        .arg(&valid)
+        .args(["--release-url", &release_url])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let parsed: Value = serde_json::from_str(&fs::read_to_string(&valid).unwrap()).unwrap();
+    assert_eq!(
+        parsed["permissions"]["allow"],
+        json!(["mcp__rust-docs__crate_overview"])
+    );
+}
