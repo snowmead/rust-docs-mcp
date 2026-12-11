@@ -65,7 +65,7 @@ pub enum CacheError {
 }
 
 /// Returns `true` if `raw` is exactly one [`std::path::Component::Normal`] segment.
-pub(crate) fn is_single_normal_component(raw: &str) -> bool {
+fn is_single_normal_component(raw: &str) -> bool {
     if raw.is_empty() || raw.contains(['\0', '/', '\\']) {
         return false;
     }
@@ -186,7 +186,7 @@ impl CacheKey {
         variant: Option<&str>,
     ) -> Result<Self, CacheError> {
         let member = member
-            .map(|m| validate_segment("member", m).map(str::to_owned))
+            .map(|m| validate_member_name(m).map(str::to_owned))
             .transpose()?;
         let variant = variant
             .map(|v| validate_segment("variant", v).map(str::to_owned))
@@ -196,6 +196,15 @@ impl CacheKey {
             member,
             variant,
         })
+    }
+
+    fn lock_tag(&self) -> String {
+        format!(
+            "{}\0{}\0{}",
+            self.slot.lock_tag(),
+            self.member.as_deref().unwrap_or(""),
+            self.variant.as_deref().unwrap_or("")
+        )
     }
 }
 
@@ -226,6 +235,9 @@ impl Docs {
     }
 
     /// Returns the cached [`SearchIndex`] for this crate, building it once on first use.
+    ///
+    /// Callers must pass the same `name` on every call: the first call builds the index and
+    /// later names are ignored. The name only labels a root module that has no name.
     pub fn search_index(&self, name: &CrateName) -> &SearchIndex {
         self.search
             .get_or_init(|| SearchIndex::build(&self.krate, name))
@@ -328,7 +340,7 @@ pub(crate) struct SlotLock {
     _guard: KeyedGuard<CacheSlot>,
 }
 
-/// Disk-backed and memory-cached store of parsed rustdoc [`Crate`] documents.
+/// Disk-backed and memory-cached store of parsed rustdoc [`Docs`].
 pub struct DocsCache {
     root: PathBuf,
     lru: Mutex<LruCache>,
@@ -511,13 +523,7 @@ impl DocsCache {
         if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
             return Ok(hit);
         }
-        let raw_lock_key = format!(
-            "{}\0{}\0{}",
-            key.slot.lock_tag(),
-            key.member.as_deref().unwrap_or(""),
-            key.variant.as_deref().unwrap_or("")
-        );
-        let _file_lock = acquire_file_lock(self.lock_file("", &raw_lock_key)).await?;
+        let _file_lock = acquire_file_lock(self.lock_file("", &key.lock_tag())).await?;
         if !force && let Some(hit) = self.read_cached_or_lru(&key, &json_path).await? {
             return Ok(hit);
         }
