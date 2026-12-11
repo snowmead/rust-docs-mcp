@@ -543,7 +543,11 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
             } => ErrorData::resource_not_found(err.to_string(), None),
             SourceError::HttpClientInit(_)
             | SourceError::HttpRequest { url: _, source: _ }
-            | SourceError::HttpStatus { url: _, status: _ } => internal_err(err),
+            | SourceError::HttpStatus { url: _, status: _ }
+            | SourceError::ResponseTooLarge {
+                url: _,
+                limit_bytes: _,
+            } => internal_err(err),
         },
         ToolError::Cache(_) => internal_err(err),
         ToolError::Search(_) => invalid_err(err),

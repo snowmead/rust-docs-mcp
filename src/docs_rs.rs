@@ -11,6 +11,8 @@ const INDEX_BASE_URL: &str = "https://index.crates.io";
 const DOCS_BASE_URL: &str = "https://docs.rs";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Errors produced while resolving crate versions or fetching rustdoc JSON.
 #[derive(Debug, Error)]
@@ -34,6 +36,14 @@ pub enum SourceError {
         url: String,
         /// Returned HTTP status code.
         status: StatusCode,
+    },
+    /// Response body exceeded the configured safety byte cap.
+    #[error("HTTP response from `{url}` exceeded {limit_bytes} bytes")]
+    ResponseTooLarge {
+        /// Request URL.
+        url: String,
+        /// Configured byte ceiling.
+        limit_bytes: u64,
     },
     /// Crate was not found in the crates.io sparse index.
     #[error("crate `{crate_name}` was not found on crates.io")]
@@ -108,7 +118,7 @@ impl DocsRsClient {
     ) -> Result<CrateVersion, SourceError> {
         let url = format!("{INDEX_BASE_URL}/{}", name.sparse_index_path());
         let bytes = self
-            .get_bytes(url, |status| {
+            .get_bytes(url, MAX_INDEX_BYTES, |status| {
                 (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
                     crate_name: name.clone(),
                 })
@@ -130,7 +140,7 @@ impl DocsRsClient {
     ) -> Result<String, SourceError> {
         let url = format!("{INDEX_BASE_URL}/{}", name.sparse_index_path());
         let bytes = self
-            .get_bytes(url, |status| {
+            .get_bytes(url, MAX_INDEX_BYTES, |status| {
                 (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
                     crate_name: name.clone(),
                 })
@@ -151,7 +161,7 @@ impl DocsRsClient {
         version: &CrateVersion,
     ) -> Result<Vec<u8>, SourceError> {
         let url = format!("{DOCS_BASE_URL}/crate/{name}/{version}/json");
-        self.get_bytes(url, |status| {
+        self.get_bytes(url, MAX_RUSTDOC_RESPONSE_BYTES, |status| {
             matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE).then(|| {
                 SourceError::DocsRsUnavailable {
                     crate_name: name.clone(),
@@ -165,9 +175,10 @@ impl DocsRsClient {
     async fn get_bytes(
         &self,
         url: String,
+        max_bytes: u64,
         on_status: impl FnOnce(StatusCode) -> Option<SourceError>,
     ) -> Result<Vec<u8>, SourceError> {
-        let resp =
+        let mut resp =
             self.client
                 .get(&url)
                 .send()
@@ -183,11 +194,30 @@ impl DocsRsClient {
         if !status.is_success() {
             return Err(SourceError::HttpStatus { url, status });
         }
-        let bytes = resp
-            .bytes()
+        if resp.content_length().is_some_and(|n| n > max_bytes) {
+            return Err(SourceError::ResponseTooLarge {
+                url,
+                limit_bytes: max_bytes,
+            });
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|source| SourceError::HttpRequest { url, source })?;
-        Ok(bytes.to_vec())
+            .map_err(|source| SourceError::HttpRequest {
+                url: url.clone(),
+                source,
+            })?
+        {
+            if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                return Err(SourceError::ResponseTooLarge {
+                    url,
+                    limit_bytes: max_bytes,
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
     }
 }
 
@@ -307,5 +337,70 @@ mod tests {
         );
         let missing = CrateVersion::new("9.9.9".parse().unwrap());
         assert!(parse_checksum_from_index(&index, &name, &missing).is_err());
+    }
+
+    #[tokio::test]
+    async fn get_bytes_enforces_response_size_cap() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let responses = [
+                "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\nhello"
+                    .to_owned(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}",
+                    "x".repeat(128)
+                ),
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello".to_owned(),
+            ];
+            for resp in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = DocsRsClient::new().unwrap();
+        // 1. Oversized Content-Length header rejected immediately.
+        let err1 = client
+            .get_bytes(
+                format!("http://{addr}/cl"),
+                MAX_RUSTDOC_RESPONSE_BYTES,
+                |_| None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err1,
+            SourceError::ResponseTooLarge {
+                url: _,
+                limit_bytes: MAX_RUSTDOC_RESPONSE_BYTES
+            }
+        ));
+
+        // 2. Oversized streamed body without Content-Length rejected mid-stream.
+        let err2 = client
+            .get_bytes(format!("http://{addr}/stream"), 64, |_| None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            SourceError::ResponseTooLarge {
+                url: _,
+                limit_bytes: 64
+            }
+        ));
+
+        // 3. Body within cap succeeds.
+        let ok = client
+            .get_bytes(format!("http://{addr}/ok"), 64, |_| None)
+            .await
+            .unwrap();
+        assert_eq!(ok, b"hello");
+        server.join().unwrap();
     }
 }
