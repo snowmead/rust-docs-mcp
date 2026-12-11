@@ -160,6 +160,15 @@ async fn resolve_version_prefers_highest_matching_cached_version_offline() {
         .await
         .unwrap();
 
+    // A newer version cached only as a feature variant has no automatic docs for
+    // `cache_crate`, so it must not count.
+    let v29 = CrateVersion::new("1.0.29".parse().unwrap());
+    write_atomic(
+        &cache.variant_json_path(&name, &v29, None, Some("feature-only")),
+        SEMVER_V61,
+    )
+    .unwrap();
+
     let latest = cache
         .resolve_version::<CacheError, _, _>(&name, &VersionSpec::Latest, || async {
             panic!("should resolve latest from cache without network");

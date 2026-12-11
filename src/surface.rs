@@ -1,6 +1,6 @@
 //! MCP surface metadata, structured output helpers, resources, and completions.
 
-use crate::cache::{CacheSlot, DocsCache};
+use crate::cache::{CacheSlot, CachedDocs, DocsCache, ReadableDocs};
 use crate::docs_rs::SourceError;
 use crate::domain::{CrateName, CrateVersion, ItemPath, VersionSpec};
 use crate::mcp::{GetItemParams, McpServer, ToolError};
@@ -495,13 +495,21 @@ async fn complete_item_paths(
     let Ok(spec) = raw_ver.map_or(Ok(VersionSpec::Latest), str::parse::<VersionSpec>) else {
         return Vec::new();
     };
-    let Ok(Some(ver)) = cache.find_cached_version(&name, &spec).await else {
-        return Vec::new();
-    };
-    let Some(krate) = cache
-        .get_cached_slot(&CacheSlot::registry(name, ver), None, None)
+    // Complete from the same version and docs that the item resource read loads.
+    let Ok(Some(ver)) = cache
+        .find_cached_version(&name, &spec, CachedDocs::Readable)
         .await
     else {
+        return Vec::new();
+    };
+    let slot = CacheSlot::registry(name, ver);
+    let dir = cache.slot_dir(&slot);
+    let variant = match blocking(move || ReadableDocs::in_dir(&dir)).await {
+        Ok(ReadableDocs::Automatic) => None,
+        Ok(ReadableDocs::Variant(key)) => Some(key),
+        Ok(ReadableDocs::Ambiguous(_) | ReadableDocs::Missing) | Err(_) => return Vec::new(),
+    };
+    let Some(krate) = cache.get_cached_slot(&slot, None, variant.as_deref()).await else {
         return Vec::new();
     };
     let p = prefix.to_ascii_lowercase();

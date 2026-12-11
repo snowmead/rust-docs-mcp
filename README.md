@@ -142,10 +142,12 @@ Cache, documentation, search, and dependency tools accept the same three fields:
 
 Feature selections are separate cache variants. Names are sorted and deduplicated
 before computing the cache key. A query must supply the same feature options as
-the cache request to use that variant. Omitted options select the automatic
-fallback variant, regardless of which variant was cached last. Queries generate
-missing variants from the cached source. Item IDs belong to a variant; pass its
-feature options when requesting an item's docs, details, or source.
+the cache request to use that variant. Omitted options read the automatic
+fallback variant when it is cached. Otherwise they read the only cached variant,
+and they fail with an error when several variants are cached. Queries do not
+build missing variants; run `cache_crate` with the same options first. Item IDs
+belong to a variant; pass its feature options when requesting an item's docs,
+details, or source.
 
 ```json
 {"crate_name":"leptos-use","version":"0.15.8","features":["axum"],"pattern":"use_"}

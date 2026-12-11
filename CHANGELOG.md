@@ -20,9 +20,10 @@
   `RUST_DOCS_MCP_TOOLCHAIN` and rustdoc JSON compatibility validation.
 
 Old docs have no feature provenance and are regenerated on demand from cached
-source. Queries with omitted feature options select the automatic variant,
-rather than the last explicitly cached selection. Pass the same feature options
-to item detail/source requests because item IDs differ between variants.
+source. Queries with omitted feature options read the automatic variant when it
+is cached. Otherwise they read the only cached variant, and they fail with an
+error that names each variant when several are cached. Pass the same feature
+options to item detail/source requests because item IDs differ between variants.
 
 This version is prepared for release. Updating this file does not publish a
 crates.io release or GitHub release.

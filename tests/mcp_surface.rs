@@ -21,6 +21,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::TempDir;
 
 const SEMVER_V61: &[u8] = include_bytes!("fixtures/semver-1.0.28-v61.json.zst");
+const ITOA_V61: &[u8] = include_bytes!("fixtures/itoa-1.0.19-v61.json.zst");
 
 struct StdioClient {
     child: Child,
@@ -546,11 +547,17 @@ fn completions_for_crate_version_and_item_path_work_offline() {
 }
 
 #[test]
-fn item_path_completion_skips_source_only_newer_version() {
+fn item_path_completion_uses_the_docs_that_item_reads_load() {
     let dir = TempDir::new().unwrap();
     seed_semver(dir.path(), "1.0.27");
     let source_only = dir.path().join("crates/semver/1.0.28/source/src/lib.rs");
     write_atomic(&source_only, b"pub struct Version;\n").unwrap();
+    // `itoa` is cached only as one feature variant, which an item read with omitted
+    // feature options loads.
+    let itoa_variant = dir
+        .path()
+        .join("crates/itoa/1.0.19/variants/feature-only/docs.json");
+    write_atomic(&itoa_variant, &rustdoc::decode_bytes(ITOA_V61).unwrap()).unwrap();
 
     let mut client = StdioClient::spawn(dir.path());
     let _init = client.request(&json!({
@@ -584,6 +591,22 @@ fn item_path_completion_skips_source_only_newer_version() {
     assert!(
         vals.contains(&"semver::Version"),
         "expected item completions from 1.0.27 with docs.json, got {vals:?}"
+    );
+
+    let resp = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/resource", "uri": ITEM_RESOURCE_TEMPLATE },
+            "argument": { "name": "path", "value": "Buf" },
+            "context": { "arguments": { "crate": "itoa", "version": "latest" } }
+        }
+    }));
+    assert_eq!(
+        resp["result"]["completion"]["values"],
+        json!(["itoa::Buffer"]),
+        "got: {resp}"
     );
     client.shutdown();
 }

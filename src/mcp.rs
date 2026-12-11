@@ -1,6 +1,8 @@
 //! MCP stdio server built on `rmcp 3.13`.
 
-use crate::cache::{CacheError, CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache};
+use crate::cache::{
+    CacheError, CacheSlot, CachedDocs, DEFAULT_LRU_CAPACITY, DocsCache, ReadableDocs,
+};
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
@@ -531,12 +533,20 @@ pub(crate) async fn resolve_target(
             (name, spec)
         }
     };
+    let docs = variant
+        .clone()
+        .map_or(CachedDocs::Readable, CachedDocs::Variant);
     let version = cache
-        .resolve_version_for(&reg_name, &spec, variant.as_deref(), || async {
-            docs_rs
-                .resolve_version(&reg_name, &spec)
-                .await
-                .map_err(ToolError::from)
+        .resolve_version_for(&reg_name, &spec, docs, || async {
+            // Read tools never build a feature variant, so a remote version cannot be loaded
+            // for one, and caching it would hide the version that `cache_crate` builds.
+            match &variant {
+                Some(_) => Err(variant_not_cached(&reg_name, &features)),
+                None => docs_rs
+                    .resolve_version(&reg_name, &spec)
+                    .await
+                    .map_err(ToolError::from),
+            }
         })
         .await?;
     let slot = CacheSlot::registry(reg_name.clone(), version.clone());
@@ -560,13 +570,7 @@ pub(crate) async fn load_target(
         return cache
             .get_cached_slot(&target.slot, target.member.as_deref(), Some(&vk))
             .await
-            .ok_or_else(|| {
-                SourceLoadError::Invalid(format!(
-                    "cached docs not found for `{}` ({}); call `cache_crate` with the same features first",
-                    target.name, target.features
-                ))
-                .into()
-            });
+            .ok_or_else(|| variant_not_cached(&target.name, &target.features));
     }
     match &target.slot {
         CacheSlot::Registry { name, version } => {
@@ -596,6 +600,13 @@ pub(crate) async fn load_target(
     }
 }
 
+fn variant_not_cached(name: &CrateName, features: &FeatureOptions) -> ToolError {
+    SourceLoadError::Invalid(format!(
+        "cached docs not found for `{name}` ({features}); call `cache_crate` with the same features first"
+    ))
+    .into()
+}
+
 async fn resolve_effective_variant(
     cache: &DocsCache,
     target: &CrateTarget,
@@ -608,29 +619,23 @@ async fn resolve_effective_variant(
         base_dir = base_dir.join("members").join(m);
     }
     let crate_name = target.name.clone();
-    tokio::task::spawn_blocking(move || {
-        if base_dir.join("docs.json").is_file() {
-            return Ok(None);
-        }
-        let variants = crate::cache::cached_variants_in(&base_dir);
-        match variants.as_slice() {
-            [] => Ok(None),
-            [only] => Ok(Some(only.clone())),
-            many => {
-                let labels: Vec<String> = many
-                    .iter()
-                    .map(|k| {
-                        let meta_path = base_dir.join("variants").join(k).join("variant.json");
-                        read_json::<VariantMetadata>(&meta_path)
-                            .map_or_else(|| k.clone(), |vm| vm.requested.to_string())
-                    })
-                    .collect();
-                Err(SourceLoadError::Invalid(format!(
-                    "multiple feature variants are cached for `{crate_name}` ({}); pass `features`, `no_default_features`, or `all_features` to select one",
-                    labels.join(", ")
-                ))
-                .into())
-            }
+    tokio::task::spawn_blocking(move || match ReadableDocs::in_dir(&base_dir) {
+        ReadableDocs::Automatic | ReadableDocs::Missing => Ok(None),
+        ReadableDocs::Variant(key) => Ok(Some(key)),
+        ReadableDocs::Ambiguous(keys) => {
+            let labels: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    let meta_path = base_dir.join("variants").join(&k).join("variant.json");
+                    read_json::<VariantMetadata>(&meta_path)
+                        .map_or(k, |vm| vm.requested.to_string())
+                })
+                .collect();
+            Err(SourceLoadError::Invalid(format!(
+                "multiple feature variants are cached for `{crate_name}` ({}); pass `features`, `no_default_features`, or `all_features` to select one",
+                labels.join(", ")
+            ))
+            .into())
         }
     })
     .await?
