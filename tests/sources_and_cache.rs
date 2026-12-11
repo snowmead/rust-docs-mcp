@@ -1243,6 +1243,9 @@ fn build_script_does_not_receive_git_token_env_vars() {
 async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
     use rust_docs_mcp::cache::write_atomic;
     use rust_docs_mcp::mcp::{GetItemParams, McpServer};
+    use rust_docs_mcp::overview::{
+        CrateOverviewParams, OverviewSection, crate_overview_structured,
+    };
 
     let cache_dir = TempDir::new().unwrap();
     let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
@@ -1419,13 +1422,44 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
         .await
         .unwrap();
     assert!(md_a.contains("only_in_a"));
+    let features_a = || {
+        crate_overview_structured(
+            &cache,
+            &docs_rs,
+            CrateOverviewParams {
+                crate_name: "same-crate".into(),
+                version: None,
+                sections: Some(vec![OverviewSection::Features]),
+                max_depth: None,
+                focus: None,
+                source: Some(SourceParam::Path {
+                    path: dir_a.to_string_lossy().into_owned(),
+                    crate_name: None,
+                }),
+                member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+    let (before, _) = features_a().await.unwrap();
+    assert!(!before.contains("new_feat"), "got:\n{before}");
 
-    // Editing the Path crate triggers an automatic rebuild!
+    // Editing the Path crate, manifest included, triggers an automatic rebuild!
     fs::write(dir_a.join("src/lib.rs"), "pub fn edited_fn() {}\n").unwrap();
+    let manifest = fs::read_to_string(dir_a.join("Cargo.toml")).unwrap();
+    fs::write(
+        dir_a.join("Cargo.toml"),
+        manifest.replace("actix = []", "actix = []\nnew_feat = []"),
+    )
+    .unwrap();
     let rebuilt = sources::load(&cache, &docs_rs, &src_a, &LoadOptions::default(), None)
         .await
         .unwrap();
     assert!(!rebuilt.from_cache, "edited path crate must rebuild");
+    let (after, _) = features_a().await.unwrap();
+    assert!(after.contains("new_feat"), "got:\n{after}");
     let krate = rustdoc::parse_bytes(&fs::read(&rebuilt.entries[0].json_path).unwrap()).unwrap();
     assert!(
         krate
@@ -2721,6 +2755,26 @@ async fn read_tools_read_feature_variant_builds() {
     let (actix_md, _) = overview(Some(vec!["actix".into()])).await.unwrap();
     assert!(actix_md.contains("actix_handler"), "got:\n{actix_md}");
     assert!(!actix_md.contains("axum_handler"), "got:\n{actix_md}");
+    // Without `structure`, feature options select nothing, so an uncached set is fine.
+    let (features_md, _) = crate_overview_structured(
+        &cache,
+        &docs_rs,
+        CrateOverviewParams {
+            crate_name: "feat-read".into(),
+            version: None,
+            sections: Some(vec![OverviewSection::Features]),
+            max_depth: None,
+            focus: None,
+            source: Some(path_param.clone()),
+            member: None,
+            features: Some(vec!["default_feat".into()]),
+            no_default_features: None,
+            all_features: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(features_md.contains("`actix`"), "got:\n{features_md}");
 
     // Registry `reg-feat`: 0.1.0 holds automatic docs and `axum`; 0.2.0 holds `axum` and
     // `actix`. `reg-sole` 0.1.0 holds automatic docs; 0.2.0 holds only `axum`. `reg-pick`

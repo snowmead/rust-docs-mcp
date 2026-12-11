@@ -140,14 +140,15 @@ Cache, documentation, search, and dependency tools accept the same three fields:
 `all_features: true` cannot be combined with a feature list or
 `no_default_features: true`. Explicit requests never fall back to another set.
 
-Feature selections are separate cache variants. Names are sorted and deduplicated
-before computing the cache key. A query must supply the same feature options as
-the cache request to use that variant. Omitted options read the automatic
-fallback variant when it is cached. Otherwise they read the only cached variant,
-and they fail with an error when several variants are cached. Queries do not
-build missing variants; run `cache_crate` with the same options first. Item IDs
-belong to a variant; pass its feature options when requesting an item's docs,
-details, or source.
+Feature selections are separate cache variants. Names are sorted and
+deduplicated before computing the cache key. A query must supply the same
+feature options as the cache request to use that variant. Omitted options read
+the automatic fallback variant when it is cached. Otherwise they read the only
+cached variant. For `latest` or a range, they pick the newest version they can
+read without a choice, and they fail with an error only when every matching
+cached version has several variants. Queries do not build missing variants; run
+`cache_crate` with the same options first. Item IDs belong to a variant; pass
+its feature options when requesting an item's docs, details, or source.
 
 ```json
 {"crate_name":"leptos-use","version":"0.15.8","features":["axum"],"pattern":"use_"}

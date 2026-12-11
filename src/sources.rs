@@ -1468,6 +1468,15 @@ async fn build_workspace(
             continue;
         }
         from_cache = false;
+        // A rebuilt mutable source may have a new manifest, so its overview metadata is stale.
+        if !matches!(freshness, CacheFreshness::Immutable) {
+            let stale = crate::overview::metadata_path(cache, slot, member);
+            match fs::remove_file(&stale) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(io_err(&stale)(err).into()),
+            }
+        }
         let tc = match &tc_opt {
             Some(tc) => tc,
             None => tc_opt.insert(discover_nightly().await?),

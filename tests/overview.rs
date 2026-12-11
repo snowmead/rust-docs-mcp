@@ -538,9 +538,10 @@ fn mcp_stdio_crate_overview_works_offline_for_docs_rs_only_cache() {
         "got:\n{text}"
     );
     assert!(
-        text.contains("Unavailable for docs.rs-only crates"),
+        text.contains("## Dependency Tree\n\n*Unavailable"),
         "got:\n{text}"
     );
+    assert_eq!(resp["result"]["structuredContent"]["tree"], Value::Null);
     assert_eq!(resp["result"]["structuredContent"]["crate"], "semver");
     assert_eq!(resp["result"]["structuredContent"]["version"], "1.0.28");
     assert!(
@@ -979,4 +980,74 @@ async fn tree_fetches_registry_source_only_when_missing_and_retries_failures() {
     flaky_up.store(true, Ordering::SeqCst);
     let (_, retried) = tree("tree-flaky").await.unwrap();
     assert_eq!(retried.tree.as_deref(), Some("tree-flaky 0.1.0"));
+}
+
+#[tokio::test]
+async fn workspace_members_get_their_own_overview_metadata() {
+    let dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let write = |rel: &str, body: &str| {
+        let path = ws.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"ws-a\", \"ws-b\"]\nresolver = \"3\"\n",
+    );
+    for member in ["ws-a", "ws-b"] {
+        let feature = member.replace('-', "_");
+        write(
+            &format!("{member}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{member}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\n{feature} = []\n"
+            ),
+        );
+        write(&format!("{member}/src/lib.rs"), "");
+    }
+    let root = fs::canonicalize(ws.path()).unwrap();
+    let slot = CacheSlot::path(&root);
+    for member in ["ws-a", "ws-b"] {
+        let docs = cache.slot_variant_json_path(&slot, Some(member), None);
+        write_atomic(&docs, nested_fixture_json()).unwrap();
+    }
+    let meta = json!({
+        "crate_name": "ws-a",
+        "version": "0.1.0",
+        "origin": { "kind": "local_path", "path": root },
+        "source_path": root,
+    });
+    write_atomic(
+        &cache.slot_dir(&slot).join("source.json"),
+        meta.to_string().as_bytes(),
+    )
+    .unwrap();
+    let source = DocsRsClient::new().unwrap();
+    let features = |member: &str| {
+        crate_overview_structured(
+            &cache,
+            &source,
+            CrateOverviewParams {
+                crate_name: member.to_owned(),
+                version: None,
+                sections: Some(vec![OverviewSection::Features]),
+                max_depth: None,
+                focus: None,
+                source: Some(SourceParam::Path {
+                    path: root.display().to_string(),
+                    crate_name: None,
+                }),
+                member: Some(member.to_owned()),
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+
+    let (_, a) = features("ws-a").await.unwrap();
+    let (_, b) = features("ws-b").await.unwrap();
+    assert_eq!(a.features.as_deref(), Some("- `ws_a`"));
+    assert_eq!(b.features.as_deref(), Some("- `ws_b`"));
 }
