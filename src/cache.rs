@@ -305,11 +305,6 @@ impl DocsCache {
         &self.root
     }
 
-    /// Returns the on-disk directory for a cached crate version in the registry namespace.
-    pub fn crate_dir(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
-        self.slot_dir(&CacheSlot::registry(name.clone(), version.clone()))
-    }
-
     /// Returns the on-disk directory for any [`CacheSlot`].
     pub fn slot_dir(&self, slot: &CacheSlot) -> PathBuf {
         slot.dir(&self.root)
@@ -317,22 +312,10 @@ impl DocsCache {
 
     /// Returns the on-disk path for a registry crate version's default `docs.json`.
     pub fn crate_json_path(&self, name: &CrateName, version: &CrateVersion) -> PathBuf {
-        self.variant_json_path(name, version, None, None)
-    }
-
-    /// Returns the on-disk path for a registry crate version's `docs.json` for a given
-    /// optional workspace member and feature variant fingerprint.
-    pub fn variant_json_path(
-        &self,
-        name: &CrateName,
-        version: &CrateVersion,
-        member: Option<&str>,
-        variant: Option<&str>,
-    ) -> PathBuf {
         self.slot_variant_json_path(
             &CacheSlot::registry(name.clone(), version.clone()),
-            member,
-            variant,
+            None,
+            None,
         )
     }
 
@@ -428,8 +411,14 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<u8>, E>>,
     {
-        self.get_or_load_variant(name, version, None, None, false, fetch)
-            .await
+        self.get_or_load_slot(
+            &CacheSlot::registry(name.clone(), version.clone()),
+            None,
+            None,
+            false,
+            fetch,
+        )
+        .await
     }
 
     /// Returns a cached [`Docs`] entry for `(slot, member, variant)` without fetching.
@@ -453,35 +442,6 @@ impl DocsCache {
             .await
             .ok()
             .flatten()
-    }
-
-    /// Variant- and member-aware version of [`Self::get_or_load`] for the registry namespace.
-    ///
-    /// # Errors
-    ///
-    /// Returns any error produced by `fetch`, cache I/O, or rustdoc JSON parsing.
-    pub async fn get_or_load_variant<E, F, Fut>(
-        &self,
-        name: &CrateName,
-        version: &CrateVersion,
-        member: Option<&str>,
-        variant: Option<&str>,
-        force: bool,
-        fetch: F,
-    ) -> Result<Arc<Docs>, E>
-    where
-        E: From<CacheError>,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Vec<u8>, E>>,
-    {
-        self.get_or_load_slot(
-            &CacheSlot::registry(name.clone(), version.clone()),
-            member,
-            variant,
-            force,
-            fetch,
-        )
-        .await
     }
 
     /// Slot-, member-, and variant-aware version of [`Self::get_or_load`].
