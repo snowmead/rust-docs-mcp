@@ -1990,7 +1990,7 @@ fn set_slot_package(meta: &mut CrateMetadata, ws: &WorkspaceMeta) {
     }
 }
 
-async fn backfill_slot_package(slot_dir: &Path, meta: &mut CrateMetadata) {
+async fn backfill_slot_package(cache: &DocsCache, slot: &CacheSlot, meta: &mut CrateMetadata) {
     if meta.package_name.is_some() {
         return;
     }
@@ -2011,9 +2011,14 @@ async fn backfill_slot_package(slot_dir: &Path, meta: &mut CrateMetadata) {
     {
         set_slot_package(meta, &ws);
         if meta.package_name.is_some()
-            && let Ok(bytes) = serde_json::to_vec_pretty(meta)
+            && let Ok(_lock) = cache.lock_slot(slot).await
         {
-            let _ = write_atomic(&slot_dir.join("source.json"), &bytes);
+            let path = cache.slot_dir(slot).join("source.json");
+            if read_json::<CrateMetadata>(&path).is_some_and(|m| m.package_name.is_none())
+                && let Ok(bytes) = serde_json::to_vec_pretty(meta)
+            {
+                let _ = write_atomic(&path, &bytes);
+            }
         }
     }
 }
@@ -2155,7 +2160,7 @@ pub(crate) async fn resolve_cached_source(
     if CachedDocs::Any.is_cached_in(&slot_dir)
         && let Some(meta) = source_meta.as_mut()
     {
-        backfill_slot_package(&slot_dir, meta).await;
+        backfill_slot_package(cache, &slot, meta).await;
     }
     let docs = variant.map_or(CachedDocs::Any, |key| CachedDocs::Variant(key.to_owned()));
     let resolved_member = if let Some(m) = member {

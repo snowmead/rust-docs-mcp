@@ -1593,4 +1593,47 @@ async fn legacy_1_0_0_slot_backfills_package_and_lib_name_on_first_read() {
         .await
         .expect_err("sibling must still be rejected on 1.0.0 slot");
     assert!(err.contains("ws-x") && err.contains("ws-y"), "got: {err}");
+
+    // 4. A 1.0.0-shaped slot whose manifest no longer parses still serves its cached `features`
+    // block when the forced metadata refresh fails.
+    write_atomic(
+        &source_json_path,
+        json!({
+            "crate_name": "ws-x",
+            "version": "0.1.0",
+            "origin": { "kind": "local_path", "path": x_dir },
+            "source_path": ws_root,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    write_atomic(
+        &cache.slot_dir(&x_slot).join("metadata.json"),
+        br#"{"features":"- `cached_1_0_0`","deps":"*(none)*","tree":"ws-x 0.1.0"}"#,
+    )
+    .unwrap();
+    fs::write(ws_root.join("Cargo.toml"), "invalid = [").unwrap();
+    let (_, fallback) = crate_overview(
+        &cache,
+        &source,
+        CrateOverviewParams {
+            crate_name: "ws-x".into(),
+            version: None,
+            sections: Some(vec![OverviewSection::Features]),
+            max_depth: None,
+            focus: None,
+            source: Some(SourceParam::Path {
+                path: x_dir.display().to_string(),
+                crate_name: None,
+            }),
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        },
+    )
+    .await
+    .expect("broken manifest on 1.0.0 slot must fall back to cached metadata.json");
+    assert_eq!(fallback.features.as_deref(), Some("- `cached_1_0_0`"));
 }

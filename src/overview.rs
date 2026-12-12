@@ -663,15 +663,13 @@ async fn load_disk_metadata(
     .await
     .map_err(err)?;
 
+    let pending = local_tree_pending(probe.cached.as_ref());
     let stale_local = !is_registry
         && probe
             .cached
             .as_ref()
             .is_some_and(|c| c.package_name.is_none());
-    let Some(manifest) = probe
-        .manifest
-        .filter(|_| local_tree_pending(probe.cached.as_ref()) || stale_local)
-    else {
+    let Some(manifest) = probe.manifest.filter(|_| pending || stale_local) else {
         return Ok(probe.cached.map_or(
             DiskMetadata::Missing {
                 local_state: LocalMetadataState::NotTried,
@@ -679,19 +677,16 @@ async fn load_disk_metadata(
             DiskMetadata::Ready,
         ));
     };
-    match run_cargo_metadata(
-        manifest,
-        probe.recorded_name.as_deref(),
-        name,
-        &target.version,
-    )
-    .await
-    {
+    let rec = probe.recorded_name.as_deref();
+    match run_cargo_metadata(manifest, rec, name, &target.version).await {
         Ok(meta) => {
             write_disk_metadata(meta_path, &meta).await?;
             Ok(DiskMetadata::Ready(meta))
         }
-        Err(e) if !is_registry => Err(e),
+        Err(e) if !is_registry => match probe.cached {
+            Some(cached) if stale_local && !pending => Ok(DiskMetadata::Ready(cached)),
+            Some(_) | None => Err(e),
+        },
         Err(_) => match probe.cached {
             Some(mut cached) => {
                 cached.local_metadata = LocalMetadataState::Unavailable;
@@ -719,7 +714,7 @@ async fn run_cargo_metadata(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let has_lockfile = manifest_dir.join("Cargo.lock").is_file();
-    let _tmp = if has_lockfile {
+    let temp_source_copy = if has_lockfile {
         None
     } else {
         Some(
@@ -732,7 +727,7 @@ async fn run_cargo_metadata(
             .map_err(err)??,
         )
     };
-    let run_manifest = _tmp
+    let run_manifest = temp_source_copy
         .as_ref()
         .map_or(manifest, |t| t.path().join("Cargo.toml"));
 

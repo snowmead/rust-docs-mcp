@@ -406,25 +406,24 @@ pub async fn remove_crate(
     if version.is_none()
         && let Some(crate_root) = plan.crate_root
     {
-        let unlinked = tokio::task::spawn_blocking(move || -> Result<bool, SourceLoadError> {
-            match crate_root {
-                CrateRoot::Symlink(path) => {
-                    fs::remove_file(&path).map_err(io_err(&path))?;
-                    Ok(true)
-                }
-                CrateRoot::Dir(dir) => {
+        match crate_root {
+            CrateRoot::Symlink(path) => {
+                tokio::task::spawn_blocking(move || fs::remove_file(&path).map_err(io_err(&path)))
+                    .await
+                    .map_err(CacheError::from)??;
+                removed_any = true;
+            }
+            CrateRoot::Dir(dir) => {
+                let _ = tokio::task::spawn_blocking(move || {
                     if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
                         && fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none())
                     {
                         let _ = fs::remove_dir(&dir);
                     }
-                    Ok(false)
-                }
+                })
+                .await;
             }
-        })
-        .await
-        .map_err(CacheError::from)??;
-        removed_any |= unlinked;
+        }
     }
 
     let removed = removed_any.then_some(freed_total);
