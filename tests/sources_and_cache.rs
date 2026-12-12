@@ -2982,3 +2982,602 @@ async fn read_tools_read_feature_variant_builds() {
     .unwrap();
     assert!(newer.contains("reg-feat 0.2.1"), "got:\n{newer}");
 }
+
+#[tokio::test]
+async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_cache() {
+    use common::crate_archive::{crate_archive, sha256_hex};
+    use common::mock_http::{MockHttp, response};
+    use rust_docs_mcp::cache::{CacheError, CacheSlot, write_atomic};
+    use rust_docs_mcp::docs_rs::Endpoints;
+    use rust_docs_mcp::mcp::McpServer;
+    use rust_docs_mcp::overview::{CrateOverviewParams, OverviewSection, crate_overview};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    let minimal_docs = |root_name: &str| {
+        format!(
+            r#"{{"root":0,"format_version":61,"index":{{"0":{{"id":0,"name":"{root_name}","visibility":"public","inner":{{"module":{{"items":[1]}}}}}},"1":{{"id":1,"name":"Marker","visibility":"public","inner":{{"struct":{{"kind":"unit","generics":{{}},"impls":[]}}}}}}}},"paths":{{"0":{{"crate_id":0,"path":["{root_name}"]}},"1":{{"crate_id":0,"path":["{root_name}","Marker"]}}}}}}"#
+        )
+        .into_bytes()
+    };
+
+    let util_docs = minimal_docs("demo_util");
+    let util_docs_srv = util_docs.clone();
+    let json_docs = minimal_docs("demo_json");
+    let mixed_docs = minimal_docs("foo_bar_baz");
+    // Synthetic crate names ensure `$CARGO_HOME/registry/src` never shadows the mock archive.
+    let json_archive = crate_archive(
+        "demo_json-0.1.0",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo_json\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\ndefault = [\"std\"]\nstd = []\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ],
+    );
+    let legacy_archive = crate_archive(
+        "legacy_case-0.1.0",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"legacy_case\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("src/lib.rs", "pub struct Marker;\n"),
+        ],
+    );
+    let json_index = format!(
+        r#"{{"name":"demo_json","vers":"0.1.0","deps":[],"cksum":"{}","features":{{"default":["std"],"std":[]}},"yanked":false}}"#,
+        sha256_hex(&json_archive)
+    );
+    let legacy_index = format!(
+        r#"{{"name":"legacy_case","vers":"0.1.0","deps":[],"cksum":"{}","features":{{}},"yanked":false}}"#,
+        sha256_hex(&legacy_archive)
+    );
+    let util_index =
+        "{\"name\":\"demo-util\",\"vers\":\"0.3.30\",\"deps\":[],\"cksum\":\"\",\"features\":{\"alloc\":[]},\"yanked\":false}\n\
+         {\"name\":\"demo-util\",\"vers\":\"0.3.31\",\"deps\":[],\"cksum\":\"\",\"features\":{\"alloc\":[]},\"yanked\":false}\n"
+            .to_owned();
+    let mixed_index =
+        r#"{"name":"foo-bar_baz","vers":"0.2.0","deps":[],"cksum":"","features":{},"yanked":false}"#
+            .to_owned();
+
+    let hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits_srv = Arc::clone(&hits);
+    let server_http = MockHttp::start(move |path| {
+        hits_srv.lock().unwrap().push(path.to_owned());
+        match path {
+            "/de/mo/demo-util" => response("200 OK", util_index.as_bytes()),
+            "/crate/demo-util/0.3.30/json" | "/crate/demo-util/0.3.31/json" => {
+                response("200 OK", &util_docs_srv)
+            }
+            "/de/mo/demo_json" => response("200 OK", json_index.as_bytes()),
+            "/crate/demo_json/0.1.0/json" => response("200 OK", &json_docs),
+            "/demo_json/demo_json-0.1.0.crate" => response("200 OK", &json_archive),
+            "/le/ga/legacy_case" => response("200 OK", legacy_index.as_bytes()),
+            "/legacy_case/legacy_case-0.1.0.crate" => response("200 OK", &legacy_archive),
+            "/fo/o-/foo-bar_baz" => response("200 OK", mixed_index.as_bytes()),
+            "/crate/foo-bar_baz/0.2.0/json" => response("200 OK", &mixed_docs),
+            "/in/fl/inflector" => response(
+                "200 OK",
+                b"{\"name\":\"inflector\",\"vers\":\"0.11.3\",\"yanked\":false}\n\
+                  {\"name\":\"Inflector\",\"vers\":\"0.11.4\",\"yanked\":false}\n",
+            ),
+            "/bo/gu/bogus-name" => response(
+                "200 OK",
+                b"{\"name\":\"../evil\",\"vers\":\"0.1.0\",\"yanked\":false}\n\
+                  {\"name\":\"other-crate\",\"vers\":\"0.1.0\",\"yanked\":false}\n",
+            ),
+            "/er/r_/err_crate" => response("500 Internal Server Error", b""),
+            _ => response("404 Not Found", b""),
+        }
+    });
+    let take_hits = || std::mem::take(&mut *hits.lock().unwrap());
+
+    let docs_rs = DocsRsClient::with_endpoints(Endpoints {
+        index: server_http.url(),
+        docs: server_http.url(),
+        archive: server_http.url(),
+    })
+    .unwrap();
+
+    // 0. `DocsRsClient::resolve_crate` prefers the newest valid matching `name` across index
+    // lines (`Inflector`) and ignores unsafe/unrelated names in favor of the matched spelling.
+    let inflector = docs_rs
+        .resolve_crate(&"inflector".parse().unwrap(), &VersionSpec::Latest)
+        .await
+        .unwrap();
+    assert_eq!(inflector.name.as_str(), "Inflector");
+    assert_eq!(inflector.version.to_string(), "0.11.4");
+    let bogus = docs_rs
+        .resolve_crate(&"bogus_name".parse().unwrap(), &VersionSpec::Latest)
+        .await
+        .unwrap();
+    assert_eq!(bogus.name.as_str(), "bogus-name");
+    take_hits();
+
+    // 0b. Cold `McpServer::resolve_version` (reached via `rustdoc://.../source/...`) populates
+    // canonical TTL so a subsequent `cache_crate` on the same server skips sparse-index fetches
+    // and stores under canonical `crates/demo-util/`.
+    {
+        use rmcp::model::{
+            ClientJsonRpcMessage, ClientRequest, ReadResourceRequest, ReadResourceRequestParams,
+            RequestId,
+        };
+        use rmcp::service::serve_directly;
+        use rmcp::transport::OneshotTransport;
+
+        let res_dir = TempDir::new().unwrap();
+        let res_server = McpServer::new(
+            DocsCache::new(res_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+            docs_rs.clone(),
+        );
+        let msg = ClientJsonRpcMessage::request(
+            ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
+                ReadResourceRequestParams::new("rustdoc://demo_util/latest/source/src/lib.rs"),
+            )),
+            RequestId::Number(1),
+        );
+        let (transport, mut rx) = OneshotTransport::new(msg);
+        let running = serve_directly(res_server.clone(), transport, None);
+        let _ = rx.recv().await;
+        let _ = running.waiting().await;
+        take_hits();
+
+        let cached_out = rust_docs_mcp::cli::call_tool(
+            res_server,
+            "cache_crate",
+            r#"{"source":{"type":"registry","crate":"demo_util"}}"#,
+        )
+        .await
+        .unwrap();
+        assert!(cached_out.contains("demo-util 0.3.31"), "got: {cached_out}");
+        assert!(
+            res_dir
+                .path()
+                .join("crates/demo-util/0.3.31/docs.json")
+                .is_file()
+        );
+        let post_hits = take_hits();
+        assert!(
+            !post_hits.iter().any(|p| p.contains("/de/mo/")),
+            "expected TTL hit without extra sparse-index fetches, got: {post_hits:?}"
+        );
+    }
+    let cache_dir = TempDir::new().unwrap();
+    let make_cache = || DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let make_server = || McpServer::new(make_cache(), docs_rs.clone());
+    let server = make_server();
+
+    // 1. `demo_util` resolves to canonical `demo-util`, caches under `crates/demo-util/`.
+    let item = server
+        .lookup_item(get_item_params("demo_util", "Marker"))
+        .await
+        .expect("demo_util should resolve to demo-util");
+    assert!(item.contains("struct Marker"), "got:\n{item}");
+    assert!(
+        cache_dir
+            .path()
+            .join("crates/demo-util/0.3.31/docs.json")
+            .is_file()
+    );
+    assert!(!cache_dir.path().join("crates/demo_util").exists());
+
+    // 2. Reading with `demo-util` AND `demo_util` (latest and exact, warm LRU and fresh disk)
+    // hits the same cache entry with zero additional HTTP requests.
+    take_hits();
+    let mut exact_under = get_item_params("demo_util", "Marker");
+    exact_under.version = Some("0.3.31".into());
+    assert!(
+        server
+            .lookup_item(exact_under.clone())
+            .await
+            .unwrap()
+            .contains("struct Marker")
+    );
+    assert!(
+        make_server()
+            .lookup_item(exact_under)
+            .await
+            .unwrap()
+            .contains("struct Marker")
+    );
+    assert!(
+        make_server()
+            .lookup_item(get_item_params("demo-util", "Marker"))
+            .await
+            .unwrap()
+            .contains("struct Marker")
+    );
+    assert!(
+        make_server()
+            .lookup_item(get_item_params("demo_util", "Marker"))
+            .await
+            .unwrap()
+            .contains("struct Marker")
+    );
+    let hit_list = take_hits();
+    assert!(
+        hit_list.is_empty(),
+        "expected cache hits without HTTP, got: {hit_list:?}"
+    );
+
+    // 3. Explicit feature variants and offline ambiguity work across alternate spellings.
+    let feat_opts = FeatureOptions::new(Some(vec!["alloc".into()]), None, None).unwrap();
+    let feat_key = feat_opts.variant_key().unwrap().unwrap();
+    write_atomic(
+        &cache_dir.path().join(format!(
+            "crates/demo-util/0.3.30/variants/{feat_key}/docs.json"
+        )),
+        &util_docs,
+    )
+    .unwrap();
+    let mut feat_params = get_item_params("demo_util", "Marker");
+    feat_params.features = Some(vec!["alloc".into()]);
+    assert!(
+        make_server()
+            .lookup_item(feat_params)
+            .await
+            .unwrap()
+            .contains("demo-util 0.3.30")
+    );
+    let other_feat = FeatureOptions::new(Some(vec!["std".into()]), None, None)
+        .unwrap()
+        .variant_key()
+        .unwrap()
+        .unwrap();
+    write_atomic(
+        &cache_dir.path().join(format!(
+            "crates/demo-util/0.3.30/variants/{other_feat}/docs.json"
+        )),
+        &util_docs,
+    )
+    .unwrap();
+    let mut ambig_params = get_item_params("demo_util", "Marker");
+    ambig_params.version = Some("0.3.30".into());
+    let ambig_err = make_server()
+        .lookup_item(ambig_params)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ambig_err.contains("multiple feature variants"),
+        "got: {ambig_err}"
+    );
+    assert!(take_hits().is_empty());
+
+    // 4. `cache_status` and `remove_crate` (exact version and all versions) work across
+    // alternate spellings and evict warm in-memory LRU and TTL entries in `shared_cache`.
+    let shared_cache = make_cache();
+    let status = cache_status(
+        &shared_cache,
+        CacheStatusParams {
+            crates: Some(vec!["demo_util".into()]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.crates.len(), 1);
+    assert_eq!(status.crates[0].name, "demo-util");
+
+    let demo_dash: CrateName = "demo-util".parse().unwrap();
+    let v30 = CrateVersion::new("0.3.30".parse().unwrap());
+    let v31 = CrateVersion::new("0.3.31".parse().unwrap());
+    let slot_30 = CacheSlot::registry(demo_dash.clone(), v30.clone());
+    // Warm `shared_cache` with `0.3.30`'s feature variant and `0.3.31`'s automatic docs.
+    let _ = shared_cache
+        .get_or_load_slot::<CacheError, _, _>(&slot_30, None, Some(&feat_key), false, || async {
+            panic!("0.3.30 variant disk hit expected")
+        })
+        .await
+        .unwrap();
+    let _ = shared_cache
+        .get_or_load::<CacheError, _, _>(&demo_dash, &v31, || async {
+            panic!("0.3.31 disk hit expected")
+        })
+        .await
+        .unwrap();
+    let removed_one = remove_crate(
+        &shared_cache,
+        RemoveCrateParams {
+            crate_name: "demo_util".into(),
+            version: Some("0.3.30".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(removed_one.starts_with("Removed "), "got: {removed_one}");
+    assert!(!cache_dir.path().join("crates/demo-util/0.3.30").exists());
+    assert!(
+        cache_dir
+            .path()
+            .join("crates/demo-util/0.3.31/docs.json")
+            .is_file()
+    );
+    // `0.3.30` must be evicted from `shared_cache` LRU while `0.3.31` stays warm in LRU.
+    let miss_err = || CacheError::Io {
+        path: PathBuf::from("sentinel"),
+        source: std::io::Error::other("missed cache"),
+    };
+    assert!(
+        shared_cache
+            .get_or_load_slot::<CacheError, _, _>(
+                &slot_30,
+                None,
+                Some(&feat_key),
+                false,
+                || async { Err(miss_err()) },
+            )
+            .await
+            .is_err(),
+        "0.3.30 must be evicted from shared_cache LRU"
+    );
+    shared_cache
+        .get_or_load::<CacheError, _, _>(&demo_dash, &v31, || async {
+            panic!("0.3.31 must remain warm in shared_cache LRU")
+        })
+        .await
+        .unwrap();
+
+    // Re-warm `shared_cache`'s version TTL from remaining `0.3.31`, then remove all versions
+    // via `demo_util` and verify both LRU and TTL entries are evicted from `shared_cache`.
+    let _ = shared_cache
+        .resolve_version::<CacheError, _, _>(&demo_dash, &VersionSpec::Latest, || async {
+            panic!("0.3.31 disk hit expected")
+        })
+        .await
+        .unwrap();
+    let removed_all = remove_crate(
+        &shared_cache,
+        RemoveCrateParams {
+            crate_name: "demo_util".into(),
+            version: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(removed_all.starts_with("Removed "), "got: {removed_all}");
+    assert!(!cache_dir.path().join("crates/demo-util").exists());
+    assert!(
+        shared_cache
+            .get_or_load::<CacheError, _, _>(&demo_dash, &v31, || async { Err(miss_err()) })
+            .await
+            .is_err(),
+        "0.3.31 must be evicted from shared_cache LRU"
+    );
+    assert!(
+        shared_cache
+            .resolve_version::<CacheError, _, _>(&demo_dash, &VersionSpec::Latest, || async {
+                Err(miss_err())
+            })
+            .await
+            .is_err(),
+        "Latest must be evicted from shared_cache versions TTL"
+    );
+
+    // 5. Cold `sources::load`, warm cache hit, and `force: true` with `demo-json` all resolve
+    // canonically to `demo_json` under `crates/demo_json/`.
+    let overview_cache = make_cache();
+    let cold_loaded = sources::load(
+        &overview_cache,
+        &docs_rs,
+        &Source::Registry {
+            name: "demo-json".parse().unwrap(),
+            version: VersionSpec::Latest,
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .expect("cold cache_crate with demo-json must resolve to demo_json");
+    assert_eq!(cold_loaded.crate_name.as_str(), "demo_json");
+    assert!(!cold_loaded.from_cache);
+    assert!(
+        cache_dir
+            .path()
+            .join("crates/demo_json/0.1.0/docs.json")
+            .is_file()
+    );
+    assert!(!cache_dir.path().join("crates/demo-json").exists());
+
+    // Warm `sources::load` with alternate spelling hits the canonical disk cache with zero HTTP.
+    take_hits();
+    let warm_loaded = sources::load(
+        &make_cache(),
+        &docs_rs,
+        &Source::Registry {
+            name: "demo-json".parse().unwrap(),
+            version: VersionSpec::Latest,
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .expect("warm cache_crate with demo-json must hit canonical disk cache");
+    assert_eq!(warm_loaded.crate_name.as_str(), "demo_json");
+    assert!(warm_loaded.from_cache);
+    let warm_hits = take_hits();
+    assert!(
+        warm_hits.is_empty(),
+        "warm sources::load must not hit HTTP: {warm_hits:?}"
+    );
+
+    // `force: true` bypasses cached version resolution and re-queries the sparse index.
+    let forced = sources::load(
+        &overview_cache,
+        &docs_rs,
+        &Source::Registry {
+            name: "demo-json".parse().unwrap(),
+            version: VersionSpec::Latest,
+        },
+        &LoadOptions {
+            features: FeatureOptions::Auto,
+            members: None,
+            force: true,
+            deadline: None,
+        },
+        None,
+    )
+    .await
+    .expect("force cache_crate with demo-json must stay canonical");
+    assert_eq!(forced.crate_name.as_str(), "demo_json");
+    assert!(!forced.from_cache);
+    assert!(!cache_dir.path().join("crates/demo-json").exists());
+    assert!(
+        take_hits().iter().any(|p| p == "/de/mo/demo_json"),
+        "force: true must re-query the sparse index"
+    );
+
+    // 6. `crate_overview` with `demo-json` resolves to `demo_json`, fetches the mock archive
+    // from `/demo_json/demo_json-0.1.0.crate`, and renders the tree offline.
+    take_hits();
+    let (md, data) = crate_overview(
+        &overview_cache,
+        &docs_rs,
+        CrateOverviewParams {
+            crate_name: "demo-json".into(),
+            version: None,
+            sections: Some(vec![
+                OverviewSection::Structure,
+                OverviewSection::Features,
+                OverviewSection::Tree,
+            ]),
+            max_depth: None,
+            focus: None,
+            source: None,
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        },
+    )
+    .await
+    .expect("demo-json overview should resolve to demo_json");
+    assert_eq!(data.crate_name, "demo_json");
+    assert_eq!(data.version, "0.1.0");
+    assert!(md.contains("pub struct Marker"), "got:\n{md}");
+    assert!(md.contains("- `default`: std"), "got:\n{md}");
+    assert_eq!(data.tree.as_deref(), Some("demo_json 0.1.0"));
+    assert!(
+        cache_dir
+            .path()
+            .join("crates/demo_json/0.1.0/source/Cargo.toml")
+            .is_file()
+    );
+    assert!(
+        take_hits()
+            .iter()
+            .any(|p| p == "/demo_json/demo_json-0.1.0.crate")
+    );
+
+    // 7. Mixed `-`/`_` package name (`foo-bar_baz`) resolves from all-underscore input.
+    let mixed = server
+        .lookup_item(get_item_params("foo_bar_baz", "Marker"))
+        .await
+        .expect("foo_bar_baz should resolve to foo-bar_baz");
+    assert!(mixed.contains("struct Marker"), "got:\n{mixed}");
+    assert!(
+        cache_dir
+            .path()
+            .join("crates/foo-bar_baz/0.2.0/docs.json")
+            .is_file()
+    );
+
+    // 8. Missing crates preserve the original spelling without suggesting already-checked
+    // variants, respect the 8-request bound, and non-404 errors stop on the first request.
+    take_hits();
+    let missing = server
+        .lookup_item(get_item_params("no_such_crate", "X"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing.contains("`no_such_crate`") && missing.contains("was not found on crates.io"),
+        "got: {missing}"
+    );
+    assert!(
+        !missing.contains("try `no-such-crate`"),
+        "must not suggest an already-checked spelling: {missing}"
+    );
+    let missing_hits = take_hits();
+    assert!(
+        missing_hits.len() <= 4,
+        "2-separator missing crate should make at most 4 index requests, got: {missing_hits:?}"
+    );
+
+    let many_err = server
+        .lookup_item(get_item_params("a_b_c_d_e_f", "X"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        many_err.contains("`a_b_c_d_e_f`") && many_err.contains("was not found on crates.io"),
+        "got: {many_err}"
+    );
+    let many_hits = take_hits();
+    assert!(
+        many_hits.len() <= 8,
+        "index spelling probes must be bounded at 8, got {}: {many_hits:?}",
+        many_hits.len()
+    );
+
+    let err_500 = server
+        .lookup_item(get_item_params("err_crate", "X"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_500.contains("500"), "got: {err_500}");
+    let err_hits = take_hits();
+    assert_eq!(
+        err_hits.len(),
+        1,
+        "HTTP 500 must not probe other spellings: {err_hits:?}"
+    );
+
+    // 9. Existing pre-canonical cache entries (mixed case + separator, and legacy casing)
+    // stay readable offline AND fetch archives using the canonical index name.
+    let legacy_cache = make_cache();
+    let legacy_path = cache_dir.path().join("crates/Legacy_Case/0.1.0/docs.json");
+    write_atomic(&legacy_path, &minimal_docs("legacy_case")).unwrap();
+    let from_dash = make_server()
+        .lookup_item(get_item_params("legacy-case", "Marker"))
+        .await
+        .expect("legacy cached Legacy_Case entry should be found via legacy-case");
+    assert!(from_dash.contains("struct Marker"), "got:\n{from_dash}");
+    assert!(take_hits().is_empty(), "legacy cache hit must stay offline");
+    let legacy_status = cache_status(
+        &legacy_cache,
+        CacheStatusParams {
+            crates: Some(vec!["legacy-case".into()]),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy_status.crates.len(), 1);
+    assert_eq!(legacy_status.crates[0].name, "Legacy_Case");
+    // Fetching the source archive for a legacy-cased slot downloads via canonical `legacy_case`.
+    let (_, legacy_tree) = crate_overview(
+        &legacy_cache,
+        &docs_rs,
+        CrateOverviewParams {
+            crate_name: "legacy-case".into(),
+            version: Some("0.1.0".into()),
+            sections: Some(vec![OverviewSection::Tree]),
+            max_depth: None,
+            focus: None,
+            source: None,
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        },
+    )
+    .await
+    .expect("legacy-cased slot must download archive via canonical name and render tree");
+    assert_eq!(legacy_tree.tree.as_deref(), Some("legacy_case 0.1.0"));
+    assert!(
+        take_hits()
+            .iter()
+            .any(|p| p == "/legacy_case/legacy_case-0.1.0.crate")
+    );
+}

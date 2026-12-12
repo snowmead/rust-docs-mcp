@@ -58,6 +58,75 @@ impl CrateName {
         self.value.replace('-', "_")
     }
 
+    /// Returns a lowercase key with `_` normalized to `-`, matching crates.io name equivalence.
+    pub(crate) fn normalized_key(&self) -> String {
+        self.value.to_ascii_lowercase().replace('_', "-")
+    }
+
+    /// Returns `true` if `self` and `other` name the same crates.io package
+    /// (ASCII case-insensitive, treating `-` and `_` as equivalent).
+    pub(crate) fn same_package(&self, other: &Self) -> bool {
+        let norm = |b: u8| match b {
+            b'_' => b'-',
+            b => b.to_ascii_lowercase(),
+        };
+        self.value.len() == other.value.len()
+            && self
+                .value
+                .bytes()
+                .zip(other.value.bytes())
+                .all(|(a, b)| norm(a) == norm(b))
+    }
+
+    /// Returns up to `max_candidates` distinct (case-insensitive) `-`/`_` spellings to probe
+    /// in the crates.io sparse index, starting with `self`, then all-`-`, all-`_`, and mixed
+    /// single-separator variants.
+    ///
+    /// For names with at most 3 separators and `max_candidates >= 8`, this covers every
+    /// possible `-`/`_` combination.
+    pub(crate) fn index_spelling_candidates(&self, max_candidates: usize) -> Vec<Self> {
+        assert!(max_candidates > 0, "spelling candidate limit must be > 0");
+        let lower = self.value.to_ascii_lowercase();
+        let seps: Vec<usize> = lower
+            .bytes()
+            .enumerate()
+            .filter_map(|(idx, b)| matches!(b, b'-' | b'_').then_some(idx))
+            .collect();
+        let mut out = Vec::with_capacity(max_candidates);
+        out.push(self.clone());
+        if !seps.is_empty() && out.len() < max_candidates {
+            let all_dash = lower.replace('_', "-");
+            let all_under = lower.replace('-', "_");
+            let flips = [(&all_dash, '_'), (&all_under, '-')].into_iter().flat_map(
+                |(base, replacement)| {
+                    seps.iter().map(move |&pos| {
+                        let mut value = String::with_capacity(base.len());
+                        value.push_str(&base[..pos]);
+                        value.push(replacement);
+                        value.push_str(&base[pos + 1..]);
+                        value
+                    })
+                },
+            );
+            for value in [all_dash.clone(), all_under.clone()]
+                .into_iter()
+                .chain(flips)
+            {
+                if out.len() == max_candidates {
+                    break;
+                }
+                if !out
+                    .iter()
+                    .any(|existing| existing.value.eq_ignore_ascii_case(&value))
+                {
+                    out.push(Self { value });
+                }
+            }
+        }
+        assert!(out.len() <= max_candidates);
+        out
+    }
+
     /// Returns the lowercase crates.io sparse index relative path for this crate.
     pub fn sparse_index_path(&self) -> String {
         let lower = self.value.to_ascii_lowercase();
@@ -250,6 +319,71 @@ mod tests {
                 "expected error for `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn crate_name_equivalence_and_spelling_candidates() {
+        use std::collections::HashSet;
+
+        let a: CrateName = "Futures_Util".parse().unwrap();
+        let b: CrateName = "futures-util".parse().unwrap();
+        let c: CrateName = "futures-core".parse().unwrap();
+        assert!(a.same_package(&b));
+        assert_eq!(a.normalized_key(), "futures-util");
+        assert!(!a.same_package(&c));
+
+        let plain: CrateName = "serde".parse().unwrap();
+        assert_eq!(
+            plain
+                .index_spelling_candidates(8)
+                .into_iter()
+                .map(|n| n.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["serde"]
+        );
+
+        // Mixed-case input deduplicates case-insensitively so it does not probe the same path twice.
+        assert_eq!(
+            a.index_spelling_candidates(8)
+                .into_iter()
+                .map(|n| n.as_str().to_owned())
+                .collect::<Vec<_>>(),
+            vec!["Futures_Util", "futures-util"]
+        );
+
+        let mixed_three: CrateName = "a-b_c-d".parse().unwrap();
+        let cands: Vec<String> = mixed_three
+            .index_spelling_candidates(8)
+            .into_iter()
+            .map(|n| n.as_str().to_owned())
+            .collect();
+        assert_eq!(cands.len(), 8);
+        assert_eq!(&cands[..3], ["a-b_c-d", "a-b-c-d", "a_b_c_d"]);
+        assert_eq!(
+            cands
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect::<HashSet<_>>()
+                .len(),
+            8
+        );
+        assert!(cands.iter().any(|n| n == "a_b-c_d"));
+
+        let five_seps: CrateName = "a_b_c_d_e_f".parse().unwrap();
+        let five_cands: Vec<String> = five_seps
+            .index_spelling_candidates(8)
+            .into_iter()
+            .map(|n| n.as_str().to_owned())
+            .collect();
+        assert_eq!(five_cands.len(), 8);
+        assert_eq!(
+            five_cands
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect::<HashSet<_>>()
+                .len(),
+            8
+        );
     }
 
     #[test]

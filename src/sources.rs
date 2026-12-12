@@ -628,18 +628,20 @@ async fn load_inner(
             name,
             version: spec,
         } => {
-            let ver = if options.force {
-                docs_rs.resolve_version(name, spec).await?
+            let resolved = if options.force {
+                docs_rs.resolve_crate(name, spec).await?
             } else {
                 cache
-                    .resolve_version(name, spec, || async {
+                    .resolve_crate(name, spec, || async {
                         docs_rs
-                            .resolve_version(name, spec)
+                            .resolve_crate(name, spec)
                             .await
                             .map_err(SourceLoadError::from)
                     })
                     .await?
             };
+            let name = &resolved.name;
+            let ver = resolved.version;
             let slot = CacheSlot::registry(name.clone(), ver.clone());
             let _slot_lock = cache.lock_slot(&slot).await?;
             if let Some(entry) =
@@ -663,7 +665,24 @@ async fn load_inner(
                     progress,
                     format!("Downloading docs.rs JSON for {name} {ver}"),
                 );
-                match docs_rs.fetch_rustdoc_json(name, &ver).await {
+                let mut docs_fetch = docs_rs.fetch_rustdoc_json(name, &ver).await;
+                let mut canonical_pkg = name.clone();
+                // A legacy pre-canonical slot holding only a feature variant can miss docs.rs
+                // under its on-disk spelling; retry once with the canonical sparse-index name.
+                if matches!(
+                    docs_fetch,
+                    Err(SourceError::DocsRsUnavailable {
+                        crate_name: _,
+                        version: _,
+                    })
+                ) && !options.force
+                    && let Ok(index) = docs_rs.fetch_sparse_index(name).await
+                    && index.name != *name
+                {
+                    canonical_pkg = index.name;
+                    docs_fetch = docs_rs.fetch_rustdoc_json(&canonical_pkg, &ver).await;
+                }
+                match docs_fetch {
                     Ok(raw) => {
                         emit_progress(progress, format!("Indexing docs.rs JSON for {name} {ver}"));
                         let entry = store_entry(
@@ -677,7 +696,7 @@ async fn load_inner(
                             None,
                         )
                         .await?;
-                        let src = find_cargo_registry_source(name, &ver);
+                        let src = find_cargo_registry_source(&canonical_pkg, &ver);
                         write_meta(
                             cache,
                             &slot,
@@ -1104,9 +1123,9 @@ async fn ensure_registry_source_locked(
     if !force && cached.join("Cargo.toml").is_file() {
         return Ok(cached);
     }
-    let expected_cksum = docs_rs.fetch_crate_checksum(name, version).await?;
-    let bytes = download_crate_archive(docs_rs, name, version).await?;
-    verify_sha256_hex(&bytes, &expected_cksum)?;
+    let resolved = docs_rs.fetch_crate_checksum(name, version).await?;
+    let bytes = download_crate_archive(docs_rs, &resolved.name, version).await?;
+    verify_sha256_hex(&bytes, &resolved.cksum)?;
     let dest = cached.clone();
     tokio::task::spawn_blocking(move || extract_crate_tar_gz(&bytes, &dest, MAX_EXTRACTED_BYTES))
         .await

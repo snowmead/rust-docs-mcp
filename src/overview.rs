@@ -559,7 +559,7 @@ async fn load_metadata(
             "local source metadata unavailable for `{name}` {version}"
         ));
     }
-    let body = docs_rs.sparse_index(name).await.map_err(err)?;
+    let body = docs_rs.fetch_sparse_index(name).await.map_err(err)?.body;
     let mut meta = parse_sparse_index_metadata(&body, name, version)?;
     meta.local_metadata = local_state;
     write_disk_metadata(&meta_path, &meta).await?;
@@ -773,6 +773,17 @@ fn extract_cargo_metadata(
         // Only a workspace package, so a dependency's name cannot fill the cache entry.
         .filter(|p| p.name == name && ws.contains(p.id.as_str()))
         .max_by_key(|p| p.version == ver)
+        .or_else(|| {
+            meta.packages
+                .iter()
+                .filter(|p| {
+                    ws.contains(p.id.as_str())
+                        && p.name
+                            .parse::<CrateName>()
+                            .is_ok_and(|parsed| parsed.same_package(crate_name))
+                })
+                .max_by_key(|p| p.version == ver)
+        })
         .ok_or_else(|| {
             format!("package `{crate_name}` is not a workspace member in `cargo metadata`")
         })?;
