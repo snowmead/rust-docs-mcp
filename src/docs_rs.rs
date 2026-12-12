@@ -1,10 +1,11 @@
 //! crates.io version resolution and docs.rs prebuilt rustdoc JSON fetching.
 
+use crate::cache::{CacheSlot, DocsCache, write_atomic};
 use crate::domain::{CrateName, CrateVersion, VersionSpec};
 use reqwest::StatusCode;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -16,6 +17,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DEP_CACHE_ENTRIES: usize = 256;
+const DEPS_FILE_NAME: &str = "deps.json";
 
 /// A crates.io package resolved to its canonical package name and concrete version.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -26,12 +29,24 @@ pub struct ResolvedCrate {
     pub version: CrateVersion,
 }
 
-/// Direct dependency name, package, and semver requirement selected for a re-export hop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Direct dependency package and merged semver requirement selected for a re-export hop.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ResolvedDep {
-    pub(crate) name: CrateName,
     pub(crate) package: CrateName,
-    pub(crate) spec: VersionSpec,
+    pub(crate) req: VersionReq,
+}
+
+#[derive(Clone)]
+enum CachedDeps {
+    Pending(String),
+    Cached(Vec<ResolvedDep>),
+    Unavailable,
+}
+
+#[derive(Default)]
+struct HopCache {
+    deps: HashMap<ResolvedCrate, CachedDeps>,
+    failed: HashSet<ResolvedDep>,
 }
 
 /// Fetched sparse index body paired with its canonical package name.
@@ -105,7 +120,7 @@ pub enum SourceError {
 pub struct DocsRsClient {
     client: reqwest::Client,
     endpoints: Endpoints,
-    deps: Arc<StdMutex<HashMap<ResolvedCrate, Vec<ResolvedDep>>>>,
+    hops: Arc<StdMutex<HopCache>>,
 }
 
 /// Base URLs that a [`DocsRsClient`] fetches from, without trailing slashes.
@@ -151,10 +166,11 @@ impl DocsRsClient {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(SourceError::HttpClientInit)?;
+        let hops = Arc::default();
         Ok(Self {
             client,
             endpoints,
-            deps: Arc::default(),
+            hops,
         })
     }
 
@@ -184,37 +200,90 @@ impl DocsRsClient {
             name: index.name,
             version,
         };
-        if let Some(deps) = parse_deps(&index.body, &resolved.version) {
-            self.deps_map().insert(resolved.clone(), deps);
+        if let Some(raw) = find_index_line(&index.body, &resolved.version) {
+            self.put_deps(resolved.clone(), CachedDeps::Pending(raw.to_owned()));
         }
         Ok(resolved)
     }
 
-    /// Resolves a re-exported crate ident against `parent`'s normal sparse-index dependencies.
+    /// Resolves a re-exported crate ident against `parent`'s cached or sparse-index dependencies.
     pub(crate) async fn resolve_dep(
         &self,
+        cache: &DocsCache,
         parent: &ResolvedCrate,
         target_ident: &str,
+        attempts: &mut usize,
     ) -> Option<ResolvedDep> {
         let want: CrateName =
             (!is_stdlib_crate(target_ident)).then(|| target_ident.parse().ok())??;
-        let cached = self.deps_map().get(parent).cloned();
-        let deps = if let Some(deps) = cached {
-            deps
-        } else {
-            let idx = self.fetch_sparse_index(&parent.name).await.ok()?;
-            let deps = parse_deps(&idx.body, &parent.version)?;
-            self.deps_map().insert(parent.clone(), deps.clone());
-            deps
+        let pick = |d: Vec<ResolvedDep>| d.into_iter().find(|x| x.package.same_package(&want));
+        let slot = CacheSlot::registry(parent.name.clone(), parent.version.clone());
+        let path = cache.slot_dir(&slot).join(DEPS_FILE_NAME);
+        let cached = self.hop_cache().deps.get(parent).cloned();
+        let raw_line = match cached {
+            Some(CachedDeps::Cached(deps)) => return pick(deps),
+            Some(CachedDeps::Unavailable) => return None,
+            Some(CachedDeps::Pending(raw)) => Some(raw),
+            None => {
+                let rp = path.clone();
+                if let Ok(Ok(raw)) =
+                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&rp)).await
+                    && let Some(deps) = parse_deps_line(&raw)
+                {
+                    self.put_deps(parent.clone(), CachedDeps::Cached(deps.clone()));
+                    return pick(deps);
+                }
+                if *attempts == 0 {
+                    return None;
+                }
+                *attempts -= 1;
+                let n = &parent.name;
+                let v = &parent.version;
+                self.fetch_sparse_index(n)
+                    .await
+                    .inspect_err(|e| tracing::debug!("index {n} {v}: {e}"))
+                    .ok()
+                    .and_then(|i| find_index_line(&i.body, v).map(str::to_owned))
+            }
         };
-        deps.iter()
-            .find(|d| d.name.same_package(&want))
-            .or_else(|| deps.iter().find(|d| d.package.same_package(&want)))
-            .cloned()
+        if let Some(raw) = raw_line
+            && let Some(deps) = parse_deps_line(&raw)
+        {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = write_atomic(&path, raw.as_bytes()) {
+                    tracing::debug!("write {}: {e}", path.display());
+                }
+            })
+            .await;
+            self.put_deps(parent.clone(), CachedDeps::Cached(deps.clone()));
+            return pick(deps);
+        }
+        self.put_deps(parent.clone(), CachedDeps::Unavailable);
+        None
     }
 
-    fn deps_map(&self) -> std::sync::MutexGuard<'_, HashMap<ResolvedCrate, Vec<ResolvedDep>>> {
-        self.deps.lock().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn is_dep_failed(&self, dep: &ResolvedDep) -> bool {
+        self.hop_cache().failed.contains(dep)
+    }
+
+    pub(crate) fn mark_dep_failed(&self, dep: ResolvedDep) {
+        let mut c = self.hop_cache();
+        if c.failed.len() >= MAX_DEP_CACHE_ENTRIES {
+            c.failed.clear();
+        }
+        c.failed.insert(dep);
+    }
+
+    fn put_deps(&self, key: ResolvedCrate, val: CachedDeps) {
+        let mut c = self.hop_cache();
+        if c.deps.len() >= MAX_DEP_CACHE_ENTRIES {
+            c.deps.clear();
+        }
+        c.deps.insert(key, val);
+    }
+
+    fn hop_cache(&self) -> std::sync::MutexGuard<'_, HopCache> {
+        self.hops.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Fetches the sparse index file for `name`, probing as given, all `-`, then all `_` on 404.
@@ -316,23 +385,31 @@ impl DocsRsClient {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DepKind {
+    #[default]
+    Normal,
+    Dev,
+    Build,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct RegistryDep {
     name: String,
     package: Option<String>,
     req: String,
-    kind: Option<String>,
-    target: Option<String>,
+    kind: Option<DepKind>,
 }
 
 #[derive(Deserialize)]
 struct SparseIndexEntry {
-    #[serde(default)]
     name: Option<String>,
     vers: String,
     #[serde(default)]
     yanked: bool,
-    #[serde(default)]
     cksum: Option<String>,
     #[serde(default)]
     deps: Vec<RegistryDep>,
@@ -343,19 +420,16 @@ struct SparseIndexEntry {
 fn canonical_name_from_index(body: &str, matched: &CrateName) -> CrateName {
     body.lines()
         .rev()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
-        .filter_map(|entry| entry.name)
-        .filter_map(|raw| raw.parse::<CrateName>().ok())
+        .filter_map(|l| serde_json::from_str::<SparseIndexEntry>(l).ok())
+        .filter_map(|e| e.name?.parse::<CrateName>().ok())
         .find(|parsed| parsed.same_package(matched))
         .unwrap_or_else(|| matched.clone())
 }
 
-fn find_index_entry(body: &str, version: &CrateVersion) -> Option<SparseIndexEntry> {
+fn find_index_line<'a>(body: &'a str, version: &CrateVersion) -> Option<&'a str> {
     let target = version.to_string();
     body.lines()
-        .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
-        .find(|entry| entry.vers == target)
+        .find(|l| serde_json::from_str::<SparseIndexEntry>(l).is_ok_and(|e| e.vers == target))
 }
 
 pub(crate) fn parse_checksum_from_index(
@@ -363,8 +437,9 @@ pub(crate) fn parse_checksum_from_index(
     crate_name: &CrateName,
     version: &CrateVersion,
 ) -> Result<String, SourceError> {
-    find_index_entry(body, version)
-        .and_then(|entry| entry.cksum)
+    find_index_line(body, version)
+        .and_then(|l| serde_json::from_str::<SparseIndexEntry>(l).ok())
+        .and_then(|e| e.cksum)
         .filter(|c| !c.trim().is_empty())
         .ok_or_else(|| SourceError::VersionNotFound {
             crate_name: crate_name.clone(),
@@ -380,7 +455,6 @@ pub(crate) fn resolve_from_index_lines(
 ) -> Result<CrateVersion, SourceError> {
     let versions: Vec<Version> = body
         .lines()
-        .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
         .filter(|entry| !entry.yanked)
         .filter_map(|entry| Version::parse(&entry.vers).ok())
@@ -393,24 +467,27 @@ pub(crate) fn resolve_from_index_lines(
         })
 }
 
-fn parse_deps(body: &str, version: &CrateVersion) -> Option<Vec<ResolvedDep>> {
-    let mut raw = find_index_entry(body, version)?.deps;
-    raw.sort_by_key(|d| d.target.is_some());
-    let parse = |d: RegistryDep| {
-        let normal = matches!(d.kind.as_deref(), None | Some("normal"));
-        let name: CrateName = normal.then(|| d.name.parse().ok())??;
-        let package = d
-            .package
-            .as_deref()
-            .map_or_else(|| Ok(name.clone()), str::parse)
-            .ok()?;
-        Some(ResolvedDep {
-            name,
-            package,
-            spec: VersionSpec::Req(VersionReq::parse(&d.req).ok()?),
-        })
-    };
-    Some(raw.into_iter().filter_map(parse).collect())
+fn parse_deps_line(line: &str) -> Option<Vec<ResolvedDep>> {
+    let entry: SparseIndexEntry = serde_json::from_str(line).ok()?;
+    let mut deps: Vec<ResolvedDep> = Vec::new();
+    for d in entry.deps {
+        let raw_pkg = d.package.as_deref().unwrap_or(&d.name);
+        if matches!(d.kind, None | Some(DepKind::Normal))
+            && let Ok(package) = raw_pkg.parse::<CrateName>()
+            && let Ok(req) = VersionReq::parse(&d.req)
+        {
+            if let Some(prev) = deps.iter_mut().find(|e| e.package.same_package(&package)) {
+                for comp in req.comparators {
+                    if !prev.req.comparators.contains(&comp) {
+                        prev.req.comparators.push(comp);
+                    }
+                }
+            } else {
+                deps.push(ResolvedDep { package, req });
+            }
+        }
+    }
+    Some(deps)
 }
 
 fn is_stdlib_crate(raw: &str) -> bool {
@@ -529,32 +606,5 @@ mod tests {
         );
         let missing = CrateVersion::new("9.9.9".parse().unwrap());
         assert!(parse_checksum_from_index(&index, &name, &missing).is_err());
-    }
-
-    #[test]
-    fn parses_normal_deps_renamed_packages_and_prefers_unconditional() {
-        let index = concat!(
-            r#"{"vers":"1.0.0","yanked":false,"deps":["#,
-            r#"{"name":"gated","req":"^0.1","kind":"normal","target":"cfg(windows)"},"#,
-            r#"{"name":"gated","req":"^0.2","kind":"normal","target":null},"#,
-            r#"{"name":"bare_req","req":"1.2.3","kind":"normal"},"#,
-            r#"{"name":"alias_lib","package":"real-pkg","req":"^2.0","kind":"normal"},"#,
-            r#"{"name":"only_dev","req":"^1.0","kind":"dev"},"#,
-            r#"{"name":"only_build","req":"^1.0","kind":"build"}"#,
-            r#"]}"#,
-        );
-        let ver = CrateVersion::new("1.0.0".parse().unwrap());
-        let deps = parse_deps(index, &ver).unwrap();
-        assert_eq!(deps.len(), 4);
-        // Unconditional normal deps come before target-gated ones.
-        assert_eq!(deps[0].name.as_str(), "gated");
-        assert_eq!(deps[0].spec.to_string(), "^0.2");
-        assert_eq!(deps[1].name.as_str(), "bare_req");
-        assert_eq!(deps[1].spec.to_string(), "^1.2.3");
-        assert_eq!(deps[2].name.as_str(), "alias_lib");
-        assert_eq!(deps[2].package.as_str(), "real-pkg");
-        assert_eq!(deps[2].spec.to_string(), "^2.0");
-        assert_eq!(deps[3].name.as_str(), "gated");
-        assert_eq!(deps[3].spec.to_string(), "^0.1");
     }
 }

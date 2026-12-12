@@ -105,13 +105,13 @@ pub enum QueryError {
 /// re-exports that may hold the item, and it always points at `search_items`.
 #[derive(Debug, Default)]
 pub struct Reexports {
-    sources: Vec<String>,
+    pub(crate) hops: Vec<ReexportHop>,
 }
 
 /// One external re-export hop discovered during path lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReexportHop {
-    pub(crate) prefix: String,
+    prefix: String,
     pub(crate) target: ItemPath,
 }
 
@@ -139,18 +139,13 @@ pub(crate) fn external_use_hop(
 impl Reexports {
     /// Collects the re-exports of other crates at the point where `segments` stops resolving.
     fn nearest(krate: &Crate, segments: &[String]) -> Self {
-        let mut sources = Vec::new();
-        for hop in nearest_hops(krate, segments) {
-            if !sources.contains(&hop.prefix) {
-                sources.push(hop.prefix);
-            }
+        Self {
+            hops: nearest_hops(krate, segments),
         }
-        Self { sources }
     }
 }
 
-/// Returns external re-export hops at the point where `segments` stops resolving in `krate`.
-pub(crate) fn nearest_hops(krate: &Crate, segments: &[String]) -> Vec<ReexportHop> {
+fn nearest_hops(krate: &Crate, segments: &[String]) -> Vec<ReexportHop> {
     let Some(mut current) = krate.index.get(&krate.root) else {
         return Vec::new();
     };
@@ -162,12 +157,12 @@ pub(crate) fn nearest_hops(krate: &Crate, segments: &[String]) -> Vec<ReexportHo
         if let Some(submod) = children
             .iter()
             .copied()
-            .find(|item| matches!(item.inner, ItemKind::Module(_)))
+            .find(|i| matches!(i.inner, ItemKind::Module(_)))
         {
             current = submod;
             continue;
         }
-        let has_local_owner = children.iter().any(|item| {
+        if children.iter().any(|item| {
             !matches!(
                 item.inner,
                 ItemKind::Use(_)
@@ -177,8 +172,7 @@ pub(crate) fn nearest_hops(krate: &Crate, segments: &[String]) -> Vec<ReexportHo
                     | ItemKind::Macro(_)
                     | ItemKind::ProcMacro(_)
             )
-        });
-        if has_local_owner {
+        }) {
             return Vec::new();
         }
         let mut has_use = false;
@@ -209,13 +203,21 @@ pub(crate) fn nearest_hops(krate: &Crate, segments: &[String]) -> Vec<ReexportHo
 
 impl fmt::Display for Reexports {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.sources.is_empty() {
+        let mut sources: Vec<&str> = Vec::new();
+        for hop in &self.hops {
+            if !sources.contains(&hop.prefix.as_str()) {
+                sources.push(&hop.prefix);
+            }
+        }
+        if sources.is_empty() {
             return f.write_str("; use `search_items` to find its path");
         }
-        let globs: Vec<String> = self.sources.iter().map(|s| format!("`{s}::*`")).collect();
-        let globs = globs.join(", ");
-        let std_only = self
-            .sources
+        let globs = sources
+            .iter()
+            .map(|s| format!("`{s}::*`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let std_only = sources
             .iter()
             .all(|s| matches!(s.split("::").next(), Some("std" | "core" | "alloc")));
         if std_only {
@@ -382,12 +384,9 @@ pub(crate) fn render_item_with_reexport(
 ) -> String {
     let mut out = String::new();
     let kind = resolved.item.kind_tag();
-    let via = reexported_as.map_or(String::new(), |p| format!(", re-exported as `{p}`"));
-    let _ = writeln!(
-        out,
-        "# {}\n\n*{kind} in {crate_name} {version}{via}*",
-        resolved.path
-    );
+    let title = reexported_as.unwrap_or(&resolved.path);
+    let rel = reexported_as.map_or("in", |_| "re-exported from");
+    let _ = writeln!(out, "# {title}\n\n*{kind} {rel} {crate_name} {version}*");
 
     if include.contains(&IncludeSection::Signature) {
         let sig = render_signature(krate, resolved.item);
@@ -420,9 +419,8 @@ pub(crate) fn normalize_path(
     let root_ident = krate
         .index
         .get(&krate.root)
-        .and_then(|item| item.name.as_deref())
-        .map(str::to_owned)
-        .unwrap_or_else(|| crate_name.lib_ident());
+        .and_then(|i| i.name.as_deref())
+        .map_or_else(|| crate_name.lib_ident(), str::to_owned);
     let raw = item_path.segments();
     let lib_ident = crate_name.lib_ident();
     let mut normalized = Vec::with_capacity(raw.len() + 1);

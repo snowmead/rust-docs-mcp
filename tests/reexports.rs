@@ -10,10 +10,11 @@ use rmcp::model::ContentBlock;
 use rust_docs_mcp::cache::{CacheSlot, DEFAULT_LRU_CAPACITY, DocsCache, write_atomic};
 use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::{DocsRsClient, Endpoints};
-use rust_docs_mcp::domain::CrateName;
+use rust_docs_mcp::domain::{CrateName, CrateVersion};
 use rust_docs_mcp::mcp::McpServer;
 use rust_docs_mcp::query::IncludeSection;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
@@ -38,14 +39,19 @@ impl MockRegistry {
 
     fn server(&self) -> (TempDir, McpServer) {
         let dir = TempDir::new().unwrap();
-        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let server = self.server_with_dir(dir.path());
+        (dir, server)
+    }
+
+    fn server_with_dir(&self, dir: &Path) -> McpServer {
+        let cache = DocsCache::new(dir.to_path_buf(), DEFAULT_LRU_CAPACITY);
         let endpoints = Endpoints {
             index: self.http.url(),
             docs: self.http.url(),
             archive: self.http.url(),
         };
         let client = DocsRsClient::with_endpoints(endpoints).unwrap();
-        (dir, McpServer::new(cache, client))
+        McpServer::new(cache, client)
     }
 
     fn requests(&self) -> Vec<String> {
@@ -220,7 +226,7 @@ async fn glob_named_mixed_and_multi_glob_same_crate_reexports_resolve_with_links
     let reg = MockRegistry::start(routes);
     let (_dir, server) = reg.server();
 
-    // 1. Glob re-export (`clap::Command` shape) + resource link points to resolved crate.
+    // 1. Glob re-export (`clap::Command` shape): title is asked path, subtitle names defining crate, resource link points to resolved crate.
     let cmd_res = server
         .get_item(Parameters(get_item_params("facade", "facade::Command")))
         .await
@@ -230,9 +236,7 @@ async fn glob_named_mixed_and_multi_glob_same_crate_reexports_resolve_with_links
         other => panic!("expected text content, got {other:?}"),
     };
     assert!(
-        cmd_md.starts_with(
-            "# dep_builder::Command\n\n*struct in dep_builder 4.6.10, re-exported as `facade::Command`*"
-        ),
+        cmd_md.starts_with("# facade::Command\n\n*struct re-exported from dep_builder 4.6.10*"),
         "got:\n{cmd_md}"
     );
     let uris: Vec<&str> = cmd_res
@@ -254,9 +258,8 @@ async fn glob_named_mixed_and_multi_glob_same_crate_reexports_resolve_with_links
         .await
         .unwrap();
     assert!(
-        stream_md.starts_with(
-            "# dep_util::stream::StreamExt\n\n*trait in dep-util 0.3.5, re-exported as `facade::stream::StreamExt`*"
-        ),
+        stream_md
+            .starts_with("# facade::stream::StreamExt\n\n*trait re-exported from dep-util 0.3.5*"),
         "got:\n{stream_md}"
     );
 
@@ -266,9 +269,7 @@ async fn glob_named_mixed_and_multi_glob_same_crate_reexports_resolve_with_links
         .await
         .unwrap();
     assert!(
-        main_md.starts_with(
-            "# dep_macros::main\n\n*proc macro in dep-macros 2.1.0, re-exported as `facade::main`*"
-        ),
+        main_md.starts_with("# facade::main\n\n*proc macro re-exported from dep-macros 2.1.0*"),
         "got:\n{main_md}"
     );
 
@@ -287,7 +288,7 @@ async fn glob_named_mixed_and_multi_glob_same_crate_reexports_resolve_with_links
     );
     assert!(
         inst_md.contains(
-            "---\n\n# dep_macros::instrument\n\n*proc macro in dep-macros 2.1.0, re-exported as `facade::instrument`*"
+            "---\n\n# facade::instrument\n\n*proc macro re-exported from dep-macros 2.1.0*"
         ),
         "got:\n{inst_md}"
     );
@@ -313,9 +314,7 @@ async fn glob_named_mixed_and_multi_glob_same_crate_reexports_resolve_with_links
         .await
         .unwrap();
     assert!(
-        beta_md.starts_with(
-            "# dep_util::beta::BetaItem\n\n*struct in dep-util 0.3.5, re-exported as `facade::BetaItem`*"
-        ),
+        beta_md.starts_with("# facade::BetaItem\n\n*struct re-exported from dep-util 0.3.5*"),
         "got:\n{beta_md}"
     );
 
@@ -330,26 +329,30 @@ async fn glob_named_mixed_and_multi_glob_same_crate_reexports_resolve_with_links
 }
 
 #[tokio::test]
-async fn renamed_package_and_semver_selection_picks_newest_matching_non_yanked() {
+async fn renamed_package_and_exact_pin_satisfy_all_normal_dep_records() {
     let facade_json = r#"{
         "root": 0,
         "format_version": 53,
         "index": {
             "0": { "id": 0, "crate_id": 0, "name": "facade", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1, 2] } } },
             "1": { "id": 1, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "alias_dep::Thing", "name": "Thing", "id": 90, "is_glob": false } } },
-            "2": { "id": 2, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "custom_lib::Other", "name": "Other", "id": 91, "is_glob": false } } }
+            "2": { "id": 2, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_derive::Serialize", "name": "Serialize", "id": 91, "is_glob": false } } }
         },
         "paths": {
             "0": { "crate_id": 0, "path": ["facade"], "kind": "module" },
             "90": { "crate_id": 1, "path": ["real_pkg", "Thing"], "kind": "struct" },
-            "91": { "crate_id": 2, "path": ["custom_lib", "Other"], "kind": "struct" }
+            "91": { "crate_id": 2, "path": ["dep_derive", "Serialize"], "kind": "proc_derive" }
         }
     }"#;
 
+    // `dep_derive` has both an unconditional `^1` record and a `cfg(any())` `=1.0.219` pin
+    // (the `serde 1.0.219` workspace-pin shape). Resolution must satisfy all normal records
+    // and pick `1.0.219`, not `1.0.230`.
     let facade_deps = r#"
         {"name":"alias_dep","package":"real-pkg","req":"1.0.0","kind":"normal"},
-        {"name":"custom_lib","package":"other-pkg","req":"^0.5","kind":"normal"},
-        {"name":"real-pkg","req":"^2.0","kind":"dev"}
+        {"name":"real-pkg","req":"^2.0","kind":"dev"},
+        {"name":"dep_derive","req":"^1","kind":"normal","target":null},
+        {"name":"dep_derive","req":"=1.0.219","kind":"normal","target":"cfg(any())"}
     "#;
     let real_index = [
         index_line("real-pkg", "1.0.0", false, "", None),
@@ -358,17 +361,34 @@ async fn renamed_package_and_semver_selection_picks_newest_matching_non_yanked()
         index_line("real-pkg", "2.0.0", false, "", None),
     ]
     .join("\n");
+    let derive_index = [
+        index_line("dep_derive", "1.0.219", false, "", None),
+        index_line("dep_derive", "1.0.230", false, "", None),
+    ]
+    .join("\n");
+    let derive_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "dep_derive", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1] } } },
+            "1": { "id": 1, "crate_id": 0, "name": "Serialize", "visibility": "public", "docs": "Pinned 1.0.219 derive.", "inner": { "proc_macro": { "kind": "derive", "helpers": [] } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["dep_derive"], "kind": "module" },
+            "1": { "crate_id": 0, "path": ["dep_derive", "Serialize"], "kind": "proc_derive" }
+        }
+    }"#;
 
     let mut routes = HashMap::new();
     routes.insert(
         index_route("facade"),
         response(
             "200 OK",
-            index_line("facade", "1.0.0", false, facade_deps, None).as_bytes(),
+            index_line("facade", "1.0.219", false, facade_deps, None).as_bytes(),
         ),
     );
     routes.insert(
-        docs_route("facade", "1.0.0"),
+        docs_route("facade", "1.0.219"),
         response("200 OK", facade_json.as_bytes()),
     );
     routes.insert(
@@ -383,18 +403,12 @@ async fn renamed_package_and_semver_selection_picks_newest_matching_non_yanked()
         ),
     );
     routes.insert(
-        index_route("other-pkg"),
-        response(
-            "200 OK",
-            index_line("other-pkg", "0.5.4", false, "", None).as_bytes(),
-        ),
+        index_route("dep_derive"),
+        response("200 OK", derive_index.as_bytes()),
     );
     routes.insert(
-        docs_route("other-pkg", "0.5.4"),
-        response(
-            "200 OK",
-            struct_crate_json("custom_lib", "Other", "Custom lib name.", None).as_bytes(),
-        ),
+        docs_route("dep_derive", "1.0.219"),
+        response("200 OK", derive_json.as_bytes()),
     );
 
     let reg = MockRegistry::start(routes);
@@ -405,26 +419,112 @@ async fn renamed_package_and_semver_selection_picks_newest_matching_non_yanked()
         .await
         .unwrap();
     assert!(
-        thing.starts_with(
-            "# real_pkg::Thing\n\n*struct in real-pkg 1.2.0, re-exported as `facade::Thing`*"
-        ),
+        thing.starts_with("# facade::Thing\n\n*struct re-exported from real-pkg 1.2.0*"),
         "got:\n{thing}"
     );
 
-    let other = server
-        .lookup_item(get_item_params("facade", "facade::Other"))
+    let pinned = server
+        .lookup_item(get_item_params("facade", "facade::Serialize"))
         .await
         .unwrap();
     assert!(
-        other.starts_with(
-            "# custom_lib::Other\n\n*struct in other-pkg 0.5.4, re-exported as `facade::Other`*"
-        ),
-        "got:\n{other}"
+        pinned
+            .starts_with("# facade::Serialize\n\n*proc macro re-exported from dep_derive 1.0.219*"),
+        "got:\n{pinned}"
     );
 }
 
 #[tokio::test]
-async fn multi_hop_chain_bounds_at_three_hops_and_cycles_terminate() {
+async fn hop_with_local_and_external_match_follows_external_use_too() {
+    // `bevy::ecs::system::SystemParam` shape:
+    // `facade` globs `mid::*`; `mid` globs `ecs::*`; `ecs` defines `trait SystemParam` AND
+    // `pub use ecs_macros::SystemParam;`. Hop 2 must return BOTH the trait and the derive macro.
+    let ecs_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "ecs", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1, 2] } } },
+            "1": { "id": 1, "crate_id": 0, "name": "SystemParam", "visibility": "public", "docs": "Param trait.", "inner": { "trait": { "is_auto": false, "is_unsafe": false, "items": [], "generics": { "params": [], "where_predicates": [] }, "bounds": [], "implementations": [] } } },
+            "2": { "id": 2, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "ecs_macros::SystemParam", "name": "SystemParam", "id": 90, "is_glob": false } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["ecs"], "kind": "module" },
+            "1": { "crate_id": 0, "path": ["ecs", "SystemParam"], "kind": "trait" },
+            "90": { "crate_id": 1, "path": ["ecs_macros", "SystemParam"], "kind": "proc_derive" }
+        }
+    }"#;
+    let ecs_macros_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "ecs_macros", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1] } } },
+            "1": { "id": 1, "crate_id": 0, "name": "SystemParam", "visibility": "public", "docs": "Param derive.", "inner": { "proc_macro": { "kind": "derive", "helpers": [] } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["ecs_macros"], "kind": "module" },
+            "1": { "crate_id": 0, "path": ["ecs_macros", "SystemParam"], "kind": "proc_derive" }
+        }
+    }"#;
+
+    let mut routes = HashMap::new();
+    for (curr, dep) in [
+        ("facade", r#"{"name":"mid","req":"^1.0","kind":"normal"}"#),
+        ("mid", r#"{"name":"ecs","req":"^1.0","kind":"normal"}"#),
+        (
+            "ecs",
+            r#"{"name":"ecs_macros","req":"^1.0","kind":"normal"}"#,
+        ),
+        ("ecs_macros", ""),
+    ] {
+        routes.insert(
+            index_route(curr),
+            response(
+                "200 OK",
+                index_line(curr, "1.0.0", false, dep, None).as_bytes(),
+            ),
+        );
+    }
+    routes.insert(
+        docs_route("facade", "1.0.0"),
+        response(
+            "200 OK",
+            glob_reexport_crate_json("facade", "mid").as_bytes(),
+        ),
+    );
+    routes.insert(
+        docs_route("mid", "1.0.0"),
+        response("200 OK", glob_reexport_crate_json("mid", "ecs").as_bytes()),
+    );
+    routes.insert(
+        docs_route("ecs", "1.0.0"),
+        response("200 OK", ecs_json.as_bytes()),
+    );
+    routes.insert(
+        docs_route("ecs_macros", "1.0.0"),
+        response("200 OK", ecs_macros_json.as_bytes()),
+    );
+
+    let reg = MockRegistry::start(routes);
+    let (_dir, server) = reg.server();
+
+    let md = server
+        .lookup_item(get_item_params("facade", "facade::SystemParam"))
+        .await
+        .unwrap();
+    assert!(
+        md.contains("# facade::SystemParam\n\n*trait re-exported from ecs 1.0.0*"),
+        "missing trait:\n{md}"
+    );
+    assert!(
+        md.contains(
+            "---\n\n# facade::SystemParam\n\n*proc macro re-exported from ecs_macros 1.0.0*"
+        ),
+        "missing derive macro:\n{md}"
+    );
+}
+
+#[tokio::test]
+async fn multi_hop_chain_bounds_depth_and_attempts_and_cycles_terminate() {
     let mut routes = HashMap::new();
     for (curr, next) in [
         ("hop0", "hop1"),
@@ -469,7 +569,6 @@ async fn multi_hop_chain_bounds_at_three_hops_and_cycles_terminate() {
             glob_reexport_crate_json("hop2", "hop3").as_bytes(),
         ),
     );
-    // hop3 defines `ThreeHops` and globs `hop4::*` (which defines `FourHops`).
     let hop3_json = r#"{
         "root": 0,
         "format_version": 53,
@@ -497,65 +596,100 @@ async fn multi_hop_chain_bounds_at_three_hops_and_cycles_terminate() {
     );
 
     // Cycle: cyc_a <-> cyc_b
+    for (curr, next) in [("cyc_a", "cyc_b"), ("cyc_b", "cyc_a")] {
+        let dep = format!(r#"{{"name":"{next}","req":"^1.0","kind":"normal"}}"#);
+        routes.insert(
+            index_route(curr),
+            response(
+                "200 OK",
+                index_line(curr, "1.0.0", false, &dep, None).as_bytes(),
+            ),
+        );
+        routes.insert(
+            docs_route(curr, "1.0.0"),
+            response("200 OK", glob_reexport_crate_json(curr, next).as_bytes()),
+        );
+    }
+
+    // Attempt budget: 10 glob re-exports (`wide_1`..`wide_10`), only `wide_10` has `LateItem`.
+    // Attempt cap (8) must stop before fetching `wide_9` or `wide_10`.
+    let mut wide_items = Vec::new();
+    let mut wide_index_entries = Vec::new();
+    let mut wide_paths = Vec::new();
+    let mut wide_deps = Vec::new();
+    for i in 1..=10 {
+        let dep = format!("wide_{i}");
+        wide_items.push(i.to_string());
+        wide_index_entries.push(format!(
+            r#""{i}": {{ "id": {i}, "crate_id": 0, "name": null, "visibility": "public", "inner": {{ "use": {{ "source": "{dep}", "name": "{dep}", "id": {}, "is_glob": true }} }} }}"#,
+            100 + i
+        ));
+        wide_paths.push(format!(
+            r#""{}": {{ "crate_id": {i}, "path": ["{dep}"], "kind": "module" }}"#,
+            100 + i
+        ));
+        wide_deps.push(format!(
+            r#"{{"name":"{dep}","req":"^1.0","kind":"normal"}}"#
+        ));
+        routes.insert(
+            index_route(&dep),
+            response(
+                "200 OK",
+                index_line(&dep, "1.0.0", false, "", None).as_bytes(),
+            ),
+        );
+        let item_name = if i == 10 { "LateItem" } else { "Other" };
+        routes.insert(
+            docs_route(&dep, "1.0.0"),
+            response(
+                "200 OK",
+                struct_crate_json(&dep, item_name, "Wide dep.", None).as_bytes(),
+            ),
+        );
+    }
+    let wide_json = format!(
+        r#"{{
+            "root": 0,
+            "format_version": 53,
+            "index": {{
+                "0": {{ "id": 0, "crate_id": 0, "name": "wide", "visibility": "public", "inner": {{ "module": {{ "is_crate": true, "items": [{}] }} }} }},
+                {}
+            }},
+            "paths": {{
+                "0": {{ "crate_id": 0, "path": ["wide"], "kind": "module" }},
+                {}
+            }}
+        }}"#,
+        wide_items.join(","),
+        wide_index_entries.join(","),
+        wide_paths.join(","),
+    );
     routes.insert(
-        index_route("cyc_a"),
+        index_route("wide"),
         response(
             "200 OK",
-            index_line(
-                "cyc_a",
-                "1.0.0",
-                false,
-                r#"{"name":"cyc_b","req":"^1.0","kind":"normal"}"#,
-                None,
-            )
-            .as_bytes(),
+            index_line("wide", "1.0.0", false, &wide_deps.join(","), None).as_bytes(),
         ),
     );
     routes.insert(
-        index_route("cyc_b"),
-        response(
-            "200 OK",
-            index_line(
-                "cyc_b",
-                "1.0.0",
-                false,
-                r#"{"name":"cyc_a","req":"^1.0","kind":"normal"}"#,
-                None,
-            )
-            .as_bytes(),
-        ),
-    );
-    routes.insert(
-        docs_route("cyc_a", "1.0.0"),
-        response(
-            "200 OK",
-            glob_reexport_crate_json("cyc_a", "cyc_b").as_bytes(),
-        ),
-    );
-    routes.insert(
-        docs_route("cyc_b", "1.0.0"),
-        response(
-            "200 OK",
-            glob_reexport_crate_json("cyc_b", "cyc_a").as_bytes(),
-        ),
+        docs_route("wide", "1.0.0"),
+        response("200 OK", wide_json.as_bytes()),
     );
 
     let reg = MockRegistry::start(routes);
     let (_dir, server) = reg.server();
 
-    // 3 hops succeed.
+    // 1. 3 hops succeed.
     let three = server
         .lookup_item(get_item_params("hop0", "hop0::ThreeHops"))
         .await
         .unwrap();
     assert!(
-        three.starts_with(
-            "# hop3::ThreeHops\n\n*struct in hop3 1.0.0, re-exported as `hop0::ThreeHops`*"
-        ),
+        three.starts_with("# hop0::ThreeHops\n\n*struct re-exported from hop3 1.0.0*"),
         "got:\n{three}"
     );
 
-    // 4th hop is not followed and falls back to the original hint.
+    // 2. 4th hop is not followed and falls back to the original hint.
     let four_err = server
         .lookup_item(get_item_params("hop0", "hop0::FourHops"))
         .await
@@ -568,7 +702,7 @@ async fn multi_hop_chain_bounds_at_three_hops_and_cycles_terminate() {
         reg.requests()
     );
 
-    // Cycle terminates cleanly and falls back to the original hint without re-fetching cyc_a.
+    // 3. Cycle terminates cleanly and falls back to the original hint without re-fetching cyc_a.
     let cyc_err = server
         .lookup_item(get_item_params("cyc_a", "cyc_a::Missing"))
         .await
@@ -581,6 +715,287 @@ async fn multi_hop_chain_bounds_at_three_hops_and_cycles_terminate() {
         .filter(|r| *r == "/crate/cyc_a/1.0.0/json")
         .count();
     assert_eq!(cyc_a_docs, 1, "requests: {:?}", reg.requests());
+
+    // 4. Attempt cap stops after 8 dep loads and never fetches `wide_9` or `wide_10`.
+    let wide_err = server
+        .lookup_item(get_item_params("wide", "wide::LateItem"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(wide_err.contains("`wide_1::*`"), "got:\n{wide_err}");
+    assert!(
+        !reg.requests()
+            .iter()
+            .any(|r| r.contains("wide_9") || r.contains("wide_10")),
+        "attempt cap should stop before wide_9/wide_10: {:?}",
+        reg.requests()
+    );
+}
+
+#[tokio::test]
+async fn warm_cache_resolves_offline_and_remembers_index_and_docs_failures() {
+    let mut routes = HashMap::new();
+    let facade_deps = r#"{"name":"dep_builder","req":"^4.6","kind":"normal"}"#;
+    routes.insert(
+        index_route("facade"),
+        response(
+            "200 OK",
+            index_line("facade", "1.0.0", false, facade_deps, None).as_bytes(),
+        ),
+    );
+    routes.insert(
+        docs_route("facade", "1.0.0"),
+        response(
+            "200 OK",
+            glob_reexport_crate_json("facade", "dep_builder").as_bytes(),
+        ),
+    );
+    routes.insert(
+        index_route("dep_builder"),
+        response(
+            "200 OK",
+            index_line("dep_builder", "4.6.10", false, "", None).as_bytes(),
+        ),
+    );
+    routes.insert(
+        docs_route("dep_builder", "4.6.10"),
+        response(
+            "200 OK",
+            struct_crate_json("dep_builder", "Command", "CLI builder.", None).as_bytes(),
+        ),
+    );
+
+    let reg = MockRegistry::start(routes);
+    let (dir, server) = reg.server();
+
+    // 1. Warm the cache by resolving `facade::Command` once (persists `deps.json` beside `docs.json`).
+    let cold = server
+        .lookup_item(get_item_params("facade", "facade::Command"))
+        .await
+        .unwrap();
+    assert!(
+        cold.starts_with("# facade::Command\n\n*struct re-exported from dep_builder 4.6.10*"),
+        "got:\n{cold}"
+    );
+
+    // 2. Fresh `McpServer` over the same cache dir with an all-404 network resolves with ZERO HTTP requests.
+    let offline = MockRegistry::start(HashMap::new());
+    let offline_server = offline.server_with_dir(dir.path());
+    let warm = offline_server
+        .lookup_item(get_item_params("facade", "facade::Command"))
+        .await
+        .unwrap();
+    assert_eq!(warm, cold);
+    assert!(
+        offline.requests().is_empty(),
+        "warm cached lookup must make 0 network requests, got: {:?}",
+        offline.requests()
+    );
+
+    // 3. Pre-cached crate WITHOUT `deps.json` + failing index: makes 1 index request, remembers failure, falls back cleanly.
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let pre_name: CrateName = "precached".parse().unwrap();
+    let pre_ver = CrateVersion::new("0.1.0".parse().unwrap());
+    let pre_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "precached", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1] } } },
+            "1": { "id": 1, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "missing_dep::Item", "name": "Item", "id": 90, "is_glob": false } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["precached"], "kind": "module" },
+            "90": { "crate_id": 1, "path": ["missing_dep", "Item"], "kind": "struct" }
+        }
+    }"#;
+    write_atomic(
+        &cache.crate_json_path(&pre_name, &pre_ver),
+        pre_json.as_bytes(),
+    )
+    .unwrap();
+
+    let first = offline_server
+        .lookup_item(get_item_params("precached", "precached::Item"))
+        .await
+        .unwrap();
+    assert!(
+        first.contains("pub use missing_dep::Item;"),
+        "got:\n{first}"
+    );
+    let reqs_after_first = offline.requests().len();
+    assert_eq!(reqs_after_first, 1, "requests: {:?}", offline.requests());
+
+    let second = offline_server
+        .lookup_item(get_item_params("precached", "precached::Item"))
+        .await
+        .unwrap();
+    assert_eq!(second, first);
+    assert_eq!(
+        offline.requests().len(),
+        reqs_after_first,
+        "failed index fetch must be remembered for the process: {:?}",
+        offline.requests()
+    );
+
+    // 4. Batch of 25 typos against a dep whose docs.rs fails makes only 1 docs.rs request.
+    let mut bad_routes = HashMap::new();
+    bad_routes.insert(
+        index_route("broken"),
+        response(
+            "200 OK",
+            index_line(
+                "broken",
+                "1.0.0",
+                false,
+                r#"{"name":"no_docs","req":"^1.0","kind":"normal"}"#,
+                None,
+            )
+            .as_bytes(),
+        ),
+    );
+    bad_routes.insert(
+        docs_route("broken", "1.0.0"),
+        response(
+            "200 OK",
+            glob_reexport_crate_json("broken", "no_docs").as_bytes(),
+        ),
+    );
+    bad_routes.insert(
+        index_route("no_docs"),
+        response(
+            "200 OK",
+            index_line("no_docs", "1.0.0", false, "", None).as_bytes(),
+        ),
+    );
+    let bad_reg = MockRegistry::start(bad_routes);
+    let (_dir2, bad_server) = bad_reg.server();
+    let mut batch = get_item_params("broken", "broken::Missing0");
+    batch.path = None;
+    batch.items = Some((0..25).map(|i| format!("broken::Missing{i}")).collect());
+    let _ = bad_server.lookup_item(batch).await.unwrap_err();
+    let no_docs_fetches = bad_reg
+        .requests()
+        .iter()
+        .filter(|r| *r == "/crate/no_docs/1.0.0/json")
+        .count();
+    assert_eq!(
+        no_docs_fetches,
+        1,
+        "25 typos must only try failed dep docs once: {:?}",
+        bad_reg.requests()
+    );
+}
+
+#[tokio::test]
+async fn batch_source_only_preserves_one_error_block_per_target_and_reads_reexport_source() {
+    let archive = crate_archive(
+        "dep_builder-4.6.10",
+        &[("src/cmd.rs", "/// Builder entry.\npub struct Command;\n")],
+    );
+    let cksum = sha256_hex(&archive);
+    let dep_json = struct_crate_json(
+        "dep_builder",
+        "Command",
+        "Builder entry.",
+        Some(r#"{"filename":"src/cmd.rs","begin":[2,0],"end":[2,19]}"#),
+    );
+
+    // `facade` has:
+    // - `facade::dual`: two local items, one with readable span and one with missing span (`src/missing.rs`)
+    // - `facade::Command`: glob re-exported from `dep_builder` (readable span in `dep_builder`'s archive)
+    let facade_archive = crate_archive("facade-1.0.0", &[("src/lib.rs", "pub fn dual() {}\n")]);
+    let facade_cksum = sha256_hex(&facade_archive);
+    let facade_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "facade", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1, 2, 3] } } },
+            "1": { "id": 1, "crate_id": 0, "name": "dual", "visibility": "public", "span": {"filename":"src/lib.rs","begin":[1,0],"end":[1,16]}, "inner": { "function": { "sig": { "inputs": [], "output": null, "is_c_variadic": false }, "generics": { "params": [], "where_predicates": [] }, "header": { "is_const": false, "is_unsafe": false, "is_async": false, "abi": "Rust" }, "has_body": true } } },
+            "2": { "id": 2, "crate_id": 0, "name": "dual", "visibility": "public", "span": {"filename":"src/missing.rs","begin":[1,0],"end":[1,10]}, "inner": { "module": { "is_crate": false, "items": [] } } },
+            "3": { "id": 3, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_builder", "name": "dep_builder", "id": 90, "is_glob": true } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["facade"], "kind": "module" },
+            "1": { "crate_id": 0, "path": ["facade", "dual"], "kind": "function" },
+            "2": { "crate_id": 0, "path": ["facade", "dual"], "kind": "module" },
+            "90": { "crate_id": 1, "path": ["dep_builder"], "kind": "module" }
+        }
+    }"#;
+
+    let facade_deps = r#"{"name":"dep_builder","req":"^4.6","kind":"normal"}"#;
+    let mut routes = HashMap::new();
+    routes.insert(
+        index_route("facade"),
+        response(
+            "200 OK",
+            index_line("facade", "1.0.0", false, facade_deps, Some(&facade_cksum)).as_bytes(),
+        ),
+    );
+    routes.insert(
+        docs_route("facade", "1.0.0"),
+        response("200 OK", facade_json.as_bytes()),
+    );
+    routes.insert(
+        "/facade/facade-1.0.0.crate".to_owned(),
+        response("200 OK", &facade_archive),
+    );
+    routes.insert(
+        index_route("dep_builder"),
+        response(
+            "200 OK",
+            index_line("dep_builder", "4.6.10", false, "", Some(&cksum)).as_bytes(),
+        ),
+    );
+    routes.insert(
+        docs_route("dep_builder", "4.6.10"),
+        response("200 OK", dep_json.as_bytes()),
+    );
+    routes.insert(
+        "/dep_builder/dep_builder-4.6.10.crate".to_owned(),
+        response("200 OK", &archive),
+    );
+
+    let reg = MockRegistry::start(routes);
+    let (_dir, server) = reg.server();
+
+    // Batch with `include: ["source"]` only: `facade::dual` has 1 readable + 1 missing span,
+    // so it must emit ONE error block (no surviving `pub fn dual` block!), followed by `facade::Command`.
+    let mut params = get_item_params("facade", "facade::dual");
+    params.path = None;
+    params.items = Some(vec![
+        "facade::dual".to_owned(),
+        "facade::Command".to_owned(),
+    ]);
+    params.include = Some(vec![IncludeSection::Source]);
+    let md = server.lookup_item(params).await.unwrap();
+    let sections: Vec<&str> = md.split("\n\n---\n\n").collect();
+    assert_eq!(
+        sections.len(),
+        2,
+        "expected 1 error block + 1 ok block:\n{md}"
+    );
+    assert!(
+        sections[0].starts_with("# facade::dual\n\n*Error:"),
+        "expected single error block for dual:\n{}",
+        sections[0]
+    );
+    assert!(
+        !sections[0].contains("pub fn dual"),
+        "surviving item must not leak on source-only target error:\n{}",
+        sections[0]
+    );
+    assert!(
+        sections[1]
+            .starts_with("# facade::Command\n\n*struct re-exported from dep_builder 4.6.10*"),
+        "got:\n{}",
+        sections[1]
+    );
+    assert!(
+        sections[1].contains("pub struct Command;"),
+        "got:\n{}",
+        sections[1]
+    );
+    assert!(sections[1].contains("src/cmd.rs"), "got:\n{}", sections[1]);
 }
 
 #[tokio::test]
@@ -641,7 +1056,6 @@ async fn hop_failures_stdlib_and_path_sources_fall_back_cleanly() {
     let reg = MockRegistry::start(routes);
     let (dir, server) = reg.server();
 
-    // 1. Target crate missing on docs.rs -> keeps original `pub use` answer, never errors.
     let no_docs = server
         .lookup_item(get_item_params("facade", "facade::Item"))
         .await
@@ -651,7 +1065,6 @@ async fn hop_failures_stdlib_and_path_sources_fall_back_cleanly() {
         "# facade::Item\n\n*re-export in facade 1.0.0*\n\n```rust\npub use no_docs::Item;\n```"
     );
 
-    // 2. Target crate exceeds byte cap -> keeps original `pub use` answer.
     let too_big = server
         .lookup_item(get_item_params("facade", "facade::Huge"))
         .await
@@ -661,7 +1074,6 @@ async fn hop_failures_stdlib_and_path_sources_fall_back_cleanly() {
         "# facade::Huge\n\n*re-export in facade 1.0.0*\n\n```rust\npub use too_big::Huge;\n```"
     );
 
-    // 3. Stdlib re-export -> zero extra HTTP requests, keeps original answer/stdlib hint.
     let req_before_std = reg.requests().len();
     let std_item = server
         .lookup_item(get_item_params("facade", "facade::Debug"))
@@ -679,7 +1091,6 @@ async fn hop_failures_stdlib_and_path_sources_fall_back_cleanly() {
     assert!(std_miss.contains("standard library"), "got:\n{std_miss}");
     assert_eq!(reg.requests().len(), req_before_std);
 
-    // 4. Local path source -> zero HTTP requests, keeps today's hint.
     let local_dir = TempDir::new().unwrap();
     let local_canon = local_dir.path().canonicalize().unwrap();
     let slot = CacheSlot::path(&local_canon);
@@ -709,66 +1120,4 @@ async fn hop_failures_stdlib_and_path_sources_fall_back_cleanly() {
         .to_string();
     assert!(path_err.contains("`dep_builder::*`"), "got:\n{path_err}");
     assert_eq!(reg.requests().len(), req_before_path);
-}
-
-#[tokio::test]
-async fn include_source_reads_from_resolved_target_crate() {
-    let archive = crate_archive(
-        "dep_builder-4.6.10",
-        &[("src/cmd.rs", "/// Builder entry.\npub struct Command;\n")],
-    );
-    let cksum = sha256_hex(&archive);
-    let dep_json = struct_crate_json(
-        "dep_builder",
-        "Command",
-        "Builder entry.",
-        Some(r#"{"filename":"src/cmd.rs","begin":[2,0],"end":[2,19]}"#),
-    );
-    let facade_deps = r#"{"name":"dep_builder","req":"^4.6","kind":"normal"}"#;
-
-    let mut routes = HashMap::new();
-    routes.insert(
-        index_route("facade"),
-        response(
-            "200 OK",
-            index_line("facade", "1.0.0", false, facade_deps, None).as_bytes(),
-        ),
-    );
-    routes.insert(
-        docs_route("facade", "1.0.0"),
-        response(
-            "200 OK",
-            glob_reexport_crate_json("facade", "dep_builder").as_bytes(),
-        ),
-    );
-    routes.insert(
-        index_route("dep_builder"),
-        response(
-            "200 OK",
-            index_line("dep_builder", "4.6.10", false, "", Some(&cksum)).as_bytes(),
-        ),
-    );
-    routes.insert(
-        docs_route("dep_builder", "4.6.10"),
-        response("200 OK", dep_json.as_bytes()),
-    );
-    routes.insert(
-        "/dep_builder/dep_builder-4.6.10.crate".to_owned(),
-        response("200 OK", &archive),
-    );
-
-    let reg = MockRegistry::start(routes);
-    let (_dir, server) = reg.server();
-
-    let mut params = get_item_params("facade", "facade::Command");
-    params.include = Some(vec![IncludeSection::Signature, IncludeSection::Source]);
-    let md = server.lookup_item(params).await.unwrap();
-    assert!(
-        md.starts_with(
-            "# dep_builder::Command\n\n*struct in dep_builder 4.6.10, re-exported as `facade::Command`*"
-        ),
-        "got:\n{md}"
-    );
-    assert!(md.contains("pub struct Command;"), "missing source:\n{md}");
-    assert!(md.contains("src/cmd.rs"), "missing source path:\n{md}");
 }

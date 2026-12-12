@@ -509,13 +509,7 @@ async fn get_item_returns_every_item_sharing_a_path_and_keeps_id_and_single_unch
     let json_path = cache.crate_json_path(&name, &version);
     write_atomic(&json_path, json).unwrap();
 
-    let http = MockHttp::start(|_| response("404 Not Found", b""));
-    let endpoints = Endpoints {
-        index: http.url(),
-        docs: http.url(),
-        archive: http.url(),
-    };
-    let server = McpServer::new(cache, DocsRsClient::with_endpoints(endpoints).unwrap());
+    let server = McpServer::new(cache, DocsRsClient::new().unwrap());
     let lookup = |path: &str| {
         let mut p = get_item_params("collide", path);
         p.version = Some("0.1.0".to_owned());
@@ -837,13 +831,7 @@ async fn get_item_source_inclusion_and_target_validation() {
     lines[163] = "}".to_owned();
     fs::write(&src_file, lines.join("\n")).unwrap();
 
-    let http = MockHttp::start(|_| response("404 Not Found", b""));
-    let endpoints = Endpoints {
-        index: http.url(),
-        docs: http.url(),
-        archive: http.url(),
-    };
-    let server = McpServer::new(cache, DocsRsClient::with_endpoints(endpoints).unwrap());
+    let server = McpServer::new(cache, DocsRsClient::new().unwrap());
     let mut p = get_item_params("semver", "75");
     p.version = Some("1.0.28".to_owned());
     p.include = Some(vec![IncludeSection::Signature, IncludeSection::Source]);
@@ -1012,13 +1000,7 @@ async fn get_item_include_source_uses_git_and_path_slot_roots() {
     )
     .unwrap();
 
-    let http = MockHttp::start(|_| response("404 Not Found", b""));
-    let endpoints = Endpoints {
-        index: http.url(),
-        docs: http.url(),
-        archive: http.url(),
-    };
-    let server = McpServer::new(cache, DocsRsClient::with_endpoints(endpoints).unwrap());
+    let server = McpServer::new(cache, DocsRsClient::new().unwrap());
 
     let mut p = get_item_params("semver", "75");
     p.include = Some(vec![IncludeSection::Source]);

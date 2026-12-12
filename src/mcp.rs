@@ -29,7 +29,7 @@ use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
 use rmcp::task_manager::TaskManager;
 use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -245,6 +245,7 @@ struct ResolvedTarget {
     item_id: ItemId,
     path: String,
     reexported_as: Option<String>,
+    ext_hop: Option<ReexportHop>,
 }
 
 struct PendingTarget {
@@ -262,19 +263,17 @@ impl McpServer {
         &self,
         params: SearchItemsParams,
     ) -> Result<(String, search::SearchOutput), ToolError> {
-        let loaded = self
-            .load_crate(
-                &params.crate_name,
-                params.version.as_deref(),
-                params.source,
-                params.member.as_deref(),
-                FeatureFlags {
-                    features: params.features,
-                    no_default_features: params.no_default_features,
-                    all_features: params.all_features,
-                },
-            )
-            .await?;
+        let flags = FeatureFlags {
+            features: params.features,
+            no_default_features: params.no_default_features,
+            all_features: params.all_features,
+        };
+        let (c, v, m) = (
+            &params.crate_name,
+            params.version.as_deref(),
+            params.member.as_deref(),
+        );
+        let loaded = self.load_crate(c, v, params.source, m, flags).await?;
         tokio::task::spawn_blocking(move || {
             let index = loaded.krate.search_index(&loaded.target.name);
             let results = index.search(&SearchQuery {
@@ -336,27 +335,15 @@ impl McpServer {
         &self,
         params: GetItemParams,
     ) -> Result<RenderedItems, ToolError> {
+        let bad = |reason| Err(ToolError::from(QueryError::InvalidTarget { reason }));
         let raw_targets = match (params.path, params.items) {
             (Some(single), None) => vec![single],
-            (None, Some(batch)) if batch.len() > MAX_BATCH_ITEMS => {
-                return Err(QueryError::InvalidTarget {
-                    reason: "batch `items` exceeds maximum of 25 items per call",
-                }
-                .into());
+            (None, Some(b)) if b.len() > MAX_BATCH_ITEMS => {
+                return bad("batch `items` exceeds maximum of 25 items per call");
             }
             (None, Some(batch)) if !batch.is_empty() => batch,
-            (Some(_), Some(_)) => {
-                return Err(QueryError::InvalidTarget {
-                    reason: "specify either `path` or `items`, not both",
-                }
-                .into());
-            }
-            (None, None | Some(_)) => {
-                return Err(QueryError::InvalidTarget {
-                    reason: "specify `path` or a non-empty `items` list",
-                }
-                .into());
-            }
+            (Some(_), Some(_)) => return bad("specify either `path` or `items`, not both"),
+            (None, None | Some(_)) => return bad("specify `path` or a non-empty `items` list"),
         };
         let is_batch = raw_targets.len() > 1;
         let mut parsed_targets: Vec<Result<ItemSelector, DomainError>> = raw_targets
@@ -367,19 +354,17 @@ impl McpServer {
             return Err(parsed_targets.remove(0).unwrap_err().into());
         }
 
-        let loaded = self
-            .load_crate(
-                &params.crate_name,
-                params.version.as_deref(),
-                params.source,
-                params.member.as_deref(),
-                FeatureFlags {
-                    features: params.features,
-                    no_default_features: params.no_default_features,
-                    all_features: params.all_features,
-                },
-            )
-            .await?;
+        let flags = FeatureFlags {
+            features: params.features,
+            no_default_features: params.no_default_features,
+            all_features: params.all_features,
+        };
+        let (c, v, m) = (
+            &params.crate_name,
+            params.version.as_deref(),
+            params.member.as_deref(),
+        );
+        let loaded = self.load_crate(c, v, params.source, m, flags).await?;
 
         let sections = params
             .include
@@ -394,24 +379,25 @@ impl McpServer {
         for (raw, parsed) in raw_targets.into_iter().zip(parsed_targets) {
             let label = parsed.as_ref().map_or(raw, ToString::to_string);
             let result = match parsed {
-                Ok(sel) => self.resolve_selector(&loaded, &sel).await,
+                Ok(sel) => {
+                    let mut attempts = MAX_REEXPORT_ATTEMPTS;
+                    self.resolve_at_depth(loaded.clone(), sel, None, 0, &mut attempts)
+                        .await
+                }
                 Err(err) => Err(err.into()),
             };
             if want_source && let Ok(items) = &result {
+                let cache = &self.cache;
+                let src = &self.source;
                 for item in items {
                     let slot = &item.loaded.target.slot;
                     if let CacheSlot::Registry { name, version } = slot
                         && !source_errs.contains_key(slot)
                     {
-                        let err = sources::fetch_registry_source_if_missing(
-                            &self.cache,
-                            &self.source,
-                            name,
-                            version,
-                        )
-                        .await
-                        .err()
-                        .map(|e| format!("failed to fetch source archive ({e}); run `cache_crate` when online or build locally with Cargo"));
+                        let r =
+                            sources::fetch_registry_source_if_missing(cache, src, name, version)
+                                .await;
+                        let err = r.err().map(|e| format!("failed to fetch source archive ({e}); run `cache_crate` when online or build locally with Cargo"));
                         source_errs.insert(slot.clone(), err);
                     }
                 }
@@ -425,123 +411,142 @@ impl McpServer {
         .await?
     }
 
-    async fn resolve_selector(
+    async fn resolve_at_depth(
         &self,
-        root: &LoadedCrate,
-        selector: &ItemSelector,
+        loaded: LoadedCrate,
+        selector: ItemSelector,
+        reexported_as: Option<String>,
+        depth: usize,
+        attempts: &mut usize,
     ) -> Result<Vec<ResolvedTarget>, ToolError> {
-        let t = &root.target;
-        let id_paths = matches!(selector, ItemSelector::Id(_))
-            .then(|| root.krate.search_index(&t.name).id_paths());
-        let local_res =
-            query::resolve_selector_all(&root.krate, &t.name, &t.version, selector, id_paths);
-        let path = match selector {
-            ItemSelector::Path(path) if t.slot.is_registry() => path,
-            ItemSelector::Id(_) | ItemSelector::Path(_) => {
-                return Ok(resolved_targets(root, local_res?, None));
+        let can_hop = matches!(selector, ItemSelector::Path(_)) && loaded.target.slot.is_registry();
+        let parent = ResolvedCrate {
+            name: loaded.target.name.clone(),
+            version: loaded.target.version.clone(),
+        };
+        let via = reexported_as.clone().unwrap_or_else(|| match &selector {
+            ItemSelector::Path(p) => {
+                query::normalize_path(&loaded.krate, &parent.name, p).join("::")
             }
-        };
-        let norm = query::normalize_path(&root.krate, &t.name, path);
-        let via = norm.join("::");
-        let root_crate = ResolvedCrate {
-            name: t.name.clone(),
-            version: t.version.clone(),
-        };
-        let mut attempts = MAX_REEXPORT_ATTEMPTS;
-        match local_res {
-            Ok(found) => {
-                let mut out: Vec<ResolvedTarget> = Vec::with_capacity(found.len());
-                for r in found {
-                    let next = if let Some(hop) = query::external_use_hop(&root.krate, r.item, &[])
-                    {
-                        self.follow_hops(&root_crate, vec![hop], &via, &mut attempts)
+            ItemSelector::Id(_) => String::new(),
+        });
+        let res = tokio::task::spawn_blocking(move || {
+            let t = &loaded.target;
+            let k = &loaded.krate;
+            let id_paths =
+                matches!(selector, ItemSelector::Id(_)).then(|| k.search_index(&t.name).id_paths());
+            let is_path = matches!(selector, ItemSelector::Path(_));
+            query::resolve_selector_all(k, &t.name, &t.version, &selector, id_paths).map(|found| {
+                found
+                    .into_iter()
+                    .map(|r| ResolvedTarget {
+                        ext_hop: is_path
+                            .then(|| query::external_use_hop(k, r.item, &[]))
+                            .flatten(),
+                        loaded: loaded.clone(),
+                        item_id: r.item.id,
+                        path: r.path,
+                        reexported_as: reexported_as.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .await?;
+        match res {
+            Ok(items) if !can_hop => Ok(items),
+            Ok(items) if depth > 0 && items.iter().all(|r| r.ext_hop.is_some()) => {
+                let hops = items.into_iter().filter_map(|r| r.ext_hop).collect();
+                let err = || {
+                    QueryError::InvalidTarget {
+                        reason: "re-export hop unresolved",
+                    }
+                    .into()
+                };
+                self.try_hops(&parent, hops, &via, depth + 1, attempts)
+                    .await
+                    .ok_or_else(err)
+            }
+            Ok(items) => {
+                let mut out: Vec<ResolvedTarget> = Vec::with_capacity(items.len());
+                for mut item in items {
+                    let next = if let Some(h) = item.ext_hop.take() {
+                        self.try_hops(&parent, vec![h], &via, depth + 1, attempts)
                             .await
                     } else {
                         None
                     };
-                    for item in next.unwrap_or_else(|| resolved_targets(root, vec![r], None)) {
+                    for r in next.unwrap_or_else(|| vec![item]) {
                         if !out.iter().any(|e| {
-                            e.item_id == item.item_id
-                                && e.loaded.target.slot == item.loaded.target.slot
+                            e.item_id == r.item_id && e.loaded.target.slot == r.loaded.target.slot
                         }) {
-                            out.push(item);
+                            out.push(r);
                         }
                     }
                 }
                 Ok(out)
             }
-            Err(orig_err) => {
-                let hops = query::nearest_hops(&root.krate, &norm);
-                self.follow_hops(&root_crate, hops, &via, &mut attempts)
+            Err(err) if can_hop => {
+                let hops = match &err {
+                    QueryError::ItemNotFound {
+                        reexports,
+                        crate_name: _,
+                        version: _,
+                        selector: _,
+                    } => reexports.hops.clone(),
+                    QueryError::InvalidTarget { reason: _ } => Vec::new(),
+                };
+                self.try_hops(&parent, hops, &via, depth + 1, attempts)
                     .await
-                    .ok_or_else(|| orig_err.into())
+                    .ok_or_else(|| err.into())
             }
+            Err(err) => Err(err.into()),
         }
     }
 
-    async fn follow_hops(
+    async fn try_hops(
         &self,
-        root: &ResolvedCrate,
-        initial: Vec<ReexportHop>,
+        parent: &ResolvedCrate,
+        hops: Vec<ReexportHop>,
         via: &str,
+        next_depth: usize,
         attempts: &mut usize,
     ) -> Option<Vec<ResolvedTarget>> {
-        let mut visited = HashSet::from([(root.clone(), via.to_owned())]);
-        let mut stack = Vec::with_capacity(initial.len());
-        for hop in initial.into_iter().rev() {
-            stack.push(HopFrame {
-                parent: root.clone(),
-                hop,
-                depth: 1,
-            });
+        if next_depth > MAX_REEXPORT_HOPS {
+            return None;
         }
-        while *attempts > 0
-            && let Some(frame) = stack.pop()
-        {
-            let target_crate = &frame.hop.target.segments()[0];
-            let Some(dep) = self.source.resolve_dep(&frame.parent, target_crate).await else {
+        let s = &self.source;
+        let c = &self.cache;
+        for hop in hops {
+            let Some(target) = hop.target.segments().first() else {
                 continue;
             };
-            *attempts -= 1;
-            let ver = dep.spec.to_string();
-            let pkg = dep.package.as_str();
-            let flags = FeatureFlags::default();
-            let Ok(dep_loaded) = self.load_crate(pkg, Some(&ver), None, None, flags).await else {
+            let Some(dep) = s.resolve_dep(c, parent, target, attempts).await else {
                 continue;
             };
-            let res = ResolvedCrate {
-                name: dep_loaded.target.name.clone(),
-                version: dep_loaded.target.version.clone(),
-            };
-            if !visited.insert((res.clone(), frame.hop.target.to_string())) {
+            if s.is_dep_failed(&dep) {
                 continue;
             }
-            let krate = &dep_loaded.krate;
-            let path = &frame.hop.target;
-            let next_hops = match query::resolve_item_all(krate, &res.name, &res.version, path) {
-                Ok(found) => {
-                    let ext: Vec<_> = found
-                        .iter()
-                        .filter_map(|r| query::external_use_hop(krate, r.item, &[]))
-                        .collect();
-                    if ext.len() < found.len() {
-                        return Some(resolved_targets(&dep_loaded, found, Some(via)));
-                    }
-                    ext
+            if *attempts == 0 {
+                break;
+            }
+            *attempts -= 1;
+            let pkg = dep.package.as_str();
+            let ver = dep.req.to_string();
+            let flags = FeatureFlags::default();
+            let dep_loaded = match self.load_crate(pkg, Some(&ver), None, None, flags).await {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    tracing::debug!("re-export load {pkg} {ver} failed: {err}");
+                    self.source.mark_dep_failed(dep);
+                    continue;
                 }
-                Err(_) if frame.depth < MAX_REEXPORT_HOPS => {
-                    query::nearest_hops(krate, &query::normalize_path(krate, &res.name, path))
-                }
-                Err(_) => continue,
             };
-            if frame.depth < MAX_REEXPORT_HOPS {
-                for hop in next_hops.into_iter().rev() {
-                    stack.push(HopFrame {
-                        parent: res.clone(),
-                        hop,
-                        depth: frame.depth + 1,
-                    });
-                }
+            let sel = ItemSelector::Path(hop.target);
+            let ask = Some(via.to_owned());
+            let fut = self.resolve_at_depth(dep_loaded, sel, ask, next_depth, attempts);
+            match Box::pin(fut).await {
+                Ok(found) => return Some(found),
+                Err(err) => tracing::debug!("re-export hop via `{via}` missed: {err}"),
             }
         }
         None
@@ -753,28 +758,6 @@ async fn resolve_effective_variant(
     .await?
 }
 
-fn resolved_targets(
-    loaded: &LoadedCrate,
-    items: Vec<ResolvedItem<'_>>,
-    via: Option<&str>,
-) -> Vec<ResolvedTarget> {
-    items
-        .into_iter()
-        .map(|r| ResolvedTarget {
-            loaded: loaded.clone(),
-            item_id: r.item.id,
-            path: r.path,
-            reexported_as: via.map(str::to_owned),
-        })
-        .collect()
-}
-
-struct HopFrame {
-    parent: ResolvedCrate,
-    hop: ReexportHop,
-    depth: usize,
-}
-
 fn render_pending(
     cache: &DocsCache,
     pending: Vec<PendingTarget>,
@@ -785,69 +768,64 @@ fn render_pending(
     let is_batch = pending.len() > 1;
     let want_src = sections.contains(&IncludeSection::Source);
     let src_only = want_src && sections.iter().all(|s| *s == IncludeSection::Source);
+    let mut readers: HashMap<CacheSlot, SourceReader> = HashMap::new();
     let mut blocks = Vec::with_capacity(pending.len());
     let mut links: Vec<Resource> = Vec::with_capacity(pending.len());
     let mut first_err: Option<ToolError> = None;
     let mut any_ok = false;
     for target in pending {
-        let items = match target.result {
-            Ok(items) => items,
-            Err(err) if !is_batch => return Err(err),
-            Err(err) => {
-                blocks.push(format!("# {}\n\n*Error: {err}*", target.label));
-                first_err.get_or_insert(err);
-                continue;
-            }
-        };
-        for r in items {
-            let t = &r.loaded.target;
-            let Some(item) = r.loaded.krate.index.get(&r.item_id) else {
-                continue;
-            };
-            let resolved = ResolvedItem {
-                item,
-                path: r.path.clone(),
-            };
-            let via = r.reexported_as.as_deref();
-            let mut md = query::render_item_with_reexport(
-                &r.loaded.krate,
-                &t.name,
-                &t.version,
-                &resolved,
-                sections,
-                via,
-            );
-            if want_src {
-                let roots = source::slot_source_roots(cache, &t.slot);
-                let mut reader = SourceReader::new(roots, t.name.clone(), t.version.clone());
-                match reader.read_span(item.span.as_ref(), ctx_lines) {
-                    Ok(src) => md.push_str(&format!("\n\n{src}")),
-                    Err(mut err) => {
-                        if let (SourceReadError::Unavailable { reason }, Some(h)) =
-                            (&mut err, errs.get(&t.slot).and_then(Option::as_deref))
-                        {
-                            reason.push_str("; ");
-                            reason.push_str(h);
-                        }
-                        if src_only {
-                            let err: ToolError = err.into();
-                            if !is_batch {
-                                return Err(err);
+        let prev_blocks = blocks.len();
+        let prev_links = links.len();
+        let target_res = target.result.and_then(|items| {
+            for r in items {
+                let t = &r.loaded.target;
+                let Some(item) = r.loaded.krate.index.get(&r.item_id) else {
+                    continue;
+                };
+                let k = &r.loaded.krate;
+                let via = r.reexported_as.as_deref();
+                let res = ResolvedItem { item, path: r.path };
+                let mut md =
+                    query::render_item_with_reexport(k, &t.name, &t.version, &res, sections, via);
+                if want_src {
+                    let reader = readers.entry(t.slot.clone()).or_insert_with(|| {
+                        let roots = source::slot_source_roots(cache, &t.slot);
+                        SourceReader::new(roots, t.name.clone(), t.version.clone())
+                    });
+                    match reader.read_span(item.span.as_ref(), ctx_lines) {
+                        Ok(src) => md.push_str(&format!("\n\n{src}")),
+                        Err(mut err) => {
+                            if let Some(h) = errs.get(&t.slot).and_then(Option::as_deref)
+                                && let SourceReadError::Unavailable { reason } = &mut err
+                            {
+                                reason.push_str(&format!("; {h}"));
                             }
-                            blocks.push(format!("# {}\n\n*Error: {err}*", target.label));
-                            first_err.get_or_insert(err);
-                            continue;
+                            if src_only {
+                                return Err(err.into());
+                            }
+                            md.push_str(&format!("\n\n## Source\n\n*Source unavailable: {err}*"));
                         }
-                        md.push_str(&format!("\n\n## Source\n\n*Source unavailable: {err}*"));
                     }
                 }
+                let link = surface::item_resource_link(&t.name, &t.version, &res.path);
+                if !links.iter().any(|l| l.uri == link.uri) {
+                    links.push(link);
+                }
+                blocks.push(md);
             }
-            any_ok = true;
-            let link = surface::item_resource_link(&t.name, &t.version, &r.path);
-            if !links.iter().any(|l| l.uri == link.uri) {
-                links.push(link);
+            Ok(())
+        });
+        match target_res {
+            Ok(()) => any_ok = true,
+            Err(err) => {
+                blocks.truncate(prev_blocks);
+                links.truncate(prev_links);
+                if !is_batch {
+                    return Err(err);
+                }
+                blocks.push(format!("# {}\n\n*Error: {err}*", target.label));
+                first_err.get_or_insert(err);
             }
-            blocks.push(md);
         }
     }
     if !any_ok && let Some(err) = first_err {
