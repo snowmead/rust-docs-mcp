@@ -1470,3 +1470,127 @@ async fn git_slot_with_crate_override_uses_recorded_package_name() {
     .expect("Git slot with crate override must use recorded package_name");
     assert_eq!(data.features.as_deref(), Some("- `git_feat`"));
 }
+
+#[tokio::test]
+async fn legacy_1_0_0_slot_backfills_package_and_lib_name_on_first_read() {
+    use rust_docs_mcp::mcp::McpServer;
+
+    let dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let source = DocsRsClient::new().unwrap();
+    let write = |rel: &str, body: &str| {
+        let path = ws.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"ws-x\", \"ws-y\"]\nresolver = \"3\"\n",
+    );
+    write(
+        "ws-x/Cargo.toml",
+        "[package]\nname = \"ws-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [lib]\nname = \"custom_x_lib\"\n[features]\nfeat_x = []\n",
+    );
+    write("ws-x/src/lib.rs", "pub struct FromX;\n");
+    write(
+        "ws-y/Cargo.toml",
+        "[package]\nname = \"ws-y\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [features]\nfeat_y = []\n",
+    );
+    write("ws-y/src/lib.rs", "pub struct FromY;\n");
+
+    let ws_root = fs::canonicalize(ws.path()).unwrap();
+    let x_dir = ws_root.join("ws-x");
+    let x_slot = CacheSlot::path(&x_dir);
+    let x_docs = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": { "id": 0, "name": "custom_x_lib", "visibility": "public", "inner": { "module": { "items": [1] } } },
+            "1": { "id": 1, "name": "FromX", "visibility": "public", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["custom_x_lib"] },
+            "1": { "crate_id": 0, "path": ["custom_x_lib", "FromX"] }
+        }
+    }"#;
+    write_atomic(&cache.slot_variant_json_path(&x_slot, None, None), x_docs).unwrap();
+    let source_json_path = cache.slot_dir(&x_slot).join("source.json");
+    let seed_1_0_0 = || {
+        write_atomic(
+            &source_json_path,
+            json!({
+                "crate_name": "custom-alias",
+                "version": "0.1.0",
+                "origin": { "kind": "local_path", "path": x_dir },
+                "source_path": ws_root,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    };
+    let overview = |crate_name: &str| {
+        crate_overview(
+            &cache,
+            &source,
+            CrateOverviewParams {
+                crate_name: crate_name.to_owned(),
+                version: None,
+                sections: Some(vec![OverviewSection::Structure, OverviewSection::Features]),
+                max_depth: None,
+                focus: None,
+                source: Some(SourceParam::Path {
+                    path: x_dir.display().to_string(),
+                    crate_name: None,
+                }),
+                member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+
+    // 1. Fresh 1.0.0 slot (override `custom-alias`, no `package_name`/`lib_name`) read by package name.
+    seed_1_0_0();
+    let (_, by_pkg) = overview("ws-x")
+        .await
+        .expect("1.0.0 override slot must accept its real package name");
+    assert_eq!(by_pkg.features.as_deref(), Some("- `feat_x`"));
+    let disk: Value = serde_json::from_slice(&fs::read(&source_json_path).unwrap()).unwrap();
+    assert_eq!(disk["package_name"], "ws-x");
+    assert_eq!(disk["lib_name"], "custom_x_lib");
+
+    // 2. Fresh 1.0.0 slot read by custom lib name via `search_items`.
+    seed_1_0_0();
+    let server = McpServer::new(
+        DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        source.clone(),
+    );
+    let search_out = rust_docs_mcp::cli::call_tool(
+        server,
+        "search_items",
+        &json!({
+            "crate": "custom_x_lib",
+            "query": "FromX",
+            "source": { "type": "path", "path": x_dir.display().to_string() }
+        })
+        .to_string(),
+    )
+    .await
+    .expect("1.0.0 slot must accept its custom lib name in search_items");
+    assert!(search_out.contains("FromX"), "got: {search_out}");
+
+    // 3. Override name still works and sibling is still rejected.
+    let (_, by_override) = overview("custom-alias")
+        .await
+        .expect("1.0.0 slot must still accept its override name");
+    assert_eq!(by_override.features.as_deref(), Some("- `feat_x`"));
+    let err = overview("ws-y")
+        .await
+        .expect_err("sibling must still be rejected on 1.0.0 slot");
+    assert!(err.contains("ws-x") && err.contains("ws-y"), "got: {err}");
+}

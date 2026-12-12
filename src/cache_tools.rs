@@ -314,36 +314,31 @@ pub async fn remove_crate(
 
     // Discover matching slots, then lock each slot with the same single-flight lock used by builds.
     let plan = {
-        let root_c = root.clone();
         let name_c = name.clone();
         let ver_c = version.clone();
         tokio::task::spawn_blocking(move || {
             let mut slots = Vec::new();
+            let mut push = |slot, target| slots.push(SlotRemoval { slot, target });
             let mut crate_root = None;
-            if let Some(reg_name) = find_package_cache_dir(&root_c, &name_c) {
-                let dir = root_c.join("crates").join(reg_name.as_str());
+            if let Some(reg_name) = find_package_cache_dir(&root, &name_c) {
+                let dir = root.join("crates").join(reg_name.as_str());
                 if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
                     crate_root = Some(CrateRoot::Symlink(dir));
                 } else {
                     if let Some(ver) = &ver_c {
                         let target = dir.join(ver.to_string());
                         if fs::symlink_metadata(&target).is_ok() {
-                            slots.push(SlotRemoval {
-                                slot: CacheSlot::registry(reg_name, ver.clone()),
-                                target,
-                            });
+                            push(CacheSlot::registry(reg_name, ver.clone()), target);
                         }
                     } else if let Ok(rd) = fs::read_dir(&dir) {
                         for e in rd.flatten() {
                             if let Ok(raw) = e.file_name().into_string()
                                 && let Ok(v) = Version::parse(&raw)
                             {
-                                let slot =
-                                    CacheSlot::registry(reg_name.clone(), CrateVersion::new(v));
-                                slots.push(SlotRemoval {
-                                    slot,
-                                    target: e.path(),
-                                });
+                                push(
+                                    CacheSlot::registry(reg_name.clone(), CrateVersion::new(v)),
+                                    e.path(),
+                                );
                             }
                         }
                     }
@@ -351,23 +346,22 @@ pub async fn remove_crate(
                 }
             }
             let ver_filter = ver_c.as_ref().map(ToString::to_string);
-            for (url_hash, url_dir) in surface::sorted_subdirs(&root_c.join("git")) {
+            for (url_hash, url_dir) in surface::sorted_subdirs(&root.join("git")) {
                 for (commit, target) in surface::sorted_subdirs(&url_dir) {
                     if slot_matches(&target, &name_c, ver_filter.as_deref()) {
-                        let slot = CacheSlot::Git {
-                            url_hash: url_hash.clone(),
-                            commit,
-                        };
-                        slots.push(SlotRemoval { slot, target });
+                        push(
+                            CacheSlot::Git {
+                                url_hash: url_hash.clone(),
+                                commit,
+                            },
+                            target,
+                        );
                     }
                 }
             }
-            for (path_hash, target) in surface::sorted_subdirs(&root_c.join("path")) {
+            for (path_hash, target) in surface::sorted_subdirs(&root.join("path")) {
                 if slot_matches(&target, &name_c, ver_filter.as_deref()) {
-                    slots.push(SlotRemoval {
-                        slot: CacheSlot::Path { path_hash },
-                        target,
-                    });
+                    push(CacheSlot::Path { path_hash }, target);
                 }
             }
             RemovePlan { slots, crate_root }
@@ -412,26 +406,25 @@ pub async fn remove_crate(
     if version.is_none()
         && let Some(crate_root) = plan.crate_root
     {
-        match crate_root {
-            CrateRoot::Symlink(link_path) => {
-                tokio::task::spawn_blocking(move || {
-                    fs::remove_file(&link_path).map_err(io_err(&link_path))
-                })
-                .await
-                .map_err(CacheError::from)??;
-                removed_any = true;
-            }
-            CrateRoot::Dir(dir) => {
-                let _ = tokio::task::spawn_blocking(move || {
+        let unlinked = tokio::task::spawn_blocking(move || -> Result<bool, SourceLoadError> {
+            match crate_root {
+                CrateRoot::Symlink(path) => {
+                    fs::remove_file(&path).map_err(io_err(&path))?;
+                    Ok(true)
+                }
+                CrateRoot::Dir(dir) => {
                     if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
                         && fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none())
                     {
                         let _ = fs::remove_dir(&dir);
                     }
-                })
-                .await;
+                    Ok(false)
+                }
             }
-        }
+        })
+        .await
+        .map_err(CacheError::from)??;
+        removed_any |= unlinked;
     }
 
     let removed = removed_any.then_some(freed_total);

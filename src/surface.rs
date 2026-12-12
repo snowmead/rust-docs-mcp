@@ -653,10 +653,8 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 
 fn name_allowed(allowed: Option<&HashSet<String>>, name: &str) -> bool {
     allowed.is_none_or(|set| {
-        set.contains(name)
-            || name
-                .parse::<CrateName>()
-                .is_ok_and(|parsed| set.contains(&parsed.normalized_key()))
+        name.parse::<CrateName>()
+            .is_ok_and(|parsed| set.contains(&parsed.normalized_key()))
     })
 }
 

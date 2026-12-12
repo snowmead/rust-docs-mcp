@@ -703,15 +703,8 @@ async fn load_inner(
                         )
                         .await?;
                         let src = find_cargo_registry_source(name, &ver);
-                        write_meta(
-                            cache,
-                            &slot,
-                            name,
-                            None,
-                            &ver,
-                            &SourceOrigin::DocsRs,
-                            src.as_ref(),
-                        )?;
+                        let origin = SourceOrigin::DocsRs;
+                        write_meta(cache, &slot, name, None, &ver, &origin, src.as_deref())?;
                         return Ok(loaded_crate(
                             name,
                             &ver,
@@ -1556,16 +1549,12 @@ async fn build_workspace(
             .await?,
         );
     }
-    if !from_cache || !cache.slot_dir(slot).join("source.json").is_file() {
-        write_meta(
-            cache,
-            slot,
-            name,
-            Some(ws),
-            ver,
-            &origin,
-            source_path.as_ref(),
-        )?;
+    let source_json = cache.slot_dir(slot).join("source.json");
+    let missing_pkg =
+        !is_ws && read_json::<CrateMetadata>(&source_json).is_none_or(|m| m.package_name.is_none());
+    if !from_cache || !source_json.is_file() || missing_pkg {
+        let src = source_path.as_deref();
+        write_meta(cache, slot, name, Some(ws), ver, &origin, src)?;
     }
     Ok(loaded_crate(
         name,
@@ -1987,6 +1976,48 @@ fn check_slot_package(meta: &CrateMetadata, requested: &CrateName) -> Result<(),
     })
 }
 
+fn set_slot_package(meta: &mut CrateMetadata, ws: &WorkspaceMeta) {
+    if let Some(pkg) = ws
+        .root_package
+        .as_ref()
+        .filter(|_| ws.targeted_member || ws.packages.len() == 1)
+    {
+        meta.package_name = Some(pkg.name.clone());
+        meta.lib_name = pkg
+            .lib_target()
+            .filter(|&lib| lib != pkg.name)
+            .map(str::to_owned);
+    }
+}
+
+async fn backfill_slot_package(slot_dir: &Path, meta: &mut CrateMetadata) {
+    if meta.package_name.is_some() {
+        return;
+    }
+    let dir = match &meta.origin {
+        SourceOrigin::LocalPath { path } => Some(path.as_path()),
+        SourceOrigin::Git {
+            url: _,
+            reference: _,
+            commit: _,
+            full_commit: _,
+        } => meta.source_path.as_deref(),
+        SourceOrigin::DocsRs
+        | SourceOrigin::CargoRegistry { path: _ }
+        | SourceOrigin::CrateArchive => None,
+    };
+    if let Some(dir) = dir
+        && let Ok(ws) = inspect_manifest(dir).await
+    {
+        set_slot_package(meta, &ws);
+        if meta.package_name.is_some()
+            && let Ok(bytes) = serde_json::to_vec_pretty(meta)
+        {
+            let _ = write_atomic(&slot_dir.join("source.json"), &bytes);
+        }
+    }
+}
+
 fn write_meta(
     cache: &DocsCache,
     slot: &CacheSlot,
@@ -1994,31 +2025,23 @@ fn write_meta(
     ws: Option<&WorkspaceMeta>,
     ver: &CrateVersion,
     origin: &SourceOrigin,
-    src: Option<&PathBuf>,
+    src: Option<&Path>,
 ) -> Result<(), SourceLoadError> {
-    let single = ws.and_then(|w| {
-        w.root_package
-            .as_ref()
-            .filter(|_| w.targeted_member || w.packages.len() == 1)
-    });
-    let package_name = if ws.is_none() {
-        Some(name.as_str().to_owned())
-    } else {
-        single.map(|p| p.name.clone())
-    };
-    let lib_name = single
-        .and_then(CargoPackage::lib_target)
-        .filter(|lib| single.is_none_or(|p| *lib != p.name))
-        .map(str::to_owned);
-    let bytes = serde_json::to_vec_pretty(&CrateMetadata {
+    let mut meta = CrateMetadata {
         crate_name: Some(name.as_str().to_owned()),
-        package_name,
-        lib_name,
+        package_name: ws.is_none().then(|| name.as_str().to_owned()),
+        lib_name: None,
         version: Some(ver.to_string()),
         origin: origin.clone(),
-        source_path: src.cloned(),
-    })?;
-    write_atomic(&cache.slot_dir(slot).join("source.json"), &bytes)?;
+        source_path: src.map(Path::to_path_buf),
+    };
+    if let Some(ws) = ws {
+        set_slot_package(&mut meta, ws);
+    }
+    write_atomic(
+        &cache.slot_dir(slot).join("source.json"),
+        &serde_json::to_vec_pretty(&meta)?,
+    )?;
     Ok(())
 }
 
@@ -2028,7 +2051,7 @@ fn write_meta(
 /// # Errors
 ///
 /// Returns [`SourceLoadError::Invalid`] if the source is not cached or cannot be matched.
-pub(crate) fn resolve_cached_source(
+pub(crate) async fn resolve_cached_source(
     cache: &DocsCache,
     source: &Source,
     crate_name: &CrateName,
@@ -2128,7 +2151,12 @@ pub(crate) fn resolve_cached_source(
         }
     };
     let slot_dir = cache.slot_dir(&slot);
-    let source_meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
+    let mut source_meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
+    if CachedDocs::Any.is_cached_in(&slot_dir)
+        && let Some(meta) = source_meta.as_mut()
+    {
+        backfill_slot_package(&slot_dir, meta).await;
+    }
     let docs = variant.map_or(CachedDocs::Any, |key| CachedDocs::Variant(key.to_owned()));
     let resolved_member = if let Some(m) = member {
         crate::cache::validate_member_name(m)?;
@@ -2781,8 +2809,8 @@ beta-aarch64-apple-darwin
         );
     }
 
-    #[test]
-    fn git_rev_matches_exact_unique_prefix_or_recorded_full_commit_only() {
+    #[tokio::test]
+    async fn git_rev_matches_exact_unique_prefix_or_recorded_full_commit_only() {
         let dir = tempfile::TempDir::new().unwrap();
         let cache = DocsCache::new(dir.path().to_path_buf(), crate::cache::DEFAULT_LRU_CAPACITY);
         let url = GitUrl::parse("https://github.com/example/demo.git").unwrap();
@@ -2826,15 +2854,21 @@ beta-aarch64-apple-darwin
                 reference: GitRef::Rev(rev.to_owned()),
                 name: None,
             };
-            resolve_cached_source(&cache, &src, &crate_name, None, None).map(|(slot, _, _)| slot)
+            let cache = &cache;
+            let crate_name = &crate_name;
+            async move {
+                resolve_cached_source(cache, &src, crate_name, None, None)
+                    .await
+                    .map(|(slot, _, _)| slot)
+            }
         };
         let slot = |commit: &str| CacheSlot::git(url.as_str(), commit.to_owned());
 
-        assert_eq!(resolve("deadbeef0002").unwrap(), slot("deadbeef0002"));
-        assert_eq!(resolve("cafebabe").unwrap(), slot("cafebabe0001"));
-        assert_eq!(resolve(full).unwrap(), slot("deadbeef0002"));
+        assert_eq!(resolve("deadbeef0002").await.unwrap(), slot("deadbeef0002"));
+        assert_eq!(resolve("cafebabe").await.unwrap(), slot("cafebabe0001"));
+        assert_eq!(resolve(full).await.unwrap(), slot("deadbeef0002"));
 
-        let Err(SourceLoadError::Invalid(ambiguous)) = resolve("deadbeef") else {
+        let Err(SourceLoadError::Invalid(ambiguous)) = resolve("deadbeef").await else {
             panic!("an ambiguous prefix must not pick a commit");
         };
         assert!(
@@ -2852,7 +2886,7 @@ beta-aarch64-apple-darwin
             "deadbeef00010123456789abcdef0123456789ab",
         ] {
             assert!(
-                matches!(resolve(rev), Err(SourceLoadError::Invalid(_))),
+                matches!(resolve(rev).await, Err(SourceLoadError::Invalid(_))),
                 "`{rev}` must not resolve"
             );
         }

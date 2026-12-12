@@ -3566,7 +3566,7 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     let missing_hits = take_hits();
     assert_eq!(
         missing_hits.len(),
-        rust_docs_mcp::docs_rs::MAX_INDEX_SPELLING_REQUESTS,
+        3,
         "mixed missing crate should probe given, all `-`, all `_`: {missing_hits:?}"
     );
 
@@ -3581,7 +3581,7 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     );
     let many_hits = take_hits();
     assert!(
-        many_hits.len() <= rust_docs_mcp::docs_rs::MAX_INDEX_SPELLING_REQUESTS,
+        many_hits.len() <= 3,
         "index spelling probes must be bounded at 3, got {}: {many_hits:?}",
         many_hits.len()
     );

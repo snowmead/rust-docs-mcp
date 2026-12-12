@@ -462,7 +462,8 @@ pub(crate) async fn resolve_target(
             | Source::Path { path: _, name: _ }),
         ) => {
             let (slot, resolved_member, version) =
-                sources::resolve_cached_source(cache, src, &name, member, variant.as_deref())?;
+                sources::resolve_cached_source(cache, src, &name, member, variant.as_deref())
+                    .await?;
             return Ok(CrateTarget {
                 name,
                 version,

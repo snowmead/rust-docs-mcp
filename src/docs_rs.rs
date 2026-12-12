@@ -14,8 +14,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
-/// Maximum number of sparse-index HTTP requests per lookup (as given, all `-`, all `_`).
-pub const MAX_INDEX_SPELLING_REQUESTS: usize = 3;
 
 /// A crates.io package resolved to its canonical package name and concrete version.
 #[derive(Debug, Clone, PartialEq, Eq)]

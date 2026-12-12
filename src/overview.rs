@@ -663,22 +663,21 @@ async fn load_disk_metadata(
     .await
     .map_err(err)?;
 
-    let needs_refresh = local_tree_pending(probe.cached.as_ref())
-        || (!is_registry
-            && probe
-                .cached
-                .as_ref()
-                .is_some_and(|c| c.package_name.is_none()));
-    let manifest = match probe.manifest {
-        Some(manifest) if needs_refresh => manifest,
-        Some(_) | None => {
-            return Ok(probe.cached.map_or(
-                DiskMetadata::Missing {
-                    local_state: LocalMetadataState::NotTried,
-                },
-                DiskMetadata::Ready,
-            ));
-        }
+    let stale_local = !is_registry
+        && probe
+            .cached
+            .as_ref()
+            .is_some_and(|c| c.package_name.is_none());
+    let Some(manifest) = probe
+        .manifest
+        .filter(|_| local_tree_pending(probe.cached.as_ref()) || stale_local)
+    else {
+        return Ok(probe.cached.map_or(
+            DiskMetadata::Missing {
+                local_state: LocalMetadataState::NotTried,
+            },
+            DiskMetadata::Ready,
+        ));
     };
     match run_cargo_metadata(
         manifest,
@@ -720,22 +719,22 @@ async fn run_cargo_metadata(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let has_lockfile = manifest_dir.join("Cargo.lock").is_file();
-    let mut tmp_copy = None;
-    let run_manifest = if has_lockfile {
-        manifest
+    let _tmp = if has_lockfile {
+        None
     } else {
-        let copy_src = manifest_dir.clone();
-        let tmp = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, String> {
-            let tmp = tempfile::tempdir().map_err(err)?;
-            sources::copy_tree(&copy_src, tmp.path(), &["target", ".git"]).map_err(err)?;
-            Ok(tmp)
-        })
-        .await
-        .map_err(err)??;
-        let path = tmp.path().join("Cargo.toml");
-        tmp_copy = Some(tmp);
-        path
+        Some(
+            tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, String> {
+                let tmp = tempfile::tempdir().map_err(err)?;
+                sources::copy_tree(&manifest_dir, tmp.path(), &["target", ".git"]).map_err(err)?;
+                Ok(tmp)
+            })
+            .await
+            .map_err(err)??,
+        )
     };
+    let run_manifest = _tmp
+        .as_ref()
+        .map_or(manifest, |t| t.path().join("Cargo.toml"));
 
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1", "--offline"]);
@@ -749,7 +748,6 @@ async fn run_cargo_metadata(
     let out = sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata")
         .await
         .map_err(err)?;
-    drop(tmp_copy);
     if !out.status.success() {
         return Err(format!(
             "`cargo metadata` failed (exit {:?}): {}",
