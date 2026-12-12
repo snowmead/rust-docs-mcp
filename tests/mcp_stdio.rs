@@ -449,6 +449,40 @@ async fn get_item_distinguishes_yanked_version_from_missing_version() {
 }
 
 #[tokio::test]
+async fn docs_rs_unavailable_error_shows_valid_nested_cache_crate_source_hint() {
+    use common::mock_http::{MockHttp, response};
+    use rust_docs_mcp::cache_tools::CacheCrateParams;
+    use rust_docs_mcp::docs_rs::Endpoints;
+
+    let http = MockHttp::start(|path| match path {
+        "/de/mo/demo" => response("200 OK", b"{\"vers\":\"1.0.0\",\"yanked\":false}\n"),
+        _ => response("404 Not Found", b""),
+    });
+    let cache_dir = TempDir::new().unwrap();
+    let client = DocsRsClient::with_endpoints(Endpoints {
+        index: http.url(),
+        docs: http.url(),
+        archive: http.url(),
+    })
+    .unwrap();
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        client,
+    );
+
+    let mut params = get_item_params("demo", "demo::Thing");
+    params.version = Some("1.0.0".to_owned());
+    let err = server.lookup_item(params).await.unwrap_err().to_string();
+    let expected_json = r#"{"source": {"type": "registry", "crate": "demo", "version": "1.0.0"}}"#;
+    assert!(
+        err.contains(expected_json),
+        "expected nested source hint `{expected_json}`, got: {err}"
+    );
+    serde_json::from_str::<CacheCrateParams>(expected_json)
+        .expect("hint JSON must deserialize into CacheCrateParams");
+}
+
+#[tokio::test]
 #[ignore = "requires network access to crates.io and docs.rs"]
 async fn live_docs_rs_get_item_serde_deserialize() {
     let cache_dir = TempDir::new().unwrap();

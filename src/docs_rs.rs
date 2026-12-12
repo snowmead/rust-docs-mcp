@@ -154,8 +154,9 @@ pub enum SourceError {
     #[error(
         "docs.rs has no prebuilt rustdoc JSON for `{crate_name}` {version} \
          (docs.rs serves rustdoc JSON for releases built since 2025-05-23, \
-         or the docs.rs build may have failed); call `cache_crate` to build the docs \
-         of this release locally, or ask for another version"
+         or the docs.rs build may have failed); call `cache_crate` with \
+         `{{\"source\": {{\"type\": \"registry\", \"crate\": \"{crate_name}\", \"version\": \"{version}\"}}}}` \
+         to build this release locally, or ask for another version"
     )]
     DocsRsUnavailable {
         /// Requested crate name.
