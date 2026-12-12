@@ -468,7 +468,7 @@ impl McpServer {
                         crate_name: _,
                         version: _,
                         selector: _,
-                    } => reexports.hops.clone(),
+                    } => reexports.hops().to_vec(),
                     QueryError::InvalidTarget { reason: _ } => Vec::new(),
                 };
                 self.try_hops(&parent, hops, &via, depth + 1, walk)

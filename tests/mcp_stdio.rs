@@ -345,6 +345,68 @@ fn cli_call_get_item_works_offline_on_fixture() {
 }
 
 #[tokio::test]
+async fn get_item_suggests_at_most_three_near_names_from_same_module() {
+    use rust_docs_mcp::cache::write_atomic;
+
+    let cache_dir = TempDir::new().unwrap();
+    let json = br#"{
+      "root": 0,
+      "format_version": 61,
+      "index": {
+        "0": {"id": 0, "name": "demo", "inner": {"module": {"items": [1, 2, 3, 4, 5, 6, 7]}}},
+        "1": {"id": 1, "name": null, "inner": {"use": {"source": "crate::de::from_str", "name": "from_str", "id": 10, "is_glob": false}}},
+        "2": {"id": 2, "name": "item_a", "inner": {"function": {}}},
+        "3": {"id": 3, "name": "item_b", "inner": {"function": {}}},
+        "4": {"id": 4, "name": "item_c", "inner": {"function": {}}},
+        "5": {"id": 5, "name": "item_d", "inner": {"function": {}}},
+        "6": {"id": 6, "name": "item_e", "inner": {"function": {}}},
+        "7": {"id": 7, "name": "sub", "inner": {"module": {"items": [8]}}},
+        "8": {"id": 8, "name": "from_string", "inner": {"function": {}}},
+        "10": {"id": 10, "name": "from_str", "inner": {"function": {}}}
+      },
+      "paths": {}
+    }"#;
+    write_atomic(&cache_dir.path().join("crates/demo/1.0.0/docs.json"), json).unwrap();
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new().unwrap(),
+    );
+
+    // Near typo suggests same-module re-export `demo::from_str`, not `demo::sub::from_string`.
+    let mut typo = get_item_params("demo", "demo::from_string");
+    typo.version = Some("1.0.0".to_owned());
+    let err = server.lookup_item(typo).await.unwrap_err().to_string();
+    assert!(
+        err.contains("did you mean `demo::from_str`?"),
+        "expected same-module suggestion, got: {err}"
+    );
+    assert!(!err.contains("demo::sub::from_string"), "got: {err}");
+
+    // At most 3 suggestions when more than 3 near names exist in the same module.
+    let mut many = get_item_params("demo", "demo::item_z");
+    many.version = Some("1.0.0".to_owned());
+    let many_err = server.lookup_item(many).await.unwrap_err().to_string();
+    assert!(
+        many_err.contains("did you mean `demo::item_a`, `demo::item_b`, `demo::item_c`?"),
+        "expected capped top-3 suggestions, got: {many_err}"
+    );
+    assert!(!many_err.contains("demo::item_d"), "got: {many_err}");
+
+    // Unrelated missing name gets no "did you mean" clause.
+    let mut far = get_item_params("demo", "demo::completely_unrelated");
+    far.version = Some("1.0.0".to_owned());
+    let far_err = server.lookup_item(far).await.unwrap_err().to_string();
+    assert!(!far_err.contains("did you mean"), "got: {far_err}");
+
+    // Exact hit stays clean with no suggestion text.
+    let mut exact = get_item_params("demo", "demo::from_str");
+    exact.version = Some("1.0.0".to_owned());
+    let ok = server.lookup_item(exact).await.unwrap();
+    assert!(ok.contains("# demo::from_str"), "got: {ok}");
+    assert!(!ok.contains("did you mean"), "got: {ok}");
+}
+
+#[tokio::test]
 #[ignore = "requires network access to crates.io and docs.rs"]
 async fn live_docs_rs_get_item_serde_deserialize() {
     let cache_dir = TempDir::new().unwrap();
