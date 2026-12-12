@@ -483,17 +483,17 @@ async fn get_item_suggests_middle_segment_and_associated_item_typos() {
 }
 
 #[tokio::test]
-async fn get_item_caps_suggestion_candidates_on_large_modules() {
+async fn get_item_suggests_near_names_past_512_items_in_large_modules() {
     use rust_docs_mcp::cache::write_atomic;
     use std::fmt::Write as _;
 
-    // Place `near_early` inside the 512-candidate bound and `near_late` past it.
+    // Place `alpha_early` first and `omega_late` past the 512th item; both must be suggested.
     let mut ids = Vec::with_capacity(600);
     let mut entries = String::new();
     ids.push(1usize);
     let _ = write!(
         entries,
-        r#""1": {{"id": 1, "name": "near_early", "inner": {{"function": {{}}}}}}"#
+        r#""1": {{"id": 1, "name": "alpha_early", "inner": {{"function": {{}}}}}}"#
     );
     for id in 2..=560usize {
         ids.push(id);
@@ -505,7 +505,7 @@ async fn get_item_caps_suggestion_candidates_on_large_modules() {
     ids.push(561);
     let _ = write!(
         entries,
-        r#", "561": {{"id": 561, "name": "near_late", "inner": {{"function": {{}}}}}}"#
+        r#", "561": {{"id": 561, "name": "omega_late", "inner": {{"function": {{}}}}}}"#
     );
     let id_list = ids
         .iter()
@@ -527,20 +527,20 @@ async fn get_item_caps_suggestion_candidates_on_large_modules() {
         DocsRsClient::new().unwrap(),
     );
 
-    let mut early = get_item_params("big", "big::near_earl");
+    let mut early = get_item_params("big", "big::alpha_earl");
     early.version = Some("1.0.0".to_owned());
     let early_err = server.lookup_item(early).await.unwrap_err().to_string();
     assert!(
-        early_err.contains(". Did you mean `big::near_early`?"),
+        early_err.contains(". Did you mean `big::alpha_early`?"),
         "got: {early_err}"
     );
 
-    let mut late = get_item_params("big", "big::near_lat");
+    let mut late = get_item_params("big", "big::omega_lat");
     late.version = Some("1.0.0".to_owned());
     let late_err = server.lookup_item(late).await.unwrap_err().to_string();
     assert!(
-        !late_err.contains("near_late"),
-        "candidate past cap must not be suggested, got: {late_err}"
+        late_err.contains(". Did you mean `big::omega_late`?"),
+        "near candidate past 512th item must be suggested, got: {late_err}"
     );
 }
 

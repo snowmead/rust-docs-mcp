@@ -415,16 +415,16 @@ impl McpServer {
             let (t, k) = (&loaded.target, &loaded.krate);
             let id_paths = (!is_path).then(|| k.search_index(&t.name).id_paths());
             let found = query::resolve_selector_all(k, &t.name, &t.version, &selector, id_paths)?;
-            let hop = |i, via_prefix: &str| {
+            let hop = |i| {
                 is_path
-                    .then(|| query::external_use_hop(k, i, via_prefix, &[]))
+                    .then(|| query::external_use_hop(k, i, &[]))
                     .flatten()
             };
             Ok::<_, QueryError>(
                 found
                     .into_iter()
                     .map(|r| ResolvedTarget {
-                        ext_hop: hop(r.item, &r.path),
+                        ext_hop: hop(r.item),
                         loaded: loaded.clone(),
                         item_id: r.item.id,
                         path: r.path,
@@ -434,26 +434,24 @@ impl McpServer {
             )
         })
         .await?;
-        let next = depth + 1;
         match res {
             Ok(items) if !can_hop => Ok(items),
             Ok(items) if depth > 0 && items.iter().all(|r| r.ext_hop.is_some()) => {
                 let hops = items.into_iter().filter_map(|r| r.ext_hop).collect();
                 let reason = "re-export hop unresolved";
                 let err = QueryError::InvalidTarget { reason };
-                self.try_hops(&parent, hops, &via, next, walk, None)
+                self.try_hops(&parent, hops, &via, depth + 1, walk, None)
                     .await
                     .ok_or_else(|| err.into())
             }
             Ok(items) => {
                 let mut out: Vec<ResolvedTarget> = Vec::with_capacity(items.len());
                 for mut item in items {
-                    let found = match item.ext_hop.take() {
-                        Some(h) => {
-                            self.try_hops(&parent, vec![h], &via, next, walk, None)
-                                .await
-                        }
-                        None => None,
+                    let found = if let Some(h) = item.ext_hop.take() {
+                        self.try_hops(&parent, vec![h], &via, depth + 1, walk, None)
+                            .await
+                    } else {
+                        None
                     };
                     for r in found.unwrap_or_else(|| vec![item]) {
                         if !out.iter().any(|e| {
@@ -466,18 +464,22 @@ impl McpServer {
                 Ok(out)
             }
             Err(mut err) if can_hop => {
-                if let QueryError::ItemNotFound {
-                    reexports,
-                    crate_name: _,
-                    version: _,
-                    selector: _,
-                } = &mut err
-                {
-                    let hops = reexports.hops().to_vec();
-                    let miss = Some(reexports);
-                    if let Some(hit) = self.try_hops(&parent, hops, &via, next, walk, miss).await {
-                        return Ok(hit);
+                match &mut err {
+                    QueryError::ItemNotFound {
+                        reexports,
+                        crate_name: _,
+                        version: _,
+                        selector: _,
+                    } => {
+                        let hops = reexports.hops().to_vec();
+                        if let Some(hit) = self
+                            .try_hops(&parent, hops, &via, depth + 1, walk, Some(reexports))
+                            .await
+                        {
+                            return Ok(hit);
+                        }
                     }
+                    QueryError::InvalidTarget { reason: _ } => {}
                 }
                 Err(err.into())
             }
@@ -541,14 +543,17 @@ impl McpServer {
                 Ok(found) => return Some(found),
                 Err(err) => {
                     if let Some(dst) = miss.as_deref_mut()
-                        && let ToolError::Query(QueryError::ItemNotFound {
-                            reexports,
-                            crate_name: _,
-                            version: _,
-                            selector: _,
-                        }) = &err
+                        && let ToolError::Query(query_err) = &err
                     {
-                        dst.merge_from_hop(&hop, reexports);
+                        match query_err {
+                            QueryError::ItemNotFound {
+                                reexports,
+                                crate_name: _,
+                                version: _,
+                                selector: _,
+                            } => dst.merge_from_hop(&hop, via, reexports),
+                            QueryError::InvalidTarget { reason: _ } => {}
+                        }
                     }
                     tracing::debug!("re-export hop via `{via}` missed: {err}");
                 }

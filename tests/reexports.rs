@@ -1715,6 +1715,13 @@ async fn reexport_facade_rewrites_and_merges_suggestions_from_hops() {
         "got: {named}"
     );
 
+    // Middle-segment typo through a named external module re-export recovers the facade path.
+    let named_mid = miss("facade::strem::StreamExt").await;
+    assert!(
+        named_mid.contains(". Did you mean `facade::stream::StreamExt`?"),
+        "got: {named_mid}"
+    );
+
     // Unrelated miss stays suggestion-free.
     let far = miss("facade::completely_unrelated").await;
     assert!(!far.contains("Did you mean"), "got: {far}");
