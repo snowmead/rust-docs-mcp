@@ -666,7 +666,8 @@ pub(crate) fn scan_cache_sync(cache_root: &Path, allowed: Option<&HashSet<String
     let mut crates = Vec::new();
     let mut raw_entries: Vec<(String, String, PathBuf)> = Vec::new();
 
-    for (name, path) in sorted_subdirs(&cache_root.join("crates")) {
+    let crates_dir = cache_root.join("crates");
+    for (name, path) in sorted_subdirs(&crates_dir) {
         if name.parse::<CrateName>().is_err() {
             continue;
         }
@@ -725,8 +726,13 @@ pub(crate) fn scan_cache_sync(cache_root: &Path, allowed: Option<&HashSet<String
         }
         let bytes = dir_size(&dir);
         total_bytes = total_bytes.saturating_add(bytes);
+        let fallback = if dir.starts_with(&crates_dir) {
+            "docs.rs"
+        } else {
+            "cached"
+        };
         let origin = read_json::<CrateMetadata>(&dir.join("source.json"))
-            .map_or_else(|| "cached".into(), |m| m.origin.to_string());
+            .map_or_else(|| fallback.to_owned(), |m| m.origin.to_string());
         entries.push(CachedEntry {
             name,
             version,

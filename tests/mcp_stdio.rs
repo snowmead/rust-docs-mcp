@@ -483,6 +483,55 @@ async fn docs_rs_unavailable_error_shows_valid_nested_cache_crate_source_hint() 
 }
 
 #[tokio::test]
+async fn cache_status_labels_read_tool_and_legacy_registry_entries_as_docs_rs() {
+    use common::mock_http::{MockHttp, response};
+    use rust_docs_mcp::cache_tools::{CacheStatusParams, cache_status};
+    use rust_docs_mcp::docs_rs::Endpoints;
+
+    const ITOA_V61: &[u8] = include_bytes!("fixtures/itoa-1.0.19-v61.json.zst");
+
+    let http = MockHttp::start(|path| match path {
+        "/it/oa/itoa" => response("200 OK", b"{\"vers\":\"1.0.19\",\"yanked\":false}\n"),
+        "/crate/itoa/1.0.19/json" => response("200 OK", ITOA_V61),
+        _ => response("404 Not Found", b""),
+    });
+    let cache_dir = TempDir::new().unwrap();
+    // Seed a legacy registry entry without `source.json`.
+    seed_semver(cache_dir.path(), "1.0.28");
+
+    let client = DocsRsClient::with_endpoints(Endpoints {
+        index: http.url(),
+        docs: http.url(),
+        archive: http.url(),
+    })
+    .unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let server = McpServer::new(cache, client);
+
+    // Populate `itoa` via a read tool (`get_item`).
+    let md = server
+        .lookup_item(get_item_params("itoa", "itoa::Buffer"))
+        .await
+        .unwrap();
+    assert!(md.contains("# itoa::Buffer"), "got: {md}");
+
+    let status_cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let status = cache_status(&status_cache, CacheStatusParams { crates: None })
+        .await
+        .unwrap();
+    let text = status.to_compact_text();
+    assert!(
+        text.contains("## itoa 1.0.19 [docs.rs]"),
+        "expected [docs.rs] for read-tool entry, got:\n{text}"
+    );
+    assert!(
+        text.contains("## semver 1.0.28 [docs.rs]"),
+        "expected [docs.rs] for legacy registry entry, got:\n{text}"
+    );
+    assert!(!text.contains("[cached]"), "got:\n{text}");
+}
+
+#[tokio::test]
 #[ignore = "requires network access to crates.io and docs.rs"]
 async fn live_docs_rs_get_item_serde_deserialize() {
     let cache_dir = TempDir::new().unwrap();
