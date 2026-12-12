@@ -21,8 +21,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DEP_CACHE_ENTRIES: usize = 256;
-const DEPS_FILE_NAME: &str = "deps.json";
-const NO_DOCS_FILE_NAME: &str = "no-docs";
+const DEPS_FILE: &str = "deps.json";
+const NO_DOCS_FILE: &str = "no-docs";
 
 /// A crates.io package resolved to its canonical package name and concrete version.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,6 +38,34 @@ pub struct ResolvedCrate {
 pub(crate) struct ResolvedDep {
     pub(crate) package: CrateName,
     pub(crate) req: VersionReq,
+}
+
+/// Outcome of resolving a re-exported crate ident against a parent crate's dependencies.
+pub(crate) enum DepLookup {
+    Resolved(ResolvedDep),
+    NotADependency,
+    FailedRecently,
+    AttemptsExhausted,
+    TransportFailed,
+}
+
+/// Whether a re-export walk should keep trying sibling hops after a dependency load failure.
+#[derive(Clone, Copy)]
+pub(crate) enum HopOutcome {
+    Continue,
+    StopTransportFailed,
+}
+
+enum DepFailure {
+    Transport,
+    NoDocs(CacheSlot),
+    Other,
+}
+
+enum Deps {
+    Ready(Vec<ResolvedDep>),
+    FailedRecently,
+    TransportFailed,
 }
 
 enum SlotFile {
@@ -227,77 +255,98 @@ impl DocsRsClient {
     pub(crate) async fn resolve_dep(
         &self,
         cache: &DocsCache,
-        parent: &ResolvedCrate,
+        p: &ResolvedCrate,
         ident: &str,
-        attempts: &mut usize,
-    ) -> Option<ResolvedDep> {
-        let want: CrateName = (!is_stdlib_crate(ident)).then(|| ident.parse().ok())??;
-        let slot = CacheSlot::registry(parent.name.clone(), parent.version.clone());
-        let path = cache.slot_dir(&slot).join(DEPS_FILE_NAME);
-        let cached = self.hop_cache().deps.get(parent).cloned();
-        let deps = 'deps: {
-            let raw_line = match cached {
-                Some(CachedDeps::Cached(deps)) => break 'deps deps,
-                Some(CachedDeps::Unavailable(until)) if Instant::now() < until => return None,
-                Some(CachedDeps::Pending(raw)) => Some(raw),
-                Some(CachedDeps::Unavailable(_)) | None => {
-                    if let Ok(Ok(raw)) =
-                        tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await
-                        && let Some(deps) = parse_deps_line(&raw)
-                    {
-                        self.put_deps(parent.clone(), CachedDeps::Cached(deps.clone()));
-                        break 'deps deps;
-                    }
-                    if *attempts == 0 {
-                        return None;
-                    }
-                    *attempts -= 1;
-                    let (n, v) = (&parent.name, &parent.version);
-                    match self.fetch_sparse_index(n).await {
-                        Ok(i) => find_index_line(&i.body, v).map(str::to_owned),
-                        Err(e) => {
-                            tracing::debug!("index {n} {v}: {e}");
-                            if matches!(e, SourceError::HttpRequest { url: _, source: _ }) {
-                                *attempts = 0;
-                            }
-                            None
-                        }
-                    }
-                }
-            };
-            if let Some(raw) = raw_line
-                && let Some(deps) = parse_deps_line(&raw)
-            {
-                write_slot_file(cache, &slot, SlotFile::Deps(raw.into_bytes())).await;
-                self.put_deps(parent.clone(), CachedDeps::Cached(deps.clone()));
-                break 'deps deps;
-            }
-            self.put_deps(
-                parent.clone(),
-                CachedDeps::Unavailable(Instant::now() + self.failure_ttl),
-            );
-            return None;
+        left: &mut usize,
+    ) -> DepLookup {
+        if *left == 0 {
+            return DepLookup::AttemptsExhausted;
+        }
+        let want = match (!is_stdlib_crate(ident)).then(|| ident.parse::<CrateName>()) {
+            Some(Ok(w)) => w,
+            Some(Err(_)) | None => return DepLookup::NotADependency,
         };
-        let dep = deps.into_iter().find(|x| x.package.same_package(&want))?;
-        (!self.is_dep_failed(cache, &dep).await).then_some(dep)
+        let deps = match self.load_deps(cache, p, left).await {
+            Deps::Ready(deps) => deps,
+            Deps::FailedRecently => return DepLookup::FailedRecently,
+            Deps::TransportFailed => return DepLookup::TransportFailed,
+        };
+        let Some(dep) = deps.into_iter().find(|x| x.package.same_package(&want)) else {
+            return DepLookup::NotADependency;
+        };
+        if self.is_dep_failed(cache, &dep).await {
+            return DepLookup::FailedRecently;
+        }
+        DepLookup::Resolved(dep)
+    }
+
+    async fn load_deps(&self, cache: &DocsCache, p: &ResolvedCrate, left: &mut usize) -> Deps {
+        let cached = self.hop_cache().deps.get(p).cloned();
+        match cached {
+            Some(CachedDeps::Cached(deps)) => Deps::Ready(deps),
+            Some(CachedDeps::Unavailable(u)) if Instant::now() < u => Deps::FailedRecently,
+            Some(CachedDeps::Pending(raw)) => self.save_deps(cache, p, Some(raw)).await,
+            Some(CachedDeps::Unavailable(_)) | None => {
+                let slot = CacheSlot::registry(p.name.clone(), p.version.clone());
+                let path = cache.slot_dir(&slot).join(DEPS_FILE);
+                if let Ok(Ok(raw)) =
+                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await
+                    && let Some(deps) = parse_deps_line(&raw)
+                {
+                    self.put_deps(p.clone(), CachedDeps::Cached(deps.clone()));
+                    return Deps::Ready(deps);
+                }
+                self.fetch_deps(cache, p, left).await
+            }
+        }
+    }
+
+    async fn fetch_deps(&self, cache: &DocsCache, p: &ResolvedCrate, left: &mut usize) -> Deps {
+        *left -= 1;
+        match self.fetch_sparse_index(&p.name).await {
+            Ok(index) => {
+                let raw = find_index_line(&index.body, &p.version).map(str::to_owned);
+                self.save_deps(cache, p, raw).await
+            }
+            Err(err) => {
+                tracing::debug!("index {} {}: {err}", p.name, p.version);
+                let until = Instant::now() + self.failure_ttl;
+                self.put_deps(p.clone(), CachedDeps::Unavailable(until));
+                match classify_source_error(&err) {
+                    DepFailure::Transport => Deps::TransportFailed,
+                    DepFailure::NoDocs(_) | DepFailure::Other => Deps::FailedRecently,
+                }
+            }
+        }
+    }
+
+    async fn save_deps(&self, cache: &DocsCache, p: &ResolvedCrate, raw: Option<String>) -> Deps {
+        if let Some(raw) = raw
+            && let Some(deps) = parse_deps_line(&raw)
+        {
+            let slot = CacheSlot::registry(p.name.clone(), p.version.clone());
+            write_slot_file(cache, &slot, SlotFile::Deps(raw.into_bytes())).await;
+            self.put_deps(p.clone(), CachedDeps::Cached(deps.clone()));
+            return Deps::Ready(deps);
+        }
+        let until = Instant::now() + self.failure_ttl;
+        self.put_deps(p.clone(), CachedDeps::Unavailable(until));
+        Deps::FailedRecently
     }
 
     async fn is_dep_failed(&self, cache: &DocsCache, dep: &ResolvedDep) -> bool {
         {
             let c = &mut self.hop_cache().failed;
-            c.retain(|_, u| *u > Instant::now());
+            c.retain(|_, until| *until > Instant::now());
             if c.contains_key(dep) {
                 return true;
             }
         }
         let root = cache.root().to_path_buf();
-        let pkg = dep.package.clone();
-        let req = dep.req.clone();
-        let ttl = self.failure_ttl;
+        let (pkg, req, ttl) = (dep.package.clone(), dep.req.clone(), self.failure_ttl);
         if let Ok(Some(rem)) = tokio::task::spawn_blocking(move || {
-            let dir = root
-                .join("crates")
-                .join(find_package_cache_dir(&root, &pkg)?.as_str());
+            let dir_name = find_package_cache_dir(&root, &pkg)?;
+            let dir = root.join("crates").join(dir_name.as_str());
             let mut newest: Option<Version> = None;
             for e in std::fs::read_dir(&dir).ok()?.flatten() {
                 if let Some(v) = e.file_name().to_str().and_then(|s| Version::parse(s).ok())
@@ -309,43 +358,38 @@ impl DocsRsClient {
                     newest = newest.max(Some(v));
                 }
             }
-            let p = dir.join(newest?.to_string()).join(NO_DOCS_FILE_NAME);
+            let p = dir.join(newest?.to_string()).join(NO_DOCS_FILE);
             ttl.checked_sub(std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok()?)
         })
         .await
         {
-            self.put_failed(dep.clone(), Instant::now() + rem);
+            let until = Instant::now() + rem;
+            put_bounded(&mut self.hop_cache().failed, dep.clone(), until);
             return true;
         }
         false
     }
 
-    pub(crate) async fn record_dep_failure(
+    pub(crate) async fn record_failure(
         &self,
         cache: &DocsCache,
         dep: ResolvedDep,
         err: Option<&SourceError>,
-        attempts: &mut usize,
-    ) {
-        self.put_failed(dep, Instant::now() + self.failure_ttl);
-        if let Some(SourceError::HttpRequest { url: _, source: _ }) = err {
-            *attempts = 0;
-        } else if let Some(SourceError::DocsRsUnavailable {
-            crate_name: n,
-            version: v,
-        }) = err
-        {
-            let slot = CacheSlot::registry(n.clone(), v.clone());
-            write_slot_file(cache, &slot, SlotFile::NoDocs).await;
+    ) -> HopOutcome {
+        let until = Instant::now() + self.failure_ttl;
+        put_bounded(&mut self.hop_cache().failed, dep, until);
+        match err.map(classify_source_error) {
+            Some(DepFailure::Transport) => HopOutcome::StopTransportFailed,
+            Some(DepFailure::NoDocs(slot)) => {
+                write_slot_file(cache, &slot, SlotFile::NoDocs).await;
+                HopOutcome::Continue
+            }
+            Some(DepFailure::Other) | None => HopOutcome::Continue,
         }
     }
 
     fn put_deps(&self, key: ResolvedCrate, val: CachedDeps) {
         put_bounded(&mut self.hop_cache().deps, key, val);
-    }
-
-    fn put_failed(&self, key: ResolvedDep, until: Instant) {
-        put_bounded(&mut self.hop_cache().failed, key, until);
     }
 
     fn hop_cache(&self) -> std::sync::MutexGuard<'_, HopCache> {
@@ -450,10 +494,13 @@ impl DocsRsClient {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum DepKind {
+    #[default]
     Normal,
+    Dev,
+    Build,
     #[serde(other)]
     Other,
 }
@@ -534,9 +581,12 @@ fn parse_deps_line(line: &str) -> Option<Vec<ResolvedDep>> {
     let entry: SparseIndexEntry = serde_json::from_str(line).ok()?;
     let mut deps: Vec<ResolvedDep> = Vec::new();
     for d in entry.deps {
+        match d.kind.unwrap_or_default() {
+            DepKind::Normal => {}
+            DepKind::Dev | DepKind::Build | DepKind::Other => continue,
+        }
         let raw_pkg = d.package.as_deref().unwrap_or(&d.name);
-        if matches!(d.kind, None | Some(DepKind::Normal))
-            && let Ok(package) = raw_pkg.parse::<CrateName>()
+        if let Ok(package) = raw_pkg.parse::<CrateName>()
             && let Ok(req) = VersionReq::parse(&d.req)
         {
             if let Some(prev) = deps.iter_mut().find(|e| e.package.same_package(&package)) {
@@ -553,6 +603,27 @@ fn parse_deps_line(line: &str) -> Option<Vec<ResolvedDep>> {
     Some(deps)
 }
 
+fn classify_source_error(err: &SourceError) -> DepFailure {
+    use SourceError as E;
+    match err {
+        E::HttpRequest { url: _, source: _ } => DepFailure::Transport,
+        E::DocsRsUnavailable {
+            crate_name: n,
+            version: v,
+        } => DepFailure::NoDocs(CacheSlot::registry(n.clone(), v.clone())),
+        E::HttpClientInit(_) | E::HttpStatus { url: _, status: _ } => DepFailure::Other,
+        E::ResponseTooLarge {
+            url: _,
+            limit_bytes: _,
+        } => DepFailure::Other,
+        E::CrateNotFound { crate_name: _ }
+        | E::VersionNotFound {
+            crate_name: _,
+            spec: _,
+        } => DepFailure::Other,
+    }
+}
+
 fn put_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, val: V) {
     if map.len() >= MAX_DEP_CACHE_ENTRIES {
         map.clear();
@@ -562,17 +633,18 @@ fn put_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, val: V) {
 
 async fn write_slot_file(cache: &DocsCache, slot: &CacheSlot, file: SlotFile) {
     let dir = cache.slot_dir(slot);
-    match cache.lock_slot(slot).await {
-        Err(e) => tracing::debug!("lock {}: {e}", dir.display()),
-        Ok(_lock) => {
+    match cache.try_lock_slot(slot).await {
+        Err(err) => tracing::debug!("lock {}: {err}", dir.display()),
+        Ok(None) => tracing::debug!("slot busy, skipped write in {}", dir.display()),
+        Ok(Some(_lock)) => {
             let _ = tokio::task::spawn_blocking(move || {
-                let (name, bytes, ok) = match file {
-                    SlotFile::Deps(b) => (DEPS_FILE_NAME, b, dir.is_dir()),
-                    SlotFile::NoDocs => (NO_DOCS_FILE_NAME, Vec::new(), true),
+                let res = match file {
+                    SlotFile::Deps(b) if dir.is_dir() => write_atomic(&dir.join(DEPS_FILE), &b),
+                    SlotFile::Deps(_) => return,
+                    SlotFile::NoDocs => write_atomic(&dir.join(NO_DOCS_FILE), &[]),
                 };
-                let p = dir.join(name);
-                if ok && let Err(e) = write_atomic(&p, &bytes) {
-                    tracing::debug!("write {}: {e}", p.display());
+                if let Err(err) = res {
+                    tracing::debug!("write sidecar in {}: {err}", dir.display());
                 }
             })
             .await;

@@ -150,17 +150,14 @@ impl Reexports {
                 current = submod;
                 continue;
             }
-            if children.iter().any(|item| {
-                !matches!(
-                    item.inner,
-                    ItemKind::Use(_)
-                        | ItemKind::Function(_)
-                        | ItemKind::Constant(_)
-                        | ItemKind::Static(_)
-                        | ItemKind::Macro(_)
-                        | ItemKind::ProcMacro(_)
-                )
-            }) {
+            use ItemKind as K;
+            let leaf = |k: &ItemKind| {
+                matches!(
+                    k,
+                    K::Use(_) | K::Function(_) | K::Constant(_) | K::Static(_)
+                ) || matches!(k, K::Macro(_) | K::ProcMacro(_))
+            };
+            if children.iter().any(|item| !leaf(&item.inner)) {
                 return Self::default();
             }
             let mut has_use = false;
@@ -202,11 +199,8 @@ impl fmt::Display for Reexports {
         if sources.is_empty() {
             return f.write_str("; use `search_items` to find its path");
         }
-        let globs = sources
-            .iter()
-            .map(|s| format!("`{s}::*`"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let globs: Vec<_> = sources.iter().map(|s| format!("`{s}::*`")).collect();
+        let globs = globs.join(", ");
         let std_only = sources
             .iter()
             .all(|s| matches!(s.split("::").next(), Some("std" | "core" | "alloc")));
@@ -360,11 +354,11 @@ pub fn render_item(
     resolved: &ResolvedItem<'_>,
     include: &[IncludeSection],
 ) -> String {
-    render_item_with_reexport(krate, crate_name, version, resolved, include, None)
+    render_item_as(krate, crate_name, version, resolved, include, None)
 }
 
 /// Renders a resolved item, optionally noting the re-export path it was reached through.
-pub(crate) fn render_item_with_reexport(
+pub(crate) fn render_item_as(
     krate: &Crate,
     crate_name: &CrateName,
     version: &CrateVersion,

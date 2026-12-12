@@ -4,7 +4,7 @@ use crate::cache::{CacheError, CacheSlot, CachedDocs, Docs, DocsCache, ReadableD
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
-use crate::docs_rs::{DocsRsClient, ResolvedCrate, SourceError};
+use crate::docs_rs::{DepLookup, DocsRsClient, HopOutcome, ResolvedCrate, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::query::{self, IncludeSection, ItemSelector, QueryError, ReexportHop, ResolvedItem};
 use crate::rustdoc::ItemId;
@@ -258,6 +258,11 @@ struct RenderedItems {
     markdown: String,
 }
 
+struct HopWalk {
+    remaining: usize,
+    outcome: HopOutcome,
+}
+
 impl McpServer {
     async fn run_search_structured(
         &self,
@@ -268,11 +273,9 @@ impl McpServer {
             no_default_features: params.no_default_features,
             all_features: params.all_features,
         };
-        let v = params.version.as_deref();
-        let m = params.member.as_deref();
-        let loaded = self
-            .load_crate(&params.crate_name, v, params.source, m, flags)
-            .await?;
+        let c = &params.crate_name;
+        let (v, m) = (params.version.as_deref(), params.member.as_deref());
+        let loaded = self.load_crate(c, v, params.source, m, flags).await?;
         tokio::task::spawn_blocking(move || {
             let index = loaded.krate.search_index(&loaded.target.name);
             let results = index.search(&SearchQuery {
@@ -335,13 +338,12 @@ impl McpServer {
             (Some(_), Some(_)) => return bad("specify either `path` or `items`, not both"),
             (None, None | Some(_)) => return bad("specify `path` or a non-empty `items` list"),
         };
-        let is_batch = raw_targets.len() > 1;
-        let mut parsed_targets: Vec<_> = raw_targets
+        let mut parsed: Vec<_> = raw_targets
             .iter()
             .map(|r| r.parse::<ItemSelector>())
             .collect();
-        if !is_batch && parsed_targets[0].is_err() {
-            return Err(parsed_targets.remove(0).unwrap_err().into());
+        if raw_targets.len() == 1 && parsed[0].is_err() {
+            return Err(parsed.remove(0).unwrap_err().into());
         }
 
         let flags = FeatureFlags {
@@ -349,26 +351,28 @@ impl McpServer {
             no_default_features: params.no_default_features,
             all_features: params.all_features,
         };
-        let v = params.version.as_deref();
-        let m = params.member.as_deref();
-        let loaded = self
-            .load_crate(&params.crate_name, v, params.source, m, flags)
-            .await?;
+        let c = &params.crate_name;
+        let (v, m) = (params.version.as_deref(), params.member.as_deref());
+        let loaded = self.load_crate(c, v, params.source, m, flags).await?;
 
-        let sections = params
+        let sec = params
             .include
             .unwrap_or_else(|| IncludeSection::default_set().to_vec());
-        let ctx_lines = params.context_lines.unwrap_or(DEFAULT_CONTEXT_LINES);
-        let ctx_lines = ctx_lines.min(MAX_CONTEXT_LINES);
+        let ctx = params.context_lines.unwrap_or(DEFAULT_CONTEXT_LINES);
+        let ctx = ctx.min(MAX_CONTEXT_LINES);
         let mut source_errs: HashMap<CacheSlot, Option<String>> = HashMap::new();
         let mut pending = Vec::with_capacity(raw_targets.len());
-        let want_source = sections.contains(&IncludeSection::Source);
-        for (raw, parsed) in raw_targets.into_iter().zip(parsed_targets) {
+        let want_source = sec.contains(&IncludeSection::Source);
+        let mut walk = HopWalk {
+            remaining: MAX_REEXPORT_ATTEMPTS,
+            outcome: HopOutcome::Continue,
+        };
+        for (raw, parsed) in raw_targets.into_iter().zip(parsed) {
             let label = parsed.as_ref().map_or(raw, ToString::to_string);
             let result = match parsed {
                 Ok(sel) => {
-                    let mut attempts = MAX_REEXPORT_ATTEMPTS;
-                    self.resolve_at_depth(loaded.clone(), sel, None, 0, &mut attempts)
+                    walk.remaining = MAX_REEXPORT_ATTEMPTS;
+                    self.resolve_at_depth(loaded.clone(), sel, None, 0, &mut walk)
                         .await
                 }
                 Err(err) => Err(err.into()),
@@ -391,7 +395,7 @@ impl McpServer {
         }
         let cache = Arc::clone(&self.cache);
         tokio::task::spawn_blocking(move || {
-            render_pending(&cache, pending, &sections, ctx_lines, &source_errs)
+            render_pending(&cache, pending, &sec, ctx, &source_errs)
         })
         .await?
     }
@@ -402,7 +406,7 @@ impl McpServer {
         selector: ItemSelector,
         reexported_as: Option<String>,
         depth: usize,
-        attempts: &mut usize,
+        walk: &mut HopWalk,
     ) -> Result<Vec<ResolvedTarget>, ToolError> {
         let is_path = matches!(selector, ItemSelector::Path(_));
         let can_hop = is_path && loaded.target.slot.is_registry();
@@ -419,7 +423,8 @@ impl McpServer {
         let res = tokio::task::spawn_blocking(move || {
             let (t, k) = (&loaded.target, &loaded.krate);
             let id_paths = (!is_path).then(|| k.search_index(&t.name).id_paths());
-            query::resolve_selector_all(k, &t.name, &t.version, &selector, id_paths).map(|found| {
+            let found = query::resolve_selector_all(k, &t.name, &t.version, &selector, id_paths)?;
+            Ok::<_, QueryError>(
                 found
                     .into_iter()
                     .map(|r| ResolvedTarget {
@@ -431,8 +436,8 @@ impl McpServer {
                         path: r.path,
                         reexported_as: reexported_as.clone(),
                     })
-                    .collect::<Vec<_>>()
-            })
+                    .collect(),
+            )
         })
         .await?;
         match res {
@@ -442,7 +447,7 @@ impl McpServer {
                 let err = QueryError::InvalidTarget {
                     reason: "re-export hop unresolved",
                 };
-                self.try_hops(&parent, hops, &via, depth + 1, attempts)
+                self.try_hops(&parent, hops, &via, depth + 1, walk)
                     .await
                     .ok_or_else(|| err.into())
             }
@@ -450,8 +455,7 @@ impl McpServer {
                 let mut out: Vec<ResolvedTarget> = Vec::with_capacity(items.len());
                 for mut item in items {
                     let next = if let Some(h) = item.ext_hop.take() {
-                        self.try_hops(&parent, vec![h], &via, depth + 1, attempts)
-                            .await
+                        self.try_hops(&parent, vec![h], &via, depth + 1, walk).await
                     } else {
                         None
                     };
@@ -475,7 +479,7 @@ impl McpServer {
                     } => reexports.hops.clone(),
                     QueryError::InvalidTarget { reason: _ } => Vec::new(),
                 };
-                self.try_hops(&parent, hops, &via, depth + 1, attempts)
+                self.try_hops(&parent, hops, &via, depth + 1, walk)
                     .await
                     .ok_or_else(|| err.into())
             }
@@ -489,26 +493,33 @@ impl McpServer {
         hops: Vec<ReexportHop>,
         via: &str,
         next_depth: usize,
-        attempts: &mut usize,
+        walk: &mut HopWalk,
     ) -> Option<Vec<ResolvedTarget>> {
         if next_depth > MAX_REEXPORT_HOPS {
             return None;
         }
         let (s, c) = (&self.source, &self.cache);
         for hop in hops {
-            if *attempts == 0 {
-                break;
+            match walk.outcome {
+                HopOutcome::Continue => {}
+                HopOutcome::StopTransportFailed => break,
             }
             let Some(target) = hop.target.segments().first() else {
                 continue;
             };
-            let Some(dep) = s.resolve_dep(c, parent, target, attempts).await else {
-                continue;
+            let dep = match s.resolve_dep(c, parent, target, &mut walk.remaining).await {
+                DepLookup::Resolved(dep) => dep,
+                DepLookup::NotADependency | DepLookup::FailedRecently => continue,
+                DepLookup::AttemptsExhausted => break,
+                DepLookup::TransportFailed => {
+                    walk.outcome = HopOutcome::StopTransportFailed;
+                    break;
+                }
             };
-            if *attempts == 0 {
+            if walk.remaining == 0 {
                 break;
             }
-            *attempts -= 1;
+            walk.remaining -= 1;
             let pkg = dep.package.as_str();
             let ver = dep.req.to_string();
             let flags = FeatureFlags::default();
@@ -516,18 +527,24 @@ impl McpServer {
                 Ok(loaded) => loaded,
                 Err(err) => {
                     tracing::debug!("re-export load {pkg} {ver} failed: {err}");
-                    let src = if let ToolError::Source(e) = &err {
-                        Some(e)
-                    } else {
-                        None
+                    use ToolError as E;
+                    let src = match &err {
+                        E::Source(e) => Some(e),
+                        E::Domain(_) | E::Cache(_) | E::Query(_) | E::Search(_) => None,
+                        E::SourceRead(_) | E::SourceLoad(_) | E::TaskJoin(_) => None,
                     };
-                    s.record_dep_failure(c, dep, src, attempts).await;
-                    continue;
+                    match s.record_failure(c, dep, src).await {
+                        HopOutcome::Continue => continue,
+                        HopOutcome::StopTransportFailed => {
+                            walk.outcome = HopOutcome::StopTransportFailed;
+                            break;
+                        }
+                    }
                 }
             };
             let sel = ItemSelector::Path(hop.target);
-            let fut =
-                self.resolve_at_depth(dep_loaded, sel, Some(via.to_owned()), next_depth, attempts);
+            let ask = Some(via.to_owned());
+            let fut = self.resolve_at_depth(dep_loaded, sel, ask, next_depth, walk);
             match Box::pin(fut).await {
                 Ok(found) => return Some(found),
                 Err(err) => tracing::debug!("re-export hop via `{via}` missed: {err}"),
@@ -544,17 +561,9 @@ impl McpServer {
         member: Option<&str>,
         flags: FeatureFlags,
     ) -> Result<LoadedCrate, ToolError> {
-        let target = resolve_target(
-            &self.cache,
-            &self.source,
-            raw_crate,
-            raw_version,
-            source,
-            member,
-            flags,
-        )
-        .await?;
-        let krate = load_target(&self.cache, &self.source, &target).await?;
+        let (c, s) = (&self.cache, &self.source);
+        let target = resolve_target(c, s, raw_crate, raw_version, source, member, flags).await?;
+        let krate = load_target(c, s, &target).await?;
         Ok(LoadedCrate { target, krate })
     }
 }
@@ -755,8 +764,7 @@ fn render_pending(
     let mut readers: HashMap<CacheSlot, SourceReader> = HashMap::new();
     let mut blocks = Vec::with_capacity(pending.len());
     let mut links: Vec<Resource> = Vec::with_capacity(pending.len());
-    let mut first_err: Option<ToolError> = None;
-    let mut any_ok = false;
+    let (mut first_err, mut any_ok) = (None, false);
     for target in pending {
         let (prev_blocks, prev_links) = (blocks.len(), links.len());
         let target_res = target.result.and_then(|items| {
@@ -767,8 +775,7 @@ fn render_pending(
                 };
                 let via = r.reexported_as.as_deref();
                 let res = ResolvedItem { item, path: r.path };
-                let mut md =
-                    query::render_item_with_reexport(k, &t.name, &t.version, &res, sections, via);
+                let mut md = query::render_item_as(k, &t.name, &t.version, &res, sections, via);
                 if want_src {
                     let reader = readers.entry(t.slot.clone()).or_insert_with(|| {
                         let roots = source::slot_source_roots(cache, &t.slot);

@@ -1190,6 +1190,116 @@ async fn transport_failure_ends_walk_on_first_dep() {
         "expected exactly 1 request, got {:?}",
         reqs.lock().unwrap()
     );
+
+    // A batch of 8 typos on a fresh server during a transport failure must ALSO make only
+    // 1 connection attempt across the entire call (remembered batch-wide).
+    let reqs_batch = Arc::new(Mutex::new(Vec::new()));
+    let reqs_batch_c = Arc::clone(&reqs_batch);
+    let http_batch = MockHttp::start(move |path| {
+        reqs_batch_c.lock().unwrap().push(path.to_owned());
+        Vec::new()
+    });
+    let batch_cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let batch_endpoints = Endpoints {
+        index: http_batch.url(),
+        docs: http_batch.url(),
+        archive: http_batch.url(),
+    };
+    let batch_server = McpServer::new(
+        batch_cache,
+        DocsRsClient::with_endpoints(batch_endpoints).unwrap(),
+    );
+    let mut batch_params = get_item_params("facade", "facade::Typo0");
+    batch_params.version = Some("1.0.0".to_owned());
+    batch_params.path = None;
+    batch_params.items = Some((0..8).map(|i| format!("facade::Typo{i}")).collect());
+    let batch_err = batch_server
+        .lookup_item(batch_params)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(batch_err.contains("`dep_a::*`"), "got:\n{batch_err}");
+    assert_eq!(
+        reqs_batch.lock().unwrap().len(),
+        1,
+        "batch of 8 typos during transport failure must make 1 connection attempt, got {:?}",
+        reqs_batch.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn busy_slot_lock_skips_deps_write_without_waiting() {
+    let clap_json = glob_reexport_crate_json("clap", "clap_builder");
+    let clap_idx = index_line(
+        "clap",
+        "4.6.10",
+        false,
+        r#"{"name":"clap_builder","req":"=4.6.10","kind":"normal"}"#,
+        None,
+    );
+    let builder_idx = index_line("clap_builder", "4.6.10", false, "", None);
+    let builder_json = struct_crate_json("clap_builder", "Command", "CLI builder.", None);
+
+    let mut routes = HashMap::new();
+    routes.insert(index_route("clap"), response("200 OK", clap_idx.as_bytes()));
+    routes.insert(
+        docs_route("clap", "4.6.10"),
+        response("200 OK", clap_json.as_bytes()),
+    );
+    routes.insert(
+        index_route("clap_builder"),
+        response("200 OK", builder_idx.as_bytes()),
+    );
+    routes.insert(
+        docs_route("clap_builder", "4.6.10"),
+        response("200 OK", builder_json.as_bytes()),
+    );
+
+    let reg = MockRegistry::start(routes);
+    let dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let name: CrateName = "clap".parse().unwrap();
+    let ver = CrateVersion::new("4.6.10".parse().unwrap());
+    let json_path = cache.crate_json_path(&name, &ver);
+    write_atomic(&json_path, clap_json.as_bytes()).unwrap();
+
+    // Hold the cross-process slot lock for `clap 4.6.10` while resolving `clap::Command`.
+    let locks_dir = dir.path().join("locks");
+    std::fs::create_dir_all(&locks_dir).unwrap();
+    let tag_hash = &sha256_hex(b"r\x00clap\x004.6.10")[..32];
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks_dir.join(format!("slot-{tag_hash}.lock")))
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let server = reg.server_with_dir(dir.path());
+    let mut params = get_item_params("clap", "clap::Command");
+    params.version = Some("4.6.10".to_owned());
+    let md = tokio::time::timeout(Duration::from_secs(2), server.lookup_item(params.clone()))
+        .await
+        .expect("lookup must not wait on a busy slot lock")
+        .unwrap();
+    assert!(
+        md.starts_with("# clap::Command\n\n*struct re-exported from clap_builder 4.6.10*"),
+        "got:\n{md}"
+    );
+    assert!(
+        !json_path.with_file_name("deps.json").exists(),
+        "deps.json write must be skipped while slot lock is held"
+    );
+
+    // Release lock -> a fresh process writes deps.json on the next lookup.
+    drop(lock_file);
+    let server2 = reg.server_with_dir(dir.path());
+    server2.lookup_item(params).await.unwrap();
+    assert!(
+        json_path.with_file_name("deps.json").is_file(),
+        "next lookup after lock release must persist deps.json"
+    );
 }
 
 #[tokio::test]
