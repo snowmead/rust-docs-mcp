@@ -41,7 +41,7 @@ MSYS2). Installer options: `--install-dir DIR`, `--version vX.Y.Z`,
 ### Cargo
 
 ```sh
-cargo install --locked --git https://github.com/snowmead/rust-docs-mcp --tag v1.0.1
+cargo install --locked --git https://github.com/snowmead/rust-docs-mcp --tag v1.1.0
 ```
 
 This needs Rust 1.100 or newer. It does not change your Claude Code settings.
@@ -99,8 +99,10 @@ MCP resources under `rustdoc://cache`,
 `rustdoc://{crate}/{version}/source/{file}`.
 
 Some crates re-export their items from another crate: `clap::Command` comes
-from `clap_builder`. Those items are documented in the crate that defines
-them. A lookup that fails on such a path names the re-export.
+from `clap_builder`. For a crates.io crate, `get_item` follows the re-export,
+up to 3 crates deep, and answers from the crate that defines the item, under
+the path you asked for. `search_items` and `crate_overview` stay inside one
+crate. A lookup that cannot follow a re-export names it.
 
 ## How it works
 
