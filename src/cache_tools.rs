@@ -604,6 +604,7 @@ mod tests {
         write_atomic(&git_dir.join("docs.json"), MINIMAL).unwrap();
         let git_meta = CrateMetadata {
             crate_name: Some("git-demo".into()),
+            package_name: Some("git-demo".into()),
             version: Some("0.1.0+git.deadbeef1234".into()),
             origin: SourceOrigin::Git {
                 url: "https://example.com/git-demo.git".into(),
@@ -612,6 +613,7 @@ mod tests {
                 full_commit: None,
             },
             source_path: None,
+            workspace_members: Vec::new(),
         };
         write_atomic(
             &git_dir.join("source.json"),

@@ -3581,3 +3581,233 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
             .any(|p| p == "/legacy_case/legacy_case-0.1.0.crate")
     );
 }
+
+#[tokio::test]
+async fn cached_workspace_member_path_slot_blocks_sibling_reads_across_tools() {
+    use rust_docs_mcp::cache::{CacheSlot, write_atomic};
+    use rust_docs_mcp::mcp::McpServer;
+    use rust_docs_mcp::overview::{CrateOverviewParams, OverviewSection, crate_overview};
+
+    let ws = TempDir::new().unwrap();
+    let write = |rel: &str, body: &str| {
+        let path = ws.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"member-x\", \"member-y\"]\nresolver = \"3\"\n",
+    );
+    write(
+        "member-x/Cargo.toml",
+        "[package]\nname = \"member-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [features]\nfeat_x = []\n",
+    );
+    write("member-x/src/lib.rs", "pub struct FromX;\n");
+    write(
+        "member-y/Cargo.toml",
+        "[package]\nname = \"member-y\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [features]\nfeat_y = []\n",
+    );
+    write("member-y/src/lib.rs", "pub struct FromY;\n");
+
+    let cache_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let docs_rs = DocsRsClient::new().unwrap();
+    let x_dir = ws.path().join("member-x");
+    let y_dir = ws.path().join("member-y");
+
+    let path_source = |dir: &Path| SourceParam::Path {
+        path: dir.display().to_string(),
+        crate_name: None,
+    };
+    let overview = |crate_name: &str, dir: &Path, sections: Option<Vec<OverviewSection>>| {
+        crate_overview(
+            &cache,
+            &docs_rs,
+            CrateOverviewParams {
+                crate_name: crate_name.to_owned(),
+                version: None,
+                sections,
+                max_depth: None,
+                focus: None,
+                source: Some(path_source(dir)),
+                member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+
+    // Cache `member-x` with a `crate` override alias to prove sibling isolation holds even
+    // when `source.json`'s `crate_name` is an override.
+    let loaded_x = sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Path {
+            path: x_dir.clone(),
+            name: Some("custom-alias".parse().unwrap()),
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded_x.crate_name.as_str(), "custom-alias");
+
+    // Sibling read via `crate_overview` (default sections AND structure-only) must error.
+    for sections in [None, Some(vec![OverviewSection::Structure])] {
+        let err = overview("member-y", &x_dir, sections)
+            .await
+            .expect_err("sibling read on member-x path slot must fail");
+        assert!(
+            err.contains("member-x") && err.contains("member-y"),
+            "got: {err}"
+        );
+    }
+
+    // Sibling read via `get_item` must also error instead of returning FromX under member-y.
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        docs_rs.clone(),
+    );
+    let mut item_params = get_item_params("member-y", "FromX");
+    item_params.source = Some(path_source(&x_dir));
+    let item_err = server
+        .lookup_item(item_params)
+        .await
+        .expect_err("get_item for sibling on member-x slot must fail")
+        .to_string();
+    assert!(
+        item_err.contains("member-x") && item_err.contains("member-y"),
+        "got: {item_err}"
+    );
+
+    // Reading `member-x` shows `FromX` and `feat_x`.
+    let (_, ov_x) = overview(
+        "member-x",
+        &x_dir,
+        Some(vec![OverviewSection::Structure, OverviewSection::Features]),
+    )
+    .await
+    .unwrap();
+    assert!(ov_x.structure.as_deref().unwrap().contains("FromX"));
+    assert_eq!(ov_x.features.as_deref(), Some("- `feat_x`"));
+
+    // Caching `member-y` directly and reading it shows `FromY` and `feat_y`.
+    sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Path {
+            path: y_dir.clone(),
+            name: None,
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, ov_y) = overview(
+        "member-y",
+        &y_dir,
+        Some(vec![OverviewSection::Structure, OverviewSection::Features]),
+    )
+    .await
+    .unwrap();
+    assert!(ov_y.structure.as_deref().unwrap().contains("FromY"));
+    assert_eq!(ov_y.features.as_deref(), Some("- `feat_y`"));
+
+    // `cache_status` and `remove_crate` match Path slots across `-`/`_` spellings too.
+    let st = cache_status(
+        &cache,
+        CacheStatusParams {
+            crates: Some(vec!["member_y".into()]),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        st.entries.iter().any(|e| e.name == "member-y"),
+        "got: {:?}",
+        st.entries
+    );
+    let rem = remove_crate(
+        &cache,
+        RemoveCrateParams {
+            crate_name: "member_y".into(),
+            version: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(rem.starts_with("Removed "), "got: {rem}");
+
+    // Building an explicit member into `x_dir`'s targeted slot must keep `package_name`
+    // in `source.json` so root sibling reads (`member-y`) remain rejected.
+    sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Path {
+            path: x_dir.clone(),
+            name: Some("custom-alias".parse().unwrap()),
+        },
+        &LoadOptions {
+            features: FeatureOptions::Auto,
+            members: Some(vec!["member-x".into()]),
+            force: false,
+            deadline: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let err_after_members = overview("member-y", &x_dir, None)
+        .await
+        .expect_err("member-y must stay rejected after members build on x_dir slot");
+    assert!(
+        err_after_members.contains("member-x") && err_after_members.contains("member-y"),
+        "got: {err_after_members}"
+    );
+
+    // Single-package local crate built via `sources::load` records `workspace_members` in
+    // `source.json`, so reading by custom lib name reuses a legacy `metadata.json` without
+    // re-running `cargo metadata`.
+    let solo = TempDir::new().unwrap();
+    fs::create_dir_all(solo.path().join("src")).unwrap();
+    fs::write(
+        solo.path().join("Cargo.toml"),
+        "[package]\nname = \"solo-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [lib]\nname = \"solo_custom\"\n[features]\nfeat_a = []\n",
+    )
+    .unwrap();
+    fs::write(solo.path().join("src/lib.rs"), "pub struct Solo;\n").unwrap();
+    sources::load(
+        &cache,
+        &docs_rs,
+        &Source::Path {
+            path: solo.path().to_path_buf(),
+            name: None,
+        },
+        &LoadOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let solo_canon = fs::canonicalize(solo.path()).unwrap();
+    let solo_slot = CacheSlot::path(&solo_canon);
+    write_atomic(
+        &cache.slot_dir(&solo_slot).join("metadata.json"),
+        br#"{"features":"- `cached_legacy`","deps":"*(none)*","tree":"solo-crate 0.1.0"}"#,
+    )
+    .unwrap();
+    fs::write(solo.path().join("Cargo.toml"), "invalid = [").unwrap();
+    let (_, solo_ov) = overview(
+        "solo_custom",
+        solo.path(),
+        Some(vec![OverviewSection::Features]),
+    )
+    .await
+    .expect("single-package source.json workspace_members avoids re-running cargo metadata");
+    assert_eq!(solo_ov.features.as_deref(), Some("- `cached_legacy`"));
+}

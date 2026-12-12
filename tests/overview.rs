@@ -996,6 +996,7 @@ async fn workspace_members_get_their_own_overview_metadata() {
         "version": "0.1.0",
         "origin": { "kind": "local_path", "path": root },
         "source_path": root,
+        "workspace_members": ["ws-a", "ws-b"],
     });
     write_atomic(
         &cache.slot_dir(&slot).join("source.json"),
@@ -1003,7 +1004,7 @@ async fn workspace_members_get_their_own_overview_metadata() {
     )
     .unwrap();
     let source = DocsRsClient::new().unwrap();
-    let features = |crate_name: &str, member: &str| {
+    let features = |crate_name: &str, member: Option<&str>| {
         crate_overview(
             &cache,
             &source,
@@ -1017,7 +1018,7 @@ async fn workspace_members_get_their_own_overview_metadata() {
                     path: root.display().to_string(),
                     crate_name: None,
                 }),
-                member: Some(member.to_owned()),
+                member: member.map(str::to_owned),
                 features: None,
                 no_default_features: None,
                 all_features: None,
@@ -1025,13 +1026,20 @@ async fn workspace_members_get_their_own_overview_metadata() {
         )
     };
 
-    // The member names the package, even when `crate` names another one.
-    let (_, mismatched) = features("ws-a", "ws-b").await.unwrap();
-    let (_, a) = features("ws-a", "ws-a").await.unwrap();
-    let (_, b) = features("ws-b", "ws-b").await.unwrap();
+    // The member names the package, even when `crate` names another one, and implicit
+    // member reads (`member: None`) and `-`/`_` member spellings succeed on a workspace root.
+    let (_, mismatched) = features("ws-a", Some("ws-b")).await.unwrap();
+    let (_, a) = features("ws-a", Some("ws-a")).await.unwrap();
+    let (_, b) = features("ws-b", Some("ws-b")).await.unwrap();
+    let (_, implicit_b) = features("ws-b", None).await.unwrap();
+    let (_, implicit_under) = features("ws_b", None).await.unwrap();
+    let (_, explicit_under) = features("ws-a", Some("ws_b")).await.unwrap();
     assert_eq!(mismatched.features.as_deref(), Some("- `ws_b`"));
     assert_eq!(a.features.as_deref(), Some("- `ws_a`"));
     assert_eq!(b.features.as_deref(), Some("- `ws_b`"));
+    assert_eq!(implicit_b.features.as_deref(), Some("- `ws_b`"));
+    assert_eq!(implicit_under.features.as_deref(), Some("- `ws_b`"));
+    assert_eq!(explicit_under.features.as_deref(), Some("- `ws_b`"));
 }
 
 #[tokio::test]
@@ -1102,4 +1110,346 @@ async fn features_fall_back_to_sparse_index_through_docs_rs_client() {
         "{too_large}"
     );
     assert!(!stored);
+}
+
+#[tokio::test]
+async fn targeted_workspace_member_slot_rejects_sibling_and_allows_lib_name_or_override() {
+    let dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let write = |rel: &str, body: &str| {
+        let path = ws.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"ws-x\", \"ws-y\"]\nresolver = \"3\"\n",
+    );
+    write(
+        "ws-x/Cargo.toml",
+        "[package]\nname = \"ws-x\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [lib]\nname = \"custom_x_lib\"\n\
+         [features]\nfeat_x = []\n",
+    );
+    write("ws-x/src/lib.rs", "pub struct FromX;\n");
+    write(
+        "ws-y/Cargo.toml",
+        "[package]\nname = \"ws-y\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [features]\nfeat_y = []\n",
+    );
+    write("ws-y/src/lib.rs", "pub struct FromY;\n");
+
+    let ws_root = fs::canonicalize(ws.path()).unwrap();
+    let x_dir = ws_root.join("ws-x");
+    let x_slot = CacheSlot::path(&x_dir);
+    let x_docs = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": { "id": 0, "name": "custom_x_lib", "visibility": "public", "inner": { "module": { "items": [1] } } },
+            "1": { "id": 1, "name": "FromX", "visibility": "public", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["custom_x_lib"] },
+            "1": { "crate_id": 0, "path": ["custom_x_lib", "FromX"] }
+        }
+    }"#;
+    write_atomic(&cache.slot_variant_json_path(&x_slot, None, None), x_docs).unwrap();
+
+    // Seed a 1.0.0-style `source.json` (no `workspace_members` field) for the targeted member `ws-x`.
+    let write_source_meta = |crate_name: &str| {
+        let meta = json!({
+            "crate_name": crate_name,
+            "version": "0.1.0",
+            "origin": { "kind": "local_path", "path": x_dir },
+            "source_path": ws_root,
+        });
+        write_atomic(
+            &cache.slot_dir(&x_slot).join("source.json"),
+            meta.to_string().as_bytes(),
+        )
+        .unwrap();
+    };
+    write_source_meta("ws-x");
+
+    let source = DocsRsClient::new().unwrap();
+    let call = |crate_name: &str| {
+        crate_overview(
+            &cache,
+            &source,
+            CrateOverviewParams {
+                crate_name: crate_name.to_owned(),
+                version: None,
+                sections: Some(vec![OverviewSection::Structure, OverviewSection::Features]),
+                max_depth: None,
+                focus: None,
+                source: Some(SourceParam::Path {
+                    path: x_dir.display().to_string(),
+                    crate_name: None,
+                }),
+                member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+
+    // 1. Reading with sibling's name (`ws-y` or `ws_y`) must fail and must NOT write metadata.json.
+    for sibling in ["ws-y", "ws_y"] {
+        let err = call(sibling)
+            .await
+            .expect_err("reading sibling from ws-x slot must error");
+        assert!(
+            err.contains("ws-x") && err.contains(sibling),
+            "expected clear mismatch error, got: {err}"
+        );
+        assert!(
+            !cache.slot_dir(&x_slot).join("metadata.json").exists(),
+            "rejected sibling read must not store metadata.json"
+        );
+    }
+
+    // 1b. Passing an explicit uncached sibling `member` with `sections: ["features"]` (no
+    // `Structure`) must also fail and must not write a phantom `members/<m>/metadata.json`.
+    for sibling in ["ws-y", "ws_y"] {
+        let err = crate_overview(
+            &cache,
+            &source,
+            CrateOverviewParams {
+                crate_name: "ws-x".to_owned(),
+                version: None,
+                sections: Some(vec![OverviewSection::Features]),
+                max_depth: None,
+                focus: None,
+                source: Some(SourceParam::Path {
+                    path: x_dir.display().to_string(),
+                    crate_name: None,
+                }),
+                member: Some(sibling.to_owned()),
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+        .await
+        .expect_err("explicit uncached sibling member on ws-x slot must error");
+        assert!(
+            err.contains(sibling),
+            "expected clear member error, got: {err}"
+        );
+        assert!(
+            !cache.slot_dir(&x_slot).join("members").exists(),
+            "rejected member read must not create phantom members/metadata.json"
+        );
+    }
+
+    // 2. Reading with the crate's custom lib name (`custom_x_lib`) still works and uses `ws-x`
+    // from source.json for features.
+    let (_, by_lib) = call("custom_x_lib")
+        .await
+        .expect("reading by custom lib name must succeed");
+    assert!(
+        by_lib.structure.as_deref().unwrap().contains("FromX"),
+        "got: {:?}",
+        by_lib.structure
+    );
+    assert_eq!(by_lib.features.as_deref(), Some("- `feat_x`"));
+
+    // 3. Reading `ws-x` shows `ws-x`'s own structure and features, never `ws-y`'s.
+    let (_, by_pkg) = call("ws-x").await.unwrap();
+    assert!(by_pkg.structure.as_deref().unwrap().contains("FromX"));
+    assert_eq!(by_pkg.features.as_deref(), Some("- `feat_x`"));
+
+    // 4. Legacy 1.0.0 `metadata.json` (with `tree` set and no `package_name`/`workspace_members`)
+    // triggers a one-time refresh that rejects sibling `ws-y` and upgrades `metadata.json`
+    // for `custom_x_lib` with `package_name` and `workspace_members`.
+    write_atomic(
+        &cache.slot_dir(&x_slot).join("metadata.json"),
+        br#"{"features":"- `stale_legacy`","deps":"*(none)*","tree":"ws-x 0.1.0"}"#,
+    )
+    .unwrap();
+    let err_legacy_meta = call("ws-y")
+        .await
+        .expect_err("sibling read against legacy metadata.json must still error");
+    assert!(
+        err_legacy_meta.contains("ws-x") && err_legacy_meta.contains("ws-y"),
+        "got: {err_legacy_meta}"
+    );
+    let (_, upgraded) = call("custom_x_lib")
+        .await
+        .expect("lib-name read upgrades legacy metadata.json");
+    assert_eq!(upgraded.features.as_deref(), Some("- `feat_x`"));
+    let upgraded_disk: Value =
+        serde_json::from_slice(&fs::read(cache.slot_dir(&x_slot).join("metadata.json")).unwrap())
+            .unwrap();
+    assert_eq!(upgraded_disk["package_name"], "ws-x");
+    assert_eq!(upgraded_disk["workspace_members"], json!(["ws-x", "ws-y"]));
+
+    // 5. When `source.json` records a non-workspace alias (`custom-alias`), the manifest at
+    // `origin.path` still identifies `ws-x`: `ws-x` succeeds while sibling `ws-y` is rejected
+    // (both before and after `metadata.json` is cached).
+    let _ = fs::remove_file(cache.slot_dir(&x_slot).join("metadata.json"));
+    write_source_meta("custom-alias");
+    let err_alias_sibling = call("ws-y")
+        .await
+        .expect_err("sibling read on legacy custom-alias LocalPath slot must error");
+    assert!(
+        err_alias_sibling.contains("ws-x") && err_alias_sibling.contains("ws-y"),
+        "got: {err_alias_sibling}"
+    );
+    let (_, by_override) = call("ws-x")
+        .await
+        .expect("package name works when source.json crate_name is a non-workspace alias");
+    assert_eq!(by_override.features.as_deref(), Some("- `feat_x`"));
+    // Even after overwriting the workspace manifest with invalid TOML so `cargo metadata` would
+    // fail if re-run, cached `metadata.json` still blocks sibling `ws-y` and serves `custom_x_lib`.
+    fs::write(ws_root.join("Cargo.toml"), "invalid = [").unwrap();
+    let err_cached_only = call("ws-y")
+        .await
+        .expect_err("cached metadata.json must block sibling without re-running cargo metadata");
+    assert!(
+        err_cached_only.contains("ws-x") && err_cached_only.contains("ws-y"),
+        "got: {err_cached_only}"
+    );
+    let (_, cached_lib) = call("custom_x_lib")
+        .await
+        .expect("cached metadata.json serves lib name without re-running cargo metadata");
+    assert_eq!(cached_lib.features.as_deref(), Some("- `feat_x`"));
+}
+
+#[tokio::test]
+async fn single_package_local_crate_custom_lib_name_converges_in_one_metadata_run() {
+    let dir = TempDir::new().unwrap();
+    let single = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let source = DocsRsClient::new().unwrap();
+    fs::create_dir_all(single.path().join("src")).unwrap();
+    fs::write(
+        single.path().join("Cargo.toml"),
+        "[package]\nname = \"solo-pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [lib]\nname = \"solo_lib\"\n[features]\nsolo_feat = []\n",
+    )
+    .unwrap();
+    fs::write(single.path().join("src/lib.rs"), "pub struct Solo;\n").unwrap();
+    let single_root = fs::canonicalize(single.path()).unwrap();
+    let single_slot = CacheSlot::path(&single_root);
+    write_atomic(
+        &cache.slot_variant_json_path(&single_slot, None, None),
+        nested_fixture_json(),
+    )
+    .unwrap();
+    write_atomic(
+        &cache.slot_dir(&single_slot).join("source.json"),
+        json!({
+            "crate_name": "solo-pkg",
+            "version": "0.1.0",
+            "origin": { "kind": "local_path", "path": single_root },
+            "source_path": single_root,
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let call_solo = || {
+        crate_overview(
+            &cache,
+            &source,
+            CrateOverviewParams {
+                crate_name: "solo_lib".to_owned(),
+                version: None,
+                sections: Some(vec![OverviewSection::Features]),
+                max_depth: None,
+                focus: None,
+                source: Some(SourceParam::Path {
+                    path: single_root.display().to_string(),
+                    crate_name: None,
+                }),
+                member: None,
+                features: None,
+                no_default_features: None,
+                all_features: None,
+            },
+        )
+    };
+    assert_eq!(
+        call_solo().await.unwrap().1.features.as_deref(),
+        Some("- `solo_feat`")
+    );
+    // Corrupt Cargo.toml (keeping the file present so `local_manifest_in` returns `Some`):
+    // the second call succeeds only if `needs_sibling_verify` converged to `false`.
+    fs::write(single_root.join("Cargo.toml"), "invalid = [").unwrap();
+    assert_eq!(
+        call_solo().await.unwrap().1.features.as_deref(),
+        Some("- `solo_feat`")
+    );
+}
+
+#[tokio::test]
+async fn git_slot_with_crate_override_uses_recorded_package_name() {
+    let dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let source = DocsRsClient::new().unwrap();
+    let url = "https://example.com/solo-pkg.git";
+    let slot = CacheSlot::git(url, "deadbeef1234".into());
+    let slot_dir = cache.slot_dir(&slot);
+    write_atomic(
+        &cache.slot_variant_json_path(&slot, None, None),
+        nested_fixture_json(),
+    )
+    .unwrap();
+    fs::create_dir_all(slot_dir.join("source/src")).unwrap();
+    fs::write(
+        slot_dir.join("source/Cargo.toml"),
+        "[package]\nname = \"solo-pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [features]\ngit_feat = []\n",
+    )
+    .unwrap();
+    fs::write(slot_dir.join("source/src/lib.rs"), "pub struct Solo;\n").unwrap();
+    write_atomic(
+        &slot_dir.join("source.json"),
+        json!({
+            "crate_name": "custom-alias",
+            "package_name": "solo-pkg",
+            "version": "0.1.0+git.deadbeef1234",
+            "origin": {
+                "kind": "git",
+                "url": url,
+                "reference": "HEAD",
+                "commit": "deadbeef1234"
+            },
+            "source_path": slot_dir.join("source"),
+            "workspace_members": ["solo-pkg"]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let (_, data) = crate_overview(
+        &cache,
+        &source,
+        CrateOverviewParams {
+            crate_name: "custom-alias".to_owned(),
+            version: None,
+            sections: Some(vec![OverviewSection::Features]),
+            max_depth: None,
+            focus: None,
+            source: Some(SourceParam::Git {
+                url: url.to_owned(),
+                branch: None,
+                tag: None,
+                rev: None,
+                crate_name: None,
+            }),
+            member: None,
+            features: None,
+            no_default_features: None,
+            all_features: None,
+        },
+    )
+    .await
+    .expect("Git slot with crate override must use recorded package_name");
+    assert_eq!(data.features.as_deref(), Some("- `git_feat`"));
 }

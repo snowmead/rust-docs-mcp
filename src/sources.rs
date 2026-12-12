@@ -471,10 +471,22 @@ impl fmt::Display for SourceOrigin {
 pub(crate) struct CrateMetadata {
     #[serde(default)]
     pub crate_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     pub origin: SourceOrigin,
     pub source_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_members: Vec<String>,
+}
+
+impl CrateMetadata {
+    /// Returns the Cargo package name built into a single-package slot, preferring
+    /// `package_name` (unaffected by `crate` overrides) over `crate_name`.
+    pub(crate) fn recorded_package_name(&self) -> Option<&str> {
+        self.package_name.as_deref().or(self.crate_name.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -700,10 +712,14 @@ async fn load_inner(
                         write_meta(
                             cache,
                             &slot,
-                            name,
-                            &ver,
-                            &SourceOrigin::DocsRs,
-                            src.as_ref(),
+                            &CrateMetadata {
+                                crate_name: Some(name.as_str().to_owned()),
+                                package_name: Some(canonical_pkg.as_str().to_owned()),
+                                version: Some(ver.to_string()),
+                                origin: SourceOrigin::DocsRs,
+                                source_path: src.clone(),
+                                workspace_members: Vec::new(),
+                            },
                         )?;
                         return Ok(loaded_crate(
                             name,
@@ -831,7 +847,23 @@ async fn load_inner(
             // Record the commit before building, so a retry after a failed, timed-out, or
             // cancelled build keeps the members it already built.
             if recorded.is_none() {
-                write_meta(cache, &slot, &name, &ver, &origin, Some(&src_dir))?;
+                let package_name = ws
+                    .root_package
+                    .as_ref()
+                    .filter(|_| ws.targeted_member || ws.packages.len() == 1)
+                    .map(|p| p.name.clone());
+                write_meta(
+                    cache,
+                    &slot,
+                    &CrateMetadata {
+                        crate_name: Some(name.as_str().to_owned()),
+                        package_name,
+                        version: Some(ver.to_string()),
+                        origin: origin.clone(),
+                        source_path: Some(src_dir.clone()),
+                        workspace_members: ws_member_names(&ws),
+                    },
+                )?;
             }
             let loaded = build_workspace(
                 cache,
@@ -1540,7 +1572,23 @@ async fn build_workspace(
         );
     }
     if !from_cache || !cache.slot_dir(slot).join("source.json").is_file() {
-        write_meta(cache, slot, name, ver, &origin, source_path.as_ref())?;
+        let package_name = ws
+            .root_package
+            .as_ref()
+            .filter(|_| ws.targeted_member || ws.packages.len() == 1)
+            .map(|p| p.name.clone());
+        write_meta(
+            cache,
+            slot,
+            &CrateMetadata {
+                crate_name: Some(name.as_str().to_owned()),
+                package_name,
+                version: Some(ver.to_string()),
+                origin: origin.clone(),
+                source_path: source_path.clone(),
+                workspace_members: ws_member_names(ws),
+            },
+        )?;
     }
     Ok(loaded_crate(
         name,
@@ -1941,20 +1989,51 @@ fn with_build(mut ver: Version, meta: &str) -> Version {
     ver
 }
 
+fn ws_member_names(ws: &WorkspaceMeta) -> Vec<String> {
+    ws.packages.iter().map(|p| p.name.clone()).collect()
+}
+
+/// Returns an error message when `recorded` names a workspace package (modulo case and
+/// `-`/`_`) and `caller` names a different workspace package (a sibling) in
+/// `workspace_members`.
+///
+/// Returns `None` when `recorded` is not a workspace package (such as a `crate` override),
+/// when `caller` matches `recorded`, or when `caller` is a library target name that does
+/// not name a sibling package.
+pub(crate) fn sibling_mismatch_error(
+    recorded: &str,
+    caller: &CrateName,
+    workspace_members: &[String],
+) -> Option<String> {
+    let recorded_parsed: CrateName = recorded.parse().ok()?;
+    if recorded_parsed.same_package(caller) {
+        return None;
+    }
+    let find_member = |target: &CrateName| {
+        workspace_members.iter().find(|m| {
+            m.parse::<CrateName>()
+                .is_ok_and(|parsed| parsed.same_package(target))
+        })
+    };
+    let recorded_pkg = find_member(&recorded_parsed)?;
+    let sibling = find_member(caller)?;
+    let label = if caller.as_str() == sibling {
+        format!("`{caller}`")
+    } else {
+        format!("`{caller}` (package `{sibling}`)")
+    };
+    Some(format!(
+        "cached source holds package `{recorded_pkg}`, not workspace member {label}; \
+         cache the workspace root or `{sibling}` directly to read it"
+    ))
+}
+
 fn write_meta(
     cache: &DocsCache,
     slot: &CacheSlot,
-    name: &CrateName,
-    ver: &CrateVersion,
-    origin: &SourceOrigin,
-    src: Option<&PathBuf>,
+    meta: &CrateMetadata,
 ) -> Result<(), SourceLoadError> {
-    let bytes = serde_json::to_vec_pretty(&CrateMetadata {
-        crate_name: Some(name.as_str().to_owned()),
-        version: Some(ver.to_string()),
-        origin: origin.clone(),
-        source_path: src.cloned(),
-    })?;
+    let bytes = serde_json::to_vec_pretty(meta)?;
     write_atomic(&cache.slot_dir(slot).join("source.json"), &bytes)?;
     Ok(())
 }
@@ -2065,20 +2144,43 @@ pub(crate) fn resolve_cached_source(
         }
     };
     let slot_dir = cache.slot_dir(&slot);
+    let source_meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
     let docs = variant.map_or(CachedDocs::Any, |key| CachedDocs::Variant(key.to_owned()));
     let resolved_member = if let Some(m) = member {
         crate::cache::validate_member_name(m)?;
-        Some(m.to_owned())
+        if let Some(matched) = find_cached_member(&slot_dir, m, &CachedDocs::Any) {
+            Some(matched)
+        } else {
+            if CachedDocs::Any.is_cached_in(&slot_dir)
+                && let Ok(member_crate) = m.parse::<CrateName>()
+                && let Some(meta) = source_meta.as_ref()
+                && let Some(recorded) = meta.recorded_package_name()
+                && let Some(msg) =
+                    sibling_mismatch_error(recorded, &member_crate, &meta.workspace_members)
+            {
+                return Err(SourceLoadError::Invalid(msg));
+            }
+            return Err(SourceLoadError::Invalid(format!(
+                "cached docs not found for member `{m}` in the requested source; call `cache_crate` first"
+            )));
+        }
     } else if docs.is_cached_in(&slot_dir) {
         None
-    } else if docs.is_cached_in(&slot_dir.join("members").join(crate_name.as_str())) {
-        Some(crate_name.as_str().to_owned())
+    } else if let Some(matched) = find_cached_member(&slot_dir, crate_name.as_str(), &docs) {
+        Some(matched)
     } else {
         return Err(SourceLoadError::Invalid(format!(
             "cached docs not found for `{crate_name}` in the requested source; call `cache_crate` first"
         )));
     };
-    let ver = read_json::<CrateMetadata>(&slot_dir.join("source.json"))
+    if resolved_member.is_none()
+        && let Some(meta) = source_meta.as_ref()
+        && let Some(recorded) = meta.recorded_package_name()
+        && let Some(msg) = sibling_mismatch_error(recorded, crate_name, &meta.workspace_members)
+    {
+        return Err(SourceLoadError::Invalid(msg));
+    }
+    let ver = source_meta
         .and_then(|m| m.version)
         .and_then(|raw| Version::parse(&raw).ok())
         .map_or_else(
@@ -2086,6 +2188,33 @@ pub(crate) fn resolve_cached_source(
             CrateVersion::new,
         );
     Ok((slot, resolved_member, ver))
+}
+
+/// Looks up a cached workspace member directory under `slot_dir/members/` matching `target`,
+/// preferring an exact filename match and falling back to `-`/`_` and ASCII-case equivalence.
+fn find_cached_member(slot_dir: &Path, target: &str, docs: &CachedDocs) -> Option<String> {
+    let members_dir = slot_dir.join("members");
+    let target_parsed = target
+        .parse::<CrateName>()
+        .ok()
+        .filter(|n| n.as_str() == target);
+    let mut entries: Vec<String> = fs::read_dir(&members_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|raw| {
+            raw == target
+                || target_parsed.as_ref().is_some_and(|tp| {
+                    raw.parse::<CrateName>()
+                        .ok()
+                        .is_some_and(|cand| cand.as_str() == raw && cand.same_package(tp))
+                })
+        })
+        .collect();
+    entries.sort_by(|a, b| (a != target).cmp(&(b != target)).then_with(|| a.cmp(b)));
+    entries
+        .into_iter()
+        .find(|name| docs.is_cached_in(&members_dir.join(name)))
 }
 
 /// Picks the cached commit slot for a requested Git `rev`.
@@ -2709,9 +2838,11 @@ beta-aarch64-apple-darwin
             };
             let meta = CrateMetadata {
                 crate_name: Some("demo".to_owned()),
+                package_name: None,
                 version: Some("0.1.0".to_owned()),
                 origin,
                 source_path: None,
+                workspace_members: Vec::new(),
             };
             fs::write(
                 slot_dir.join("source.json"),
@@ -2756,5 +2887,30 @@ beta-aarch64-apple-darwin
                 "`{rev}` must not resolve"
             );
         }
+    }
+
+    #[test]
+    fn sibling_mismatch_rejects_siblings_and_allows_self_lib_and_override() {
+        let members = vec!["ws-x".to_owned(), "ws-y".to_owned()];
+        let check = |rec: &str, caller: &str| {
+            sibling_mismatch_error(rec, &caller.parse().unwrap(), &members)
+        };
+        assert!(check("ws-x", "ws-x").is_none());
+        assert!(check("ws-x", "ws_x").is_none());
+        assert!(check("ws-x", "custom_lib").is_none());
+        assert!(check("custom-alias", "ws-y").is_none());
+        let err = check("ws-x", "ws-y").expect("sibling must error");
+        assert!(err.contains("ws-x") && err.contains("ws-y"), "got: {err}");
+        let err_under = check("ws-x", "ws_y").expect("underscore sibling must error");
+        assert!(
+            err_under.contains("ws-x") && err_under.contains("ws_y") && err_under.contains("ws-y"),
+            "got: {err_under}"
+        );
+        // Underscore spelling recorded in legacy source.json still catches sibling reads.
+        let err_legacy_rec = check("ws_x", "ws-y").expect("legacy underscore recorded must error");
+        assert!(
+            err_legacy_rec.contains("ws-x") && err_legacy_rec.contains("ws-y"),
+            "got: {err_legacy_rec}"
+        );
     }
 }
