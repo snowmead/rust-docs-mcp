@@ -134,12 +134,20 @@ pub enum SourceError {
         /// Missing crate name.
         crate_name: CrateName,
     },
-    /// No non-yanked crate version matched the requested version spec.
-    #[error("no non-yanked version of `{crate_name}` matches `{spec}`")]
+    /// No crate version matched the requested version spec.
+    #[error("{}", format_version_err(.crate_name, .spec, "was not found", "no version of"))]
     VersionNotFound {
         /// Requested crate name.
         crate_name: CrateName,
         /// Unmatched version selector.
+        spec: VersionSpec,
+    },
+    /// Every crate version matching the requested version spec is yanked.
+    #[error("{}", format_version_err(.crate_name, .spec, "is yanked", "only yanked versions of"))]
+    VersionYanked {
+        /// Requested crate name.
+        crate_name: CrateName,
+        /// Yanked version selector.
         spec: VersionSpec,
     },
     /// docs.rs does not serve prebuilt rustdoc JSON for this crate version.
@@ -581,18 +589,38 @@ pub(crate) fn resolve_from_index_lines(
     spec: &VersionSpec,
     crate_name: &CrateName,
 ) -> Result<CrateVersion, SourceError> {
-    let versions: Vec<Version> = body
+    let (mut available, mut yanked) = (Vec::new(), Vec::new());
+    for entry in body
         .lines()
         .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
-        .filter(|entry| !entry.yanked)
-        .filter_map(|entry| Version::parse(&entry.vers).ok())
-        .collect();
+    {
+        if let Ok(ver) = Version::parse(&entry.vers) {
+            (if entry.yanked {
+                &mut yanked
+            } else {
+                &mut available
+            })
+            .push(ver);
+        }
+    }
+    if let Some(found) = spec.select(&available) {
+        return Ok(found);
+    }
+    let (crate_name, spec) = (crate_name.clone(), spec.clone());
+    if spec.select(&yanked).is_some() {
+        Err(SourceError::VersionYanked { crate_name, spec })
+    } else {
+        Err(SourceError::VersionNotFound { crate_name, spec })
+    }
+}
 
-    spec.select(&versions)
-        .ok_or_else(|| SourceError::VersionNotFound {
-            crate_name: crate_name.clone(),
-            spec: spec.clone(),
-        })
+fn format_version_err(name: &CrateName, spec: &VersionSpec, exact: &str, multi: &str) -> String {
+    match spec {
+        VersionSpec::Exact(_) => format!("version `{spec}` of `{name}` {exact} on crates.io"),
+        VersionSpec::Latest | VersionSpec::Req(_) => {
+            format!("{multi} `{name}` matching `{spec}` on crates.io")
+        }
+    }
 }
 
 fn parse_deps_line(line: &str) -> Option<Vec<ResolvedDep>> {
@@ -636,6 +664,10 @@ fn classify_source_error(err: &SourceError) -> DepFailure {
         } => DepFailure::Other,
         E::CrateNotFound { crate_name: _ }
         | E::VersionNotFound {
+            crate_name: _,
+            spec: _,
+        }
+        | E::VersionYanked {
             crate_name: _,
             spec: _,
         } => DepFailure::Other,
@@ -754,13 +786,30 @@ mod tests {
             "1.0.219"
         );
         let missing: VersionSpec = "9.9.9".parse().unwrap();
+        let miss_err = resolve_from_index_lines(SAMPLE_INDEX, &missing, &name).unwrap_err();
         assert!(matches!(
-            resolve_from_index_lines(SAMPLE_INDEX, &missing, &name),
-            Err(SourceError::VersionNotFound {
+            miss_err,
+            SourceError::VersionNotFound {
                 crate_name: _,
                 spec: _,
-            })
+            }
         ));
+        assert!(miss_err.to_string().contains("was not found"), "{miss_err}");
+
+        let yanked: VersionSpec = "1.0.220".parse().unwrap();
+        let yank_err = resolve_from_index_lines(SAMPLE_INDEX, &yanked, &name).unwrap_err();
+        assert!(matches!(
+            yank_err,
+            SourceError::VersionYanked {
+                crate_name: _,
+                spec: _,
+            }
+        ));
+        assert!(yank_err.to_string().contains("is yanked"), "{yank_err}");
+
+        let yanked_req: VersionSpec = "=1.0.220".parse().unwrap();
+        let req_err = resolve_from_index_lines(SAMPLE_INDEX, &yanked_req, &name).unwrap_err();
+        assert!(req_err.to_string().contains("yanked"), "got: {req_err}");
     }
 
     #[test]

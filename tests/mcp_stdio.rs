@@ -407,6 +407,48 @@ async fn get_item_suggests_at_most_three_near_names_from_same_module() {
 }
 
 #[tokio::test]
+async fn get_item_distinguishes_yanked_version_from_missing_version() {
+    use common::mock_http::{MockHttp, response};
+    use rust_docs_mcp::docs_rs::Endpoints;
+
+    let http = MockHttp::start(|path| match path {
+        "/de/mo/demo" => response(
+            "200 OK",
+            b"{\"vers\":\"1.0.0\",\"yanked\":false}\n{\"vers\":\"1.0.1\",\"yanked\":true}\n",
+        ),
+        _ => response("404 Not Found", b""),
+    });
+    let cache_dir = TempDir::new().unwrap();
+    let client = DocsRsClient::with_endpoints(Endpoints {
+        index: http.url(),
+        docs: http.url(),
+        archive: http.url(),
+    })
+    .unwrap();
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        client,
+    );
+
+    let mut yanked = get_item_params("demo", "demo::Thing");
+    yanked.version = Some("1.0.1".to_owned());
+    let yank_err = server.lookup_item(yanked).await.unwrap_err().to_string();
+    assert!(
+        yank_err.contains("1.0.1") && yank_err.contains("yanked"),
+        "expected yanked version message, got: {yank_err}"
+    );
+
+    let mut missing = get_item_params("demo", "demo::Thing");
+    missing.version = Some("9.9.9".to_owned());
+    let miss_err = server.lookup_item(missing).await.unwrap_err().to_string();
+    assert!(
+        miss_err.contains("9.9.9") && miss_err.contains("not found"),
+        "expected missing version message, got: {miss_err}"
+    );
+    assert!(!miss_err.contains("yanked"), "got: {miss_err}");
+}
+
+#[tokio::test]
 #[ignore = "requires network access to crates.io and docs.rs"]
 async fn live_docs_rs_get_item_serde_deserialize() {
     let cache_dir = TempDir::new().unwrap();

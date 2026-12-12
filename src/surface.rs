@@ -566,6 +566,10 @@ fn tool_to_resource_err(err: ToolError) -> ErrorData {
                 crate_name: _,
                 spec: _,
             }
+            | SourceError::VersionYanked {
+                crate_name: _,
+                spec: _,
+            }
             | SourceError::DocsRsUnavailable {
                 crate_name: _,
                 version: _,
