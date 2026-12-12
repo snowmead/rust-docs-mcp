@@ -1303,6 +1303,111 @@ async fn busy_slot_lock_skips_deps_write_without_waiting() {
 }
 
 #[tokio::test]
+async fn batch_cached_hops_resolve_after_transport_failure_in_either_order() {
+    let facade_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "facade", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1, 2, 3] } } },
+            "1": { "id": 1, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_uncached", "name": "uncached", "id": 91, "is_glob": false } } },
+            "2": { "id": 2, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_hooks", "name": "hooks", "id": 92, "is_glob": false } } },
+            "3": { "id": 3, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_html", "name": "html", "id": 93, "is_glob": false } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["facade"], "kind": "module" },
+            "91": { "crate_id": 1, "path": ["dep_uncached"], "kind": "module" },
+            "92": { "crate_id": 2, "path": ["dep_hooks"], "kind": "module" },
+            "93": { "crate_id": 3, "path": ["dep_html"], "kind": "module" }
+        }
+    }"#;
+    let deps_json = index_line(
+        "facade",
+        "1.0.0",
+        false,
+        r#"
+            {"name":"dep_uncached","req":"^1.0","kind":"normal"},
+            {"name":"dep_hooks","req":"^1.0","kind":"normal"},
+            {"name":"dep_html","req":"^1.0","kind":"normal"}
+        "#,
+        None,
+    );
+    let hooks_json = struct_crate_json("dep_hooks", "use_memo", "Memo hook.", None);
+    let html_json = struct_crate_json("dep_html", "MouseEvent", "Mouse event.", None);
+
+    let dir = TempDir::new().unwrap();
+    let seed = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let ver = CrateVersion::new("1.0.0".parse().unwrap());
+    let facade_path = seed.crate_json_path(&"facade".parse().unwrap(), &ver);
+    write_atomic(&facade_path, facade_json.as_bytes()).unwrap();
+    write_atomic(
+        &facade_path.with_file_name("deps.json"),
+        deps_json.as_bytes(),
+    )
+    .unwrap();
+    write_atomic(
+        &seed.crate_json_path(&"dep_hooks".parse().unwrap(), &ver),
+        hooks_json.as_bytes(),
+    )
+    .unwrap();
+    write_atomic(
+        &seed.crate_json_path(&"dep_html".parse().unwrap(), &ver),
+        html_json.as_bytes(),
+    )
+    .unwrap();
+
+    for order in [
+        [
+            "facade::uncached::Missing",
+            "facade::hooks::use_memo",
+            "facade::html::MouseEvent",
+        ],
+        [
+            "facade::hooks::use_memo",
+            "facade::html::MouseEvent",
+            "facade::uncached::Missing",
+        ],
+    ] {
+        let reqs = Arc::new(Mutex::new(Vec::new()));
+        let reqs_c = Arc::clone(&reqs);
+        let http = MockHttp::start(move |path| {
+            reqs_c.lock().unwrap().push(path.to_owned());
+            Vec::new()
+        });
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let endpoints = Endpoints {
+            index: http.url(),
+            docs: http.url(),
+            archive: http.url(),
+        };
+        let server = McpServer::new(cache, DocsRsClient::with_endpoints(endpoints).unwrap());
+        let mut params = get_item_params("facade", order[0]);
+        params.version = Some("1.0.0".to_owned());
+        params.path = None;
+        params.items = Some(order.iter().map(|s| (*s).to_owned()).collect());
+
+        let md = server.lookup_item(params).await.unwrap();
+        assert!(
+            md.contains("# facade::hooks::use_memo\n\n*struct re-exported from dep_hooks 1.0.0*"),
+            "order={order:?}\ngot:\n{md}"
+        );
+        assert!(
+            md.contains("# facade::html::MouseEvent\n\n*struct re-exported from dep_html 1.0.0*"),
+            "order={order:?}\ngot:\n{md}"
+        );
+        assert!(
+            md.contains("# facade::uncached::Missing\n\n*Error:"),
+            "order={order:?}\ngot:\n{md}"
+        );
+        assert_eq!(
+            reqs.lock().unwrap().len(),
+            1,
+            "order={order:?} must make exactly 1 connection attempt, got {:?}",
+            reqs.lock().unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn no_docs_dep_remembered_on_disk_across_processes_and_recovers() {
     let facade_json = glob_reexport_crate_json("facade", "lazy_dep");
     let facade_deps = r#"{"name":"lazy_dep","req":"^0.55","kind":"normal"}"#;

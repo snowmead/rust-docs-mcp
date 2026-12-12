@@ -49,11 +49,16 @@ pub(crate) enum DepLookup {
     TransportFailed,
 }
 
-/// Whether a re-export walk should keep trying sibling hops after a dependency load failure.
+/// Whether hops may use the network or must stay offline after a transport failure.
 #[derive(Clone, Copy)]
-pub(crate) enum HopOutcome {
-    Continue,
-    StopTransportFailed,
+pub(crate) enum HopMode {
+    Online,
+    CacheOnly,
+}
+
+pub(crate) struct HopWalk {
+    pub(crate) remaining: usize,
+    pub(crate) mode: HopMode,
 }
 
 enum DepFailure {
@@ -241,10 +246,8 @@ impl DocsRsClient {
     ) -> Result<ResolvedCrate, SourceError> {
         let index = self.fetch_sparse_index(name).await?;
         let version = resolve_from_index_lines(&index.body, spec, &index.name)?;
-        let resolved = ResolvedCrate {
-            name: index.name,
-            version,
-        };
+        let name = index.name;
+        let resolved = ResolvedCrate { name, version };
         if let Some(raw) = find_index_line(&index.body, &resolved.version) {
             self.put_deps(resolved.clone(), CachedDeps::Pending(raw.to_owned()));
         }
@@ -257,16 +260,16 @@ impl DocsRsClient {
         cache: &DocsCache,
         p: &ResolvedCrate,
         ident: &str,
-        left: &mut usize,
+        walk: &mut HopWalk,
     ) -> DepLookup {
-        if *left == 0 {
+        if walk.remaining == 0 {
             return DepLookup::AttemptsExhausted;
         }
         let want = match (!is_stdlib_crate(ident)).then(|| ident.parse::<CrateName>()) {
             Some(Ok(w)) => w,
             Some(Err(_)) | None => return DepLookup::NotADependency,
         };
-        let deps = match self.load_deps(cache, p, left).await {
+        let deps = match self.load_deps(cache, p, walk).await {
             Deps::Ready(deps) => deps,
             Deps::FailedRecently => return DepLookup::FailedRecently,
             Deps::TransportFailed => return DepLookup::TransportFailed,
@@ -274,13 +277,25 @@ impl DocsRsClient {
         let Some(dep) = deps.into_iter().find(|x| x.package.same_package(&want)) else {
             return DepLookup::NotADependency;
         };
-        if self.is_dep_failed(cache, &dep).await {
-            return DepLookup::FailedRecently;
+        match walk.mode {
+            HopMode::Online if self.is_dep_failed(cache, &dep).await => DepLookup::FailedRecently,
+            HopMode::Online => DepLookup::Resolved(dep),
+            HopMode::CacheOnly => {
+                let spec = VersionSpec::Req(dep.req.clone());
+                let docs = CachedDocs::Readable;
+                match cache.find_cached_crate(&dep.package, &spec, docs).await {
+                    Ok(Some(_)) => DepLookup::Resolved(dep),
+                    Ok(None) => DepLookup::FailedRecently,
+                    Err(err) => {
+                        tracing::debug!("cache check {}: {err}", dep.package);
+                        DepLookup::FailedRecently
+                    }
+                }
+            }
         }
-        DepLookup::Resolved(dep)
     }
 
-    async fn load_deps(&self, cache: &DocsCache, p: &ResolvedCrate, left: &mut usize) -> Deps {
+    async fn load_deps(&self, cache: &DocsCache, p: &ResolvedCrate, walk: &mut HopWalk) -> Deps {
         let cached = self.hop_cache().deps.get(p).cloned();
         match cached {
             Some(CachedDeps::Cached(deps)) => Deps::Ready(deps),
@@ -296,13 +311,16 @@ impl DocsRsClient {
                     self.put_deps(p.clone(), CachedDeps::Cached(deps.clone()));
                     return Deps::Ready(deps);
                 }
-                self.fetch_deps(cache, p, left).await
+                match walk.mode {
+                    HopMode::Online => self.fetch_deps(cache, p, walk).await,
+                    HopMode::CacheOnly => Deps::FailedRecently,
+                }
             }
         }
     }
 
-    async fn fetch_deps(&self, cache: &DocsCache, p: &ResolvedCrate, left: &mut usize) -> Deps {
-        *left -= 1;
+    async fn fetch_deps(&self, cache: &DocsCache, p: &ResolvedCrate, walk: &mut HopWalk) -> Deps {
+        walk.remaining -= 1;
         match self.fetch_sparse_index(&p.name).await {
             Ok(index) => {
                 let raw = find_index_line(&index.body, &p.version).map(str::to_owned);
@@ -375,16 +393,16 @@ impl DocsRsClient {
         cache: &DocsCache,
         dep: ResolvedDep,
         err: Option<&SourceError>,
-    ) -> HopOutcome {
+    ) -> HopMode {
         let until = Instant::now() + self.failure_ttl;
         put_bounded(&mut self.hop_cache().failed, dep, until);
         match err.map(classify_source_error) {
-            Some(DepFailure::Transport) => HopOutcome::StopTransportFailed,
+            Some(DepFailure::Transport) => HopMode::CacheOnly,
             Some(DepFailure::NoDocs(slot)) => {
                 write_slot_file(cache, &slot, SlotFile::NoDocs).await;
-                HopOutcome::Continue
+                HopMode::Online
             }
-            Some(DepFailure::Other) | None => HopOutcome::Continue,
+            Some(DepFailure::Other) | None => HopMode::Online,
         }
     }
 

@@ -126,10 +126,8 @@ pub(crate) fn external_use_hop(krate: &Crate, item: &Item, rem: &[String]) -> Op
     }
     let mut full = summary.path.clone();
     full.extend_from_slice(rem);
-    Some(ReexportHop {
-        prefix: summary.path.join("::"),
-        target: full.join("::").parse().ok()?,
-    })
+    let (prefix, target) = (summary.path.join("::"), full.join("::").parse().ok()?);
+    Some(ReexportHop { prefix, target })
 }
 
 impl Reexports {
@@ -175,14 +173,15 @@ impl Reexports {
             if has_use {
                 return Self { hops };
             }
-            let hops = module
-                .items
-                .iter()
-                .filter_map(|id| krate.index.get(id))
-                .filter(|item| matches!(&item.inner, ItemKind::Use(imp) if imp.is_glob))
-                .filter_map(|item| external_use_hop(krate, item, &segments[idx..]))
-                .collect();
-            return Self { hops };
+            return Self {
+                hops: module
+                    .items
+                    .iter()
+                    .filter_map(|id| krate.index.get(id))
+                    .filter(|item| matches!(&item.inner, ItemKind::Use(imp) if imp.is_glob))
+                    .filter_map(|item| external_use_hop(krate, item, &segments[idx..]))
+                    .collect(),
+            };
         }
         Self::default()
     }

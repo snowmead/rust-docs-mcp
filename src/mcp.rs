@@ -4,7 +4,7 @@ use crate::cache::{CacheError, CacheSlot, CachedDocs, Docs, DocsCache, ReadableD
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
-use crate::docs_rs::{DepLookup, DocsRsClient, HopOutcome, ResolvedCrate, SourceError};
+use crate::docs_rs::{DepLookup, DocsRsClient, HopMode, HopWalk, ResolvedCrate, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::query::{self, IncludeSection, ItemSelector, QueryError, ReexportHop, ResolvedItem};
 use crate::rustdoc::ItemId;
@@ -258,11 +258,6 @@ struct RenderedItems {
     markdown: String,
 }
 
-struct HopWalk {
-    remaining: usize,
-    outcome: HopOutcome,
-}
-
 impl McpServer {
     async fn run_search_structured(
         &self,
@@ -302,7 +297,7 @@ impl McpServer {
     pub async fn lookup_item(&self, params: GetItemParams) -> Result<String, ToolError> {
         self.resolve_and_render_items(params)
             .await
-            .map(|rendered| rendered.markdown)
+            .map(|r| r.markdown)
     }
 
     pub(crate) fn cache(&self) -> &DocsCache {
@@ -363,10 +358,8 @@ impl McpServer {
         let mut source_errs: HashMap<CacheSlot, Option<String>> = HashMap::new();
         let mut pending = Vec::with_capacity(raw_targets.len());
         let want_source = sec.contains(&IncludeSection::Source);
-        let mut walk = HopWalk {
-            remaining: MAX_REEXPORT_ATTEMPTS,
-            outcome: HopOutcome::Continue,
-        };
+        let (remaining, mode) = (MAX_REEXPORT_ATTEMPTS, HopMode::Online);
+        let mut walk = HopWalk { remaining, mode };
         for (raw, parsed) in raw_targets.into_iter().zip(parsed) {
             let label = parsed.as_ref().map_or(raw, ToString::to_string);
             let result = match parsed {
@@ -384,9 +377,8 @@ impl McpServer {
                     if let CacheSlot::Registry { name, version } = slot
                         && !source_errs.contains_key(slot)
                     {
-                        let r =
-                            sources::fetch_registry_source_if_missing(c, s, name, version).await;
-                        let err = r.err().map(|e| format!("failed to fetch source archive ({e}); run `cache_crate` when online or build locally with Cargo"));
+                        let r = sources::fetch_registry_source_if_missing(c, s, name, version);
+                        let err = r.await.err().map(|e| format!("failed to fetch source archive ({e}); run `cache_crate` when online or build locally with Cargo"));
                         source_errs.insert(slot.clone(), err);
                     }
                 }
@@ -410,10 +402,8 @@ impl McpServer {
     ) -> Result<Vec<ResolvedTarget>, ToolError> {
         let is_path = matches!(selector, ItemSelector::Path(_));
         let can_hop = is_path && loaded.target.slot.is_registry();
-        let parent = ResolvedCrate {
-            name: loaded.target.name.clone(),
-            version: loaded.target.version.clone(),
-        };
+        let (name, version) = (loaded.target.name.clone(), loaded.target.version.clone());
+        let parent = ResolvedCrate { name, version };
         let via = reexported_as.clone().unwrap_or_else(|| match &selector {
             ItemSelector::Path(p) => {
                 query::normalize_path(&loaded.krate, &parent.name, p).join("::")
@@ -424,13 +414,16 @@ impl McpServer {
             let (t, k) = (&loaded.target, &loaded.krate);
             let id_paths = (!is_path).then(|| k.search_index(&t.name).id_paths());
             let found = query::resolve_selector_all(k, &t.name, &t.version, &selector, id_paths)?;
+            let hop = |i| {
+                is_path
+                    .then(|| query::external_use_hop(k, i, &[]))
+                    .flatten()
+            };
             Ok::<_, QueryError>(
                 found
                     .into_iter()
                     .map(|r| ResolvedTarget {
-                        ext_hop: is_path
-                            .then(|| query::external_use_hop(k, r.item, &[]))
-                            .flatten(),
+                        ext_hop: hop(r.item),
                         loaded: loaded.clone(),
                         item_id: r.item.id,
                         path: r.path,
@@ -444,9 +437,8 @@ impl McpServer {
             Ok(items) if !can_hop => Ok(items),
             Ok(items) if depth > 0 && items.iter().all(|r| r.ext_hop.is_some()) => {
                 let hops = items.into_iter().filter_map(|r| r.ext_hop).collect();
-                let err = QueryError::InvalidTarget {
-                    reason: "re-export hop unresolved",
-                };
+                let reason = "re-export hop unresolved";
+                let err = QueryError::InvalidTarget { reason };
                 self.try_hops(&parent, hops, &via, depth + 1, walk)
                     .await
                     .ok_or_else(|| err.into())
@@ -454,10 +446,9 @@ impl McpServer {
             Ok(items) => {
                 let mut out: Vec<ResolvedTarget> = Vec::with_capacity(items.len());
                 for mut item in items {
-                    let next = if let Some(h) = item.ext_hop.take() {
-                        self.try_hops(&parent, vec![h], &via, depth + 1, walk).await
-                    } else {
-                        None
+                    let next = match item.ext_hop.take() {
+                        Some(h) => self.try_hops(&parent, vec![h], &via, depth + 1, walk).await,
+                        None => None,
                     };
                     for r in next.unwrap_or_else(|| vec![item]) {
                         if !out.iter().any(|e| {
@@ -500,19 +491,15 @@ impl McpServer {
         }
         let (s, c) = (&self.source, &self.cache);
         for hop in hops {
-            match walk.outcome {
-                HopOutcome::Continue => {}
-                HopOutcome::StopTransportFailed => break,
-            }
             let Some(target) = hop.target.segments().first() else {
                 continue;
             };
-            let dep = match s.resolve_dep(c, parent, target, &mut walk.remaining).await {
+            let dep = match s.resolve_dep(c, parent, target, walk).await {
                 DepLookup::Resolved(dep) => dep,
                 DepLookup::NotADependency | DepLookup::FailedRecently => continue,
                 DepLookup::AttemptsExhausted => break,
                 DepLookup::TransportFailed => {
-                    walk.outcome = HopOutcome::StopTransportFailed;
+                    walk.mode = HopMode::CacheOnly;
                     break;
                 }
             };
@@ -520,8 +507,7 @@ impl McpServer {
                 break;
             }
             walk.remaining -= 1;
-            let pkg = dep.package.as_str();
-            let ver = dep.req.to_string();
+            let (pkg, ver) = (dep.package.as_str(), dep.req.to_string());
             let flags = FeatureFlags::default();
             let dep_loaded = match self.load_crate(pkg, Some(&ver), None, None, flags).await {
                 Ok(loaded) => loaded,
@@ -534,12 +520,10 @@ impl McpServer {
                         E::SourceRead(_) | E::SourceLoad(_) | E::TaskJoin(_) => None,
                     };
                     match s.record_failure(c, dep, src).await {
-                        HopOutcome::Continue => continue,
-                        HopOutcome::StopTransportFailed => {
-                            walk.outcome = HopOutcome::StopTransportFailed;
-                            break;
-                        }
+                        HopMode::Online => {}
+                        HopMode::CacheOnly => walk.mode = HopMode::CacheOnly,
                     }
+                    continue;
                 }
             };
             let sel = ItemSelector::Path(hop.target);
@@ -820,10 +804,8 @@ fn render_pending(
     if !any_ok && let Some(err) = first_err {
         return Err(err);
     }
-    Ok(RenderedItems {
-        links,
-        markdown: blocks.join("\n\n---\n\n"),
-    })
+    let markdown = blocks.join("\n\n---\n\n");
+    Ok(RenderedItems { links, markdown })
 }
 
 #[tool_handler(router = self.tool_router)]
