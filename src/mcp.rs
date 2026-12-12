@@ -6,7 +6,8 @@ use crate::cache_tools::{
 };
 use crate::docs_rs::{DocsRsClient, ResolvedCrate, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
-use crate::query::{self, IncludeSection, ItemSelector, QueryError};
+use crate::query::{self, IncludeSection, ItemSelector, QueryError, ReexportHop, ResolvedItem};
+use crate::rustdoc::ItemId;
 use crate::search::{self, DEFAULT_SEARCH_LIMIT, SearchError, SearchItemsParams, SearchQuery};
 use crate::source::{
     self, DEFAULT_CONTEXT_LINES, MAX_CONTEXT_LINES, SourceReadError, SourceReader,
@@ -21,18 +22,23 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
     CompleteRequestParams, CompleteResult, GetTaskParams, GetTaskResult, Implementation,
     ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
+    ReadResourceRequestParams, ReadResourceResponse, Resource, ServerCapabilities, ServerConfig,
     UpdateTaskParams,
 };
 use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
 use rmcp::task_manager::TaskManager;
 use rmcp::{ServerHandler, ServiceExt as _, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 
 /// Maximum number of item targets accepted in a single batch `get_item` call.
 pub const MAX_BATCH_ITEMS: usize = 25;
+/// Maximum cross-crate re-export hops followed from one starting path.
+const MAX_REEXPORT_HOPS: usize = 3;
+/// Maximum external dependency crate loads attempted for one target path.
+const MAX_REEXPORT_ATTEMPTS: usize = 8;
 
 /// Errors returned while running the MCP stdio server.
 #[derive(Debug, Error)]
@@ -141,12 +147,7 @@ impl McpServer {
             .resolve_and_render_items(params)
             .await
             .map_err(|err| err.to_string())?;
-        let links = rendered
-            .canonical_paths
-            .iter()
-            .map(|path| surface::item_resource_link(&rendered.crate_name, &rendered.version, path))
-            .collect();
-        Ok(surface::markdown_result(rendered.markdown, links))
+        Ok(surface::markdown_result(rendered.markdown, rendered.links))
     }
 
     /// Get a compact crate overview with its module tree (`structure`), `features`, direct `deps`, and local dependency `tree`.
@@ -223,6 +224,7 @@ pub(crate) struct FeatureFlags {
 }
 
 /// Validated crate target resolved to a concrete version and cache slot.
+#[derive(Clone)]
 pub(crate) struct CrateTarget {
     pub(crate) name: CrateName,
     pub(crate) version: CrateVersion,
@@ -232,25 +234,26 @@ pub(crate) struct CrateTarget {
     pub(crate) variant: Option<String>,
 }
 
+#[derive(Clone)]
 struct LoadedCrate {
     target: CrateTarget,
     krate: Arc<Docs>,
 }
 
-/// The targets and sections that one `get_item` call renders.
-struct RenderRequest {
-    raw_targets: Vec<String>,
-    parsed_targets: Vec<Result<ItemSelector, DomainError>>,
-    sections: Vec<IncludeSection>,
-    ctx_lines: usize,
-    /// Why a missing registry source archive could not be fetched, added to source misses.
-    source_fetch_err: Option<String>,
+struct ResolvedTarget {
+    loaded: LoadedCrate,
+    item_id: ItemId,
+    path: String,
+    reexported_as: Option<String>,
+}
+
+struct PendingTarget {
+    label: String,
+    result: Result<Vec<ResolvedTarget>, ToolError>,
 }
 
 struct RenderedItems {
-    crate_name: CrateName,
-    version: CrateVersion,
-    canonical_paths: Vec<String>,
+    links: Vec<Resource>,
     markdown: String,
 }
 
@@ -385,28 +388,163 @@ impl McpServer {
             .context_lines
             .unwrap_or(DEFAULT_CONTEXT_LINES)
             .min(MAX_CONTEXT_LINES);
-        let source_fetch_err = if sections.contains(&IncludeSection::Source)
-            && let CacheSlot::Registry { name, version } = &loaded.target.slot
-            && let Err(err) =
-                sources::fetch_registry_source_if_missing(&self.cache, &self.source, name, version)
-                    .await
-        {
-            Some(format!(
-                "failed to fetch source archive ({err}); run `cache_crate` when online or build locally with Cargo"
-            ))
-        } else {
-            None
-        };
+        let mut source_errs: HashMap<CacheSlot, Option<String>> = HashMap::new();
+        let mut pending = Vec::with_capacity(raw_targets.len());
+        let want_source = sections.contains(&IncludeSection::Source);
+        for (raw, parsed) in raw_targets.into_iter().zip(parsed_targets) {
+            let label = parsed.as_ref().map_or(raw, ToString::to_string);
+            let result = match parsed {
+                Ok(sel) => self.resolve_selector(&loaded, &sel).await,
+                Err(err) => Err(err.into()),
+            };
+            if want_source && let Ok(items) = &result {
+                for item in items {
+                    let slot = &item.loaded.target.slot;
+                    if let CacheSlot::Registry { name, version } = slot
+                        && !source_errs.contains_key(slot)
+                    {
+                        let err = sources::fetch_registry_source_if_missing(
+                            &self.cache,
+                            &self.source,
+                            name,
+                            version,
+                        )
+                        .await
+                        .err()
+                        .map(|e| format!("failed to fetch source archive ({e}); run `cache_crate` when online or build locally with Cargo"));
+                        source_errs.insert(slot.clone(), err);
+                    }
+                }
+            }
+            pending.push(PendingTarget { label, result });
+        }
         let cache = Arc::clone(&self.cache);
-        let request = RenderRequest {
-            raw_targets,
-            parsed_targets,
-            sections,
-            ctx_lines,
-            source_fetch_err,
+        tokio::task::spawn_blocking(move || {
+            render_pending(&cache, pending, &sections, ctx_lines, &source_errs)
+        })
+        .await?
+    }
+
+    async fn resolve_selector(
+        &self,
+        root: &LoadedCrate,
+        selector: &ItemSelector,
+    ) -> Result<Vec<ResolvedTarget>, ToolError> {
+        let t = &root.target;
+        let id_paths = matches!(selector, ItemSelector::Id(_))
+            .then(|| root.krate.search_index(&t.name).id_paths());
+        let local_res =
+            query::resolve_selector_all(&root.krate, &t.name, &t.version, selector, id_paths);
+        let path = match selector {
+            ItemSelector::Path(path) if t.slot.is_registry() => path,
+            ItemSelector::Id(_) | ItemSelector::Path(_) => {
+                return Ok(resolved_targets(root, local_res?, None));
+            }
         };
-        tokio::task::spawn_blocking(move || render_targets_blocking(loaded, &cache, request))
-            .await?
+        let norm = query::normalize_path(&root.krate, &t.name, path);
+        let via = norm.join("::");
+        let root_crate = ResolvedCrate {
+            name: t.name.clone(),
+            version: t.version.clone(),
+        };
+        let mut attempts = MAX_REEXPORT_ATTEMPTS;
+        match local_res {
+            Ok(found) => {
+                let mut out: Vec<ResolvedTarget> = Vec::with_capacity(found.len());
+                for r in found {
+                    let next = if let Some(hop) = query::external_use_hop(&root.krate, r.item, &[])
+                    {
+                        self.follow_hops(&root_crate, vec![hop], &via, &mut attempts)
+                            .await
+                    } else {
+                        None
+                    };
+                    for item in next.unwrap_or_else(|| resolved_targets(root, vec![r], None)) {
+                        if !out.iter().any(|e| {
+                            e.item_id == item.item_id
+                                && e.loaded.target.slot == item.loaded.target.slot
+                        }) {
+                            out.push(item);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Err(orig_err) => {
+                let hops = query::nearest_hops(&root.krate, &norm);
+                self.follow_hops(&root_crate, hops, &via, &mut attempts)
+                    .await
+                    .ok_or_else(|| orig_err.into())
+            }
+        }
+    }
+
+    async fn follow_hops(
+        &self,
+        root: &ResolvedCrate,
+        initial: Vec<ReexportHop>,
+        via: &str,
+        attempts: &mut usize,
+    ) -> Option<Vec<ResolvedTarget>> {
+        let mut visited = HashSet::from([(root.clone(), via.to_owned())]);
+        let mut stack = Vec::with_capacity(initial.len());
+        for hop in initial.into_iter().rev() {
+            stack.push(HopFrame {
+                parent: root.clone(),
+                hop,
+                depth: 1,
+            });
+        }
+        while *attempts > 0
+            && let Some(frame) = stack.pop()
+        {
+            let target_crate = &frame.hop.target.segments()[0];
+            let Some(dep) = self.source.resolve_dep(&frame.parent, target_crate).await else {
+                continue;
+            };
+            *attempts -= 1;
+            let ver = dep.spec.to_string();
+            let pkg = dep.package.as_str();
+            let flags = FeatureFlags::default();
+            let Ok(dep_loaded) = self.load_crate(pkg, Some(&ver), None, None, flags).await else {
+                continue;
+            };
+            let res = ResolvedCrate {
+                name: dep_loaded.target.name.clone(),
+                version: dep_loaded.target.version.clone(),
+            };
+            if !visited.insert((res.clone(), frame.hop.target.to_string())) {
+                continue;
+            }
+            let krate = &dep_loaded.krate;
+            let path = &frame.hop.target;
+            let next_hops = match query::resolve_item_all(krate, &res.name, &res.version, path) {
+                Ok(found) => {
+                    let ext: Vec<_> = found
+                        .iter()
+                        .filter_map(|r| query::external_use_hop(krate, r.item, &[]))
+                        .collect();
+                    if ext.len() < found.len() {
+                        return Some(resolved_targets(&dep_loaded, found, Some(via)));
+                    }
+                    ext
+                }
+                Err(_) if frame.depth < MAX_REEXPORT_HOPS => {
+                    query::nearest_hops(krate, &query::normalize_path(krate, &res.name, path))
+                }
+                Err(_) => continue,
+            };
+            if frame.depth < MAX_REEXPORT_HOPS {
+                for hop in next_hops.into_iter().rev() {
+                    stack.push(HopFrame {
+                        parent: res.clone(),
+                        hop,
+                        depth: frame.depth + 1,
+                    });
+                }
+            }
+        }
+        None
     }
 
     async fn load_crate(
@@ -615,114 +753,108 @@ async fn resolve_effective_variant(
     .await?
 }
 
-fn render_targets_blocking(
-    loaded: LoadedCrate,
-    cache: &DocsCache,
-    request: RenderRequest,
-) -> Result<RenderedItems, ToolError> {
-    let RenderRequest {
-        raw_targets,
-        parsed_targets,
-        sections,
-        ctx_lines,
-        source_fetch_err,
-    } = request;
-    let sections = sections.as_slice();
-    let source_fetch_err = source_fetch_err.as_deref();
-    let want_source = sections.contains(&IncludeSection::Source);
-    let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
-    let mut reader = want_source.then(|| {
-        let roots = source::slot_source_roots(cache, &loaded.target.slot);
-        SourceReader::new(
-            roots,
-            loaded.target.name.clone(),
-            loaded.target.version.clone(),
-        )
-    });
+fn resolved_targets(
+    loaded: &LoadedCrate,
+    items: Vec<ResolvedItem<'_>>,
+    via: Option<&str>,
+) -> Vec<ResolvedTarget> {
+    items
+        .into_iter()
+        .map(|r| ResolvedTarget {
+            loaded: loaded.clone(),
+            item_id: r.item.id,
+            path: r.path,
+            reexported_as: via.map(str::to_owned),
+        })
+        .collect()
+}
 
-    let is_batch = raw_targets.len() > 1;
-    let mut blocks = Vec::with_capacity(raw_targets.len());
-    let mut canonical_paths = Vec::with_capacity(raw_targets.len());
+struct HopFrame {
+    parent: ResolvedCrate,
+    hop: ReexportHop,
+    depth: usize,
+}
+
+fn render_pending(
+    cache: &DocsCache,
+    pending: Vec<PendingTarget>,
+    sections: &[IncludeSection],
+    ctx_lines: usize,
+    errs: &HashMap<CacheSlot, Option<String>>,
+) -> Result<RenderedItems, ToolError> {
+    let is_batch = pending.len() > 1;
+    let want_src = sections.contains(&IncludeSection::Source);
+    let src_only = want_src && sections.iter().all(|s| *s == IncludeSection::Source);
+    let mut blocks = Vec::with_capacity(pending.len());
+    let mut links: Vec<Resource> = Vec::with_capacity(pending.len());
     let mut first_err: Option<ToolError> = None;
     let mut any_ok = false;
-
-    for (raw, parsed) in raw_targets.into_iter().zip(parsed_targets) {
-        let (label, res): (String, Result<Vec<(String, String)>, ToolError>) = match parsed {
-            Err(err) => (raw, Err(err.into())),
-            Ok(selector) => {
-                let label = selector.to_string();
-                let id_paths = matches!(selector, ItemSelector::Id(_))
-                    .then(|| loaded.krate.search_index(&loaded.target.name).id_paths());
-                let rendered = query::resolve_selector_all(
-                    &loaded.krate,
-                    &loaded.target.name,
-                    &loaded.target.version,
-                    &selector,
-                    id_paths,
-                )
-                .map_err(ToolError::from)
-                .and_then(|resolved_items| {
-                    let mut out = Vec::with_capacity(resolved_items.len());
-                    for resolved in resolved_items {
-                        let mut md = query::render_item(
-                            &loaded.krate,
-                            &loaded.target.name,
-                            &loaded.target.version,
-                            &resolved,
-                            sections,
-                        );
-                        if let Some(source_reader) = reader.as_mut() {
-                            let res = source_reader
-                                .read_span(resolved.item.span.as_ref(), ctx_lines)
-                                .map_err(|err| match (err, source_fetch_err) {
-                                    (SourceReadError::Unavailable { reason }, Some(hint)) => {
-                                        SourceReadError::Unavailable {
-                                            reason: format!("{reason}; {hint}"),
-                                        }
-                                    }
-                                    (err, _) => err,
-                                });
-                            match res {
-                                Ok(src) => md.push_str(&format!("\n\n{src}")),
-                                Err(err) if source_only => return Err(err.into()),
-                                Err(err) => md.push_str(&format!(
-                                    "\n\n## Source\n\n*Source unavailable: {err}*"
-                                )),
-                            }
-                        }
-                        out.push((resolved.path, md));
-                    }
-                    Ok(out)
-                });
-                (label, rendered)
-            }
-        };
-        match res {
-            Ok(items) => {
-                any_ok = true;
-                for (path, md) in items {
-                    if !canonical_paths.contains(&path) {
-                        canonical_paths.push(path);
-                    }
-                    blocks.push(md);
-                }
-            }
+    for target in pending {
+        let items = match target.result {
+            Ok(items) => items,
             Err(err) if !is_batch => return Err(err),
             Err(err) => {
-                blocks.push(format!("# {label}\n\n*Error: {err}*"));
-                if first_err.is_none() {
-                    first_err = Some(err);
+                blocks.push(format!("# {}\n\n*Error: {err}*", target.label));
+                first_err.get_or_insert(err);
+                continue;
+            }
+        };
+        for r in items {
+            let t = &r.loaded.target;
+            let Some(item) = r.loaded.krate.index.get(&r.item_id) else {
+                continue;
+            };
+            let resolved = ResolvedItem {
+                item,
+                path: r.path.clone(),
+            };
+            let via = r.reexported_as.as_deref();
+            let mut md = query::render_item_with_reexport(
+                &r.loaded.krate,
+                &t.name,
+                &t.version,
+                &resolved,
+                sections,
+                via,
+            );
+            if want_src {
+                let roots = source::slot_source_roots(cache, &t.slot);
+                let mut reader = SourceReader::new(roots, t.name.clone(), t.version.clone());
+                match reader.read_span(item.span.as_ref(), ctx_lines) {
+                    Ok(src) => md.push_str(&format!("\n\n{src}")),
+                    Err(mut err) => {
+                        if let (SourceReadError::Unavailable { reason }, Some(h)) =
+                            (&mut err, errs.get(&t.slot).and_then(Option::as_deref))
+                        {
+                            reason.push_str("; ");
+                            reason.push_str(h);
+                        }
+                        if src_only {
+                            let err: ToolError = err.into();
+                            if !is_batch {
+                                return Err(err);
+                            }
+                            blocks.push(format!("# {}\n\n*Error: {err}*", target.label));
+                            first_err.get_or_insert(err);
+                            continue;
+                        }
+                        md.push_str(&format!("\n\n## Source\n\n*Source unavailable: {err}*"));
+                    }
                 }
             }
+            any_ok = true;
+            let link = surface::item_resource_link(&t.name, &t.version, &r.path);
+            if !links.iter().any(|l| l.uri == link.uri) {
+                links.push(link);
+            }
+            blocks.push(md);
         }
     }
     if !any_ok && let Some(err) = first_err {
         return Err(err);
     }
     Ok(RenderedItems {
-        crate_name: loaded.target.name,
-        version: loaded.target.version,
-        canonical_paths,
+        links,
         markdown: blocks.join("\n\n---\n\n"),
     })
 }
