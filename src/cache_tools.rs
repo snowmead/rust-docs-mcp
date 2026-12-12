@@ -27,7 +27,7 @@ use std::time::Duration;
 /// Tagged source selector for `cache_crate`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceParam {
     /// Crates.io crate (docs.rs JSON first, local nightly fallback).
     Registry {
@@ -64,6 +64,7 @@ pub enum SourceParam {
 /// Wire parameters for `cache_crate`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct CacheCrateParams {
     /// Source to load from (`registry`, `git`, or `path`).
     pub source: SourceParam,
@@ -83,6 +84,7 @@ pub struct CacheCrateParams {
 /// Wire parameters for `remove_crate`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct RemoveCrateParams {
     /// Crate name to remove from the cache.
     #[serde(rename = "crate")]
@@ -94,6 +96,7 @@ pub struct RemoveCrateParams {
 /// Wire parameters for `cache_status`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct CacheStatusParams {
     /// Optional crate name filter.
     pub crates: Option<Vec<String>>,

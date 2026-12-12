@@ -83,6 +83,7 @@ pub enum ToolError {
 /// Wire parameters for the `get_item` tool (shared by MCP and CLI `call`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct GetItemParams {
     /// Crate name (for example `"serde"`).
     #[serde(rename = "crate")]

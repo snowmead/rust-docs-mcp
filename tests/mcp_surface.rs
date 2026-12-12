@@ -645,3 +645,104 @@ fn annotations_and_structured_output_registry_covers_all_six_tools() {
         Some(serde_json::to_value(status).unwrap())
     );
 }
+
+#[test]
+fn unknown_tool_parameters_are_rejected_with_valid_field_names() {
+    let dir = TempDir::new().unwrap();
+    seed_semver(dir.path(), "1.0.28");
+    let mut client = StdioClient::spawn(dir.path());
+
+    let list = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": { "_meta": meta_2026() }
+    }));
+    for tool in list["result"]["tools"].as_array().unwrap() {
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"],
+            json!(false),
+            "tool {} inputSchema must forbid unknown properties: {tool}",
+            tool["name"]
+        );
+    }
+
+    let cases = [
+        (
+            "get_item",
+            json!({ "crate": "semver", "version": "1.0.28", "path": "semver::Version", "inclde": ["signature"] }),
+            "inclde",
+            "include",
+        ),
+        (
+            "search_items",
+            json!({ "crate": "semver", "limt": 5 }),
+            "limt",
+            "limit",
+        ),
+        (
+            "crate_overview",
+            json!({ "crate": "semver", "section": ["deps"] }),
+            "section",
+            "sections",
+        ),
+        (
+            "cache_crate",
+            json!({ "source": { "type": "registry", "crat": "semver" } }),
+            "crat",
+            "crate",
+        ),
+        (
+            "cache_status",
+            json!({ "crate": "semver" }),
+            "crate",
+            "crates",
+        ),
+        (
+            "remove_crate",
+            json!({ "crate": "semver", "ver": "1.0.28" }),
+            "ver",
+            "version",
+        ),
+    ];
+    for (idx, (name, arguments, bad_field, valid_field)) in cases.into_iter().enumerate() {
+        let resp = client.request(&json!({
+            "jsonrpc": "2.0",
+            "id": idx + 2,
+            "method": "tools/call",
+            "params": { "_meta": meta_2026(), "name": name, "arguments": arguments }
+        }));
+        let msg = if resp["result"]["isError"] == json!(true) {
+            resp["result"]["content"][0]["text"].as_str().unwrap()
+        } else {
+            assert_eq!(resp["error"]["code"], -32602, "{name}: {resp}");
+            resp["error"]["message"].as_str().unwrap()
+        };
+        assert!(
+            msg.contains(bad_field) && msg.contains(valid_field),
+            "{name} error must name unknown field `{bad_field}` and valid field `{valid_field}`, got: {msg}"
+        );
+    }
+
+    // Valid nested `source` object still deserializes cleanly with `deny_unknown_fields`.
+    let valid_nested = client.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+            "_meta": meta_2026(),
+            "name": "get_item",
+            "arguments": {
+                "crate": "semver",
+                "path": "semver::Version",
+                "source": { "type": "registry", "crate": "semver", "version": "1.0.28" }
+            }
+        }
+    }));
+    assert!(
+        valid_nested.get("error").is_none() && valid_nested["result"]["isError"] != json!(true),
+        "valid nested source should succeed: {valid_nested}"
+    );
+
+    client.shutdown();
+}

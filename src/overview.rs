@@ -36,6 +36,7 @@ pub enum OverviewSection {
 /// Wire parameters for the `crate_overview` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct CrateOverviewParams {
     /// Crate name (for example `"clap"` or `"serde"`).
     #[serde(rename = "crate")]

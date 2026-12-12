@@ -31,6 +31,7 @@ pub enum SearchError {
 /// Wire parameters for the `search_items` tool (shared by MCP and CLI `call`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct SearchItemsParams {
     /// Crate name on crates.io (for example `"serde"`).
     #[serde(rename = "crate")]
