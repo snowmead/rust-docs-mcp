@@ -3600,8 +3600,8 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     );
 
     // 9. Existing pre-canonical cache entries (mixed case + separator, and legacy casing)
-    // have no stamp so their first `latest` read checks crates.io once, stamps the dir, and
-    // stays offline on later reads; archives still download using the canonical index name.
+    // have no stored index so their first `latest` read checks crates.io once, stores the index
+    // in that dir, and stays offline on later reads; archives still use the canonical index name.
     let legacy_cache = make_cache();
     let legacy_path = cache_dir.path().join("crates/Legacy_Case/0.1.0/docs.json");
     write_atomic(&legacy_path, &minimal_docs("legacy_case")).unwrap();
@@ -3613,16 +3613,16 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     assert_eq!(
         take_hits(),
         vec!["/le/ga/legacy_case"],
-        "unstamped legacy cache entry checks crates.io once on first latest read"
+        "legacy cache entry without stored index checks crates.io once on first latest read"
     );
     let from_dash_again = make_server()
         .lookup_item(get_item_params("legacy-case", "Marker"))
         .await
-        .expect("stamped legacy entry should stay offline");
+        .expect("legacy entry with fresh stored index should stay offline");
     assert_eq!(from_dash_again, from_dash);
     assert!(
         take_hits().is_empty(),
-        "stamped legacy hit must stay offline"
+        "legacy hit with fresh stored index must stay offline"
     );
     let legacy_status = cache_status(
         &legacy_cache,

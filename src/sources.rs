@@ -692,10 +692,15 @@ async fn load_registry(
             match store_docs_rs(cache, &opt, &slot, &stored, &target.name, options, progress).await
             {
                 Ok(loaded) => return Ok(loaded),
-                Err(SourceLoadError::DocsRs(err)) => {
-                    docs_rs.note_upgrade_failure(cache, &slot, &err).await;
+                Err(err) => {
+                    tracing::debug!("upgrade {} {} failed: {err}", stored.name, stored.version);
+                    let src = if let SourceLoadError::DocsRs(e) = &err {
+                        Some(e)
+                    } else {
+                        None
+                    };
+                    docs_rs.note_upgrade_failure(cache, &slot, src).await;
                 }
-                Err(err) => return Err(err),
             }
         }
         cached

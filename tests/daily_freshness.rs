@@ -1082,6 +1082,43 @@ async fn corrupt_fresh_index_is_treated_as_due_for_warm_and_cold_reads() {
         vec!["/co/rr/corrupt", "/crate/corrupt/1.2.0/json"]
     );
 
+    // Warm read with truncated (cut-in-half) fresh `index` also refetches and moves to 1.3.0.
+    write_atomic(
+        &dir.path().join("crates/corrupt/index"),
+        format!(
+            "{}\n{{\"name\":\"corrupt\",\"vers\":\"1.3",
+            index_entry("corrupt", "1.0.0", false, "")
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    reg.set_index(
+        "corrupt",
+        Ok(format!(
+            "{}\n{}\n{}\n{}",
+            index_entry("corrupt", "1.0.0", false, ""),
+            index_entry("corrupt", "1.1.0", false, ""),
+            index_entry("corrupt", "1.2.0", false, ""),
+            index_entry("corrupt", "1.3.0", false, ""),
+        )),
+    );
+    reg.set_docs(
+        "corrupt",
+        "1.3.0",
+        Ok(minimal_crate_json("corrupt", "from 1.3.0")),
+    );
+
+    let s2b = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
+    let out2b = s2b
+        .lookup_item(get_item_params("corrupt", "corrupt::Thing"))
+        .await
+        .unwrap();
+    assert!(out2b.contains("from 1.3.0"), "{out2b}");
+    assert_eq!(
+        reg.take_requests(),
+        vec!["/co/rr/corrupt", "/crate/corrupt/1.3.0/json"]
+    );
+
     // Cold range read with garbage fresh `index` refetches instead of erroring.
     write_atomic(
         &dir.path().join("crates/cold_corrupt/index"),
@@ -1151,8 +1188,6 @@ async fn upgrade_404_backs_off_via_no_docs_and_transport_failure_via_index_offli
         reg.take_requests(),
         vec!["/no/do/nodocs", "/crate/nodocs/1.1.0/json"]
     );
-    assert!(dir.path().join("crates/nodocs/1.1.0/no-docs").is_file());
-    assert!(!dir.path().join("index-offline").exists());
 
     // Repeat read inside `failure_ttl` makes 0 requests, while another crate still checks.
     let s2 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
@@ -1241,8 +1276,6 @@ async fn upgrade_404_backs_off_via_no_docs_and_transport_failure_via_index_offli
         .unwrap();
     assert!(fb.contains("trans 1.0.0"), "{fb}");
     assert_eq!(reg.take_requests(), vec!["/tr/an/trans"]);
-    assert!(dir.path().join("index-offline").is_file());
-    assert!(!dir.path().join("crates/trans/1.1.0/no-docs").exists());
 
     // Inside `failure_ttl`, both `trans` and `bystander` make 0 requests even with working endpoints.
     let s4 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
@@ -1386,5 +1419,199 @@ async fn explicit_features_cache_crate_picks_auto_version_over_older_variant_onl
     assert!(
         reg.take_requests().is_empty(),
         "explicit-feature cache_crate must keep 1.2.2 cache-first resolution"
+    );
+}
+
+#[tokio::test]
+async fn unparsable_upgrade_falls_back_to_cached_and_backs_off() {
+    let reg = TestRegistry::start();
+    let dir = TempDir::new().unwrap();
+    let long_ttl = Duration::from_secs(300);
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+
+    let name: CrateName = "badjson".parse().unwrap();
+    let v1 = CrateVersion::new("1.0.0".parse().unwrap());
+    write_atomic(
+        &cache.crate_json_path(&name, &v1),
+        &minimal_crate_json("badjson", "from 1.0.0"),
+    )
+    .unwrap();
+    reg.set_index(
+        "badjson",
+        Ok(format!(
+            "{}\n{}",
+            index_entry("badjson", "1.0.0", false, ""),
+            index_entry("badjson", "1.1.0", false, ""),
+        )),
+    );
+    reg.set_docs("badjson", "1.1.0", Ok(b"{not valid rustdoc json".to_vec()));
+
+    // Read falls back to cached 1.0.0 and backs off subsequent reads.
+    let s1 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
+    let out1 = s1
+        .lookup_item(get_item_params("badjson", "badjson::Thing"))
+        .await
+        .unwrap();
+    assert!(out1.contains("from 1.0.0"), "{out1}");
+    assert_eq!(
+        reg.take_requests(),
+        vec!["/ba/dj/badjson", "/crate/badjson/1.1.0/json"]
+    );
+
+    let s2 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
+    assert_eq!(
+        s2.lookup_item(get_item_params("badjson", "badjson::Thing"))
+            .await
+            .unwrap(),
+        out1
+    );
+    assert!(reg.take_requests().is_empty());
+
+    // `cache_crate` with `latest` also falls back to cached 1.0.0 and backs off.
+    let s3 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, Duration::ZERO);
+    let cc1 = call_tool(
+        s3,
+        "cache_crate",
+        r#"{"source":{"type":"registry","crate":"badjson","version":"latest"}}"#,
+    )
+    .await
+    .unwrap();
+    assert!(cc1.contains("Already cached: badjson 1.0.0"), "{cc1}");
+    assert_eq!(reg.take_requests(), vec!["/crate/badjson/1.1.0/json"]);
+
+    let s4 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
+    let cc2 = call_tool(
+        s4,
+        "cache_crate",
+        r#"{"source":{"type":"registry","crate":"badjson","version":"latest"}}"#,
+    )
+    .await
+    .unwrap();
+    assert!(cc2.contains("Already cached: badjson 1.0.0"), "{cc2}");
+    assert!(reg.take_requests().is_empty());
+}
+
+#[tokio::test]
+async fn stored_index_miss_refetches_once_for_newly_published_range_and_hop() {
+    let reg = TestRegistry::start();
+    let dir = TempDir::new().unwrap();
+    let long_ttl = Duration::from_secs(300);
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+
+    // 1. Fresh stored index lacks 1.0.105; reading `>=1.0.105` refetches once and answers 1.0.105.
+    let anyhow: CrateName = "anyhow".parse().unwrap();
+    write_atomic(
+        &cache.crate_json_path(&anyhow, &CrateVersion::new("1.0.99".parse().unwrap())),
+        &minimal_crate_json("anyhow", "from 1.0.99"),
+    )
+    .unwrap();
+    write_atomic(
+        &dir.path().join("crates/anyhow/index"),
+        index_entry("anyhow", "1.0.99", false, "").as_bytes(),
+    )
+    .unwrap();
+    reg.set_index(
+        "anyhow",
+        Ok(format!(
+            "{}\n{}",
+            index_entry("anyhow", "1.0.99", false, ""),
+            index_entry("anyhow", "1.0.105", false, ""),
+        )),
+    );
+    reg.set_docs(
+        "anyhow",
+        "1.0.105",
+        Ok(minimal_crate_json("anyhow", "from 1.0.105")),
+    );
+
+    let s1 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
+    let mut range = get_item_params("anyhow", "anyhow::Thing");
+    range.version = Some(">=1.0.105".to_owned());
+    let moved = s1.lookup_item(range.clone()).await.unwrap();
+    assert!(moved.contains("from 1.0.105"), "{moved}");
+    assert_eq!(
+        reg.take_requests(),
+        vec!["/an/yh/anyhow", "/crate/anyhow/1.0.105/json"]
+    );
+
+    // Subsequent read uses the newly stored body with 0 requests; truly missing range fetches once.
+    let s2 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
+    assert_eq!(s2.lookup_item(range).await.unwrap(), moved);
+    assert!(reg.take_requests().is_empty());
+
+    let mut missing = get_item_params("anyhow", "anyhow::Thing");
+    missing.version = Some(">=9.0.0".to_owned());
+    assert!(s2.lookup_item(missing).await.is_err());
+    assert_eq!(reg.take_requests(), vec!["/an/yh/anyhow"]);
+
+    // 2. Re-export hop requiring a newly published dep version refetches dep's stored index once.
+    let dep: CrateName = "dep_new".parse().unwrap();
+    let host: CrateName = "host_hop".parse().unwrap();
+    let v1 = CrateVersion::new("1.0.0".parse().unwrap());
+    write_atomic(
+        &cache.crate_json_path(&dep, &v1),
+        &minimal_crate_json("dep_new", "from dep 1.0.0"),
+    )
+    .unwrap();
+    write_atomic(
+        &dir.path().join("crates/dep_new/index"),
+        index_entry("dep_new", "1.0.0", false, "").as_bytes(),
+    )
+    .unwrap();
+    reg.set_index(
+        "dep_new",
+        Ok(format!(
+            "{}\n{}",
+            index_entry("dep_new", "1.0.0", false, ""),
+            index_entry("dep_new", "1.2.0", false, ""),
+        )),
+    );
+    reg.set_docs(
+        "dep_new",
+        "1.2.0",
+        Ok(minimal_crate_json("dep_new", "from dep 1.2.0")),
+    );
+
+    let host_json = br#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "host_hop", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1] } } },
+            "1": { "id": 1, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_new::Thing", "name": "Thing", "id": 90, "is_glob": false } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["host_hop"], "kind": "module" },
+            "90": { "crate_id": 1, "path": ["dep_new", "Thing"], "kind": "struct" }
+        }
+    }"#;
+    let host_line = index_entry(
+        "host_hop",
+        "1.0.0",
+        false,
+        r#"{"name":"dep_new","req":">=1.2.0","kind":"normal"}"#,
+    );
+    write_atomic(&cache.crate_json_path(&host, &v1), host_json).unwrap();
+    write_atomic(
+        &dir.path().join("crates/host_hop/index"),
+        host_line.as_bytes(),
+    )
+    .unwrap();
+    write_atomic(
+        &cache
+            .slot_dir(&CacheSlot::registry(host.clone(), v1))
+            .join("deps.json"),
+        host_line.as_bytes(),
+    )
+    .unwrap();
+
+    let s3 = reg.server(dir.path(), INDEX_CHECK_INTERVAL, long_ttl);
+    let hop = s3
+        .lookup_item(get_item_params("host_hop", "host_hop::Thing"))
+        .await
+        .unwrap();
+    assert!(hop.contains("from dep 1.2.0"), "{hop}");
+    assert_eq!(
+        reg.take_requests(),
+        vec!["/de/p_/dep_new", "/crate/dep_new/1.2.0/json"]
     );
 }

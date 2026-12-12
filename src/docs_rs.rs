@@ -280,20 +280,30 @@ impl DocsRsClient {
     }
 
     /// Resolves `(name, spec)` from a fresh stored index for `Latest`/`Req`, or fetches directly
-    /// for `Exact`. Ignores `index-offline` so cold reads and hops still fetch.
+    /// for `Exact`. Refetches once if a stored body returns not-found/yanked. Ignores offline.
     pub(crate) async fn resolve_crate_daily(
         &self,
         cache: &DocsCache,
         name: &CrateName,
         spec: &VersionSpec,
     ) -> Result<ResolvedCrate, SourceError> {
-        let index = match spec {
-            VersionSpec::Exact(_) => self.fetch_sparse_index(name).await?,
-            VersionSpec::Latest | VersionSpec::Req(_) => {
-                let dir = find_package_cache_dir(cache.root(), name);
-                self.day_index(cache, dir.as_ref(), name).await?
-            }
+        let dir = match spec {
+            VersionSpec::Exact(_) => None,
+            VersionSpec::Latest | VersionSpec::Req(_) => find_package_cache_dir(cache.root(), name),
         };
+        if let Some(d) = &dir
+            && let Some(body) = cache.stored_index(d, self.index_check_interval).await
+        {
+            let name = canonical_name_from_index(&body, d);
+            if let Ok(resolved) = self.resolve_index(ResolvedIndex { name, body }, spec) {
+                return Ok(resolved);
+            }
+        }
+        let index = self.fetch_sparse_index(name).await?;
+        if !matches!(spec, VersionSpec::Exact(_)) {
+            let store_dir = dir.as_ref().unwrap_or(&index.name);
+            cache.store_index(store_dir, &index.body).await;
+        }
         self.resolve_index(index, spec)
     }
 
@@ -307,16 +317,27 @@ impl DocsRsClient {
         if cache.is_offline(self.failure_ttl) {
             return None;
         }
-        let opt = self.optional();
-        let index = match opt.day_index(cache, Some(&cached.name), &cached.name).await {
-            Ok(index) => index,
-            Err(err) => {
-                tracing::debug!("daily index check {}: {err}", cached.name);
-                cache.mark_offline().await;
-                let until = Instant::now() + self.failure_ttl;
-                self.put_deps(cached.clone(), CachedDeps::Unavailable(until));
-                return None;
-            }
+        let index = match cache
+            .stored_index(&cached.name, self.index_check_interval)
+            .await
+        {
+            Some(body) => ResolvedIndex {
+                name: canonical_name_from_index(&body, &cached.name),
+                body,
+            },
+            None => match self.optional().fetch_sparse_index(&cached.name).await {
+                Ok(index) => {
+                    cache.store_index(&cached.name, &index.body).await;
+                    index
+                }
+                Err(err) => {
+                    tracing::debug!("daily index check {}: {err}", cached.name);
+                    cache.mark_offline().await;
+                    let until = Instant::now() + self.failure_ttl;
+                    self.put_deps(cached.clone(), CachedDeps::Unavailable(until));
+                    return None;
+                }
+            },
         };
         let version = resolve_from_index_lines(&index.body, spec, &index.name).ok()?;
         if version <= cached.version {
@@ -338,37 +359,19 @@ impl DocsRsClient {
         Some(ResolvedCrate { name, version })
     }
 
-    /// Marks the cache offline on outages or writes `no-docs` on per-version upgrade failures.
+    /// Marks the cache offline on transport outages or writes `no-docs` on other upgrade failures.
     pub(crate) async fn note_upgrade_failure(
         &self,
         cache: &DocsCache,
         slot: &CacheSlot,
-        err: &SourceError,
+        err: Option<&SourceError>,
     ) {
-        tracing::debug!("upgrade {} failed: {err}", cache.slot_dir(slot).display());
-        if is_outage(err) {
-            cache.mark_offline().await;
-        } else {
-            write_slot_file(cache, slot, SlotFile::NoDocs).await;
+        match err.map(classify_source_error) {
+            Some(DepFailure::Transport) => cache.mark_offline().await,
+            Some(DepFailure::NoDocs(_) | DepFailure::Other) | None => {
+                write_slot_file(cache, slot, SlotFile::NoDocs).await;
+            }
         }
-    }
-
-    async fn day_index(
-        &self,
-        cache: &DocsCache,
-        dir: Option<&CrateName>,
-        name: &CrateName,
-    ) -> Result<ResolvedIndex, SourceError> {
-        if let Some(d) = dir
-            && let Some(body) = cache.stored_index(d, self.index_check_interval).await
-        {
-            let name = canonical_name_from_index(&body, d);
-            return Ok(ResolvedIndex { name, body });
-        }
-        let index = self.fetch_sparse_index(name).await?;
-        let store_dir = dir.unwrap_or(&index.name);
-        cache.store_index(store_dir, &index.body).await;
-        Ok(index)
     }
 
     fn resolve_index(
@@ -676,11 +679,13 @@ struct SparseIndexEntry {
     deps: Vec<RegistryDep>,
 }
 
-/// Returns `true` when `body` contains at least one parseable sparse-index version line.
+/// Returns `true` when `body`'s first and last non-empty lines parse as sparse-index entries.
 pub(crate) fn has_valid_index_entry(body: &str) -> bool {
-    body.lines().any(|l| {
+    let parses = |l: &str| {
         serde_json::from_str::<SparseIndexEntry>(l).is_ok_and(|e| Version::parse(&e.vers).is_ok())
-    })
+    };
+    let mut lines = body.lines().filter(|l| !l.trim().is_empty());
+    lines.next().is_some_and(parses) && lines.next_back().is_none_or(parses)
 }
 
 /// Extracts the canonical package name from sparse index lines, falling back to `matched`
@@ -779,17 +784,6 @@ fn parse_deps_line(line: &str) -> Option<Vec<ResolvedDep>> {
         }
     }
     Some(deps)
-}
-
-fn is_outage(err: &SourceError) -> bool {
-    match classify_source_error(err) {
-        DepFailure::Transport => true,
-        DepFailure::NoDocs(_) => false,
-        DepFailure::Other => matches!(
-            err,
-            SourceError::HttpStatus { url: _, status } if status.is_server_error()
-        ),
-    }
 }
 
 fn classify_source_error(err: &SourceError) -> DepFailure {

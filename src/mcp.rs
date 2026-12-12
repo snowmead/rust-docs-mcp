@@ -80,6 +80,16 @@ pub enum ToolError {
     TaskJoin(#[from] tokio::task::JoinError),
 }
 
+impl ToolError {
+    fn source_error(&self) -> Option<&SourceError> {
+        match self {
+            Self::Source(e) => Some(e),
+            Self::Domain(_) | Self::Cache(_) | Self::Query(_) | Self::Search(_) => None,
+            Self::SourceRead(_) | Self::SourceLoad(_) | Self::TaskJoin(_) => None,
+        }
+    }
+}
+
 /// Wire parameters for the `get_item` tool (shared by MCP and CLI `call`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -539,13 +549,7 @@ impl McpServer {
                 Ok(loaded) => loaded,
                 Err(err) => {
                     tracing::debug!("re-export load {pkg} {ver} failed: {err}");
-                    use ToolError as E;
-                    let src = match &err {
-                        E::Source(e) => Some(e),
-                        E::Domain(_) | E::Cache(_) | E::Query(_) | E::Search(_) => None,
-                        E::SourceRead(_) | E::SourceLoad(_) | E::TaskJoin(_) => None,
-                    };
-                    match s.record_failure(c, dep, src).await {
+                    match s.record_failure(c, dep, err.source_error()).await {
                         HopMode::Online => {}
                         HopMode::CacheOnly => walk.mode = HopMode::CacheOnly,
                     }
@@ -702,11 +706,12 @@ async fn resolve_read_crate(
                         let (name, version) = (cached.name, target.version);
                         return Ok(ResolvedCrate { name, version });
                     }
-                    Err(ToolError::Source(err)) => {
+                    Err(err) => {
+                        tracing::debug!("upgrade {} {} failed: {err}", cached.name, target.version);
                         let slot = CacheSlot::registry(cached.name.clone(), target.version);
-                        docs_rs.note_upgrade_failure(cache, &slot, &err).await;
+                        let src = err.source_error();
+                        docs_rs.note_upgrade_failure(cache, &slot, src).await;
                     }
-                    Err(err) => return Err(err),
                 }
             }
             return Ok(cached);
