@@ -80,6 +80,16 @@ pub enum ToolError {
     TaskJoin(#[from] tokio::task::JoinError),
 }
 
+impl ToolError {
+    fn source_error(&self) -> Option<&SourceError> {
+        match self {
+            Self::Source(e) => Some(e),
+            Self::Domain(_) | Self::Cache(_) | Self::Query(_) | Self::Search(_) => None,
+            Self::SourceRead(_) | Self::SourceLoad(_) | Self::TaskJoin(_) => None,
+        }
+    }
+}
+
 /// Wire parameters for the `get_item` tool (shared by MCP and CLI `call`).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -88,7 +98,7 @@ pub struct GetItemParams {
     /// Crate name (for example `"serde"`).
     #[serde(rename = "crate")]
     pub crate_name: String,
-    /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`). `"latest"` and requirements read the newest matching version in the cache and ask crates.io only when none is cached; call `cache_crate` with `force: true` to move to the newest release.
+    /// Exact version (`"1.0.219"`), semver requirement (`"^1.0"`), or `"latest"` (default: `"latest"`). `"latest"` and requirements check crates.io at most once a day per crate and move to a newer matching release when docs.rs serves it, falling back to the newest cached match if crates.io or docs.rs is unavailable; call `cache_crate` with `force: true` to check now.
     pub version: Option<String>,
     /// Rust item path (for example `"serde::de::Deserialize"`) or item ID (`"75"` / `"#75"`). Mutually exclusive with `items`.
     pub path: Option<String>,
@@ -216,12 +226,21 @@ impl McpServer {
     }
 }
 
+/// Whether a read checks crates.io once a day for newer releases or stays cache-first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FreshnessPolicy {
+    #[default]
+    DailyCheck,
+    CacheFirst,
+}
+
 /// Raw caller feature flags shared by `get_item`, `search_items`, and `crate_overview`.
 #[derive(Debug, Default)]
 pub(crate) struct FeatureFlags {
     pub(crate) features: Option<Vec<String>>,
     pub(crate) no_default_features: Option<bool>,
     pub(crate) all_features: Option<bool>,
+    pub(crate) freshness: FreshnessPolicy,
 }
 
 /// Validated crate target resolved to a concrete version and cache slot.
@@ -268,6 +287,7 @@ impl McpServer {
             features: params.features,
             no_default_features: params.no_default_features,
             all_features: params.all_features,
+            freshness: FreshnessPolicy::DailyCheck,
         };
         let c = &params.crate_name;
         let (v, m) = (params.version.as_deref(), params.member.as_deref());
@@ -346,6 +366,7 @@ impl McpServer {
             features: params.features,
             no_default_features: params.no_default_features,
             all_features: params.all_features,
+            freshness: FreshnessPolicy::DailyCheck,
         };
         let c = &params.crate_name;
         let (v, m) = (params.version.as_deref(), params.member.as_deref());
@@ -518,18 +539,17 @@ impl McpServer {
             }
             walk.remaining -= 1;
             let (pkg, ver) = (dep.package.as_str(), dep.req.to_string());
-            let flags = FeatureFlags::default();
+            let flags = FeatureFlags {
+                features: None,
+                no_default_features: None,
+                all_features: None,
+                freshness: FreshnessPolicy::CacheFirst,
+            };
             let dep_loaded = match self.load_crate(pkg, Some(&ver), None, None, flags).await {
                 Ok(loaded) => loaded,
                 Err(err) => {
                     tracing::debug!("re-export load {pkg} {ver} failed: {err}");
-                    use ToolError as E;
-                    let src = match &err {
-                        E::Source(e) => Some(e),
-                        E::Domain(_) | E::Cache(_) | E::Query(_) | E::Search(_) => None,
-                        E::SourceRead(_) | E::SourceLoad(_) | E::TaskJoin(_) => None,
-                    };
-                    match s.record_failure(c, dep, src).await {
+                    match s.record_failure(c, dep, err.source_error()).await {
                         HopMode::Online => {}
                         HopMode::CacheOnly => walk.mode = HopMode::CacheOnly,
                     }
@@ -631,6 +651,7 @@ pub(crate) async fn resolve_target(
         &spec,
         variant.as_deref(),
         &features,
+        flags.freshness,
     )
     .await?;
     let slot = CacheSlot::registry(resolved.name.clone(), resolved.version.clone());
@@ -653,6 +674,7 @@ async fn resolve_read_crate(
     spec: &VersionSpec,
     variant: Option<&str>,
     features: &FeatureOptions,
+    freshness: FreshnessPolicy,
 ) -> Result<ResolvedCrate, ToolError> {
     if let Some(key) = variant {
         // Read tools never build a feature variant, so a crates.io version could not load.
@@ -665,14 +687,40 @@ async fn resolve_read_crate(
     // version whose variants need a choice still beats crates.io, so the ambiguity error
     // appears offline. Only crates.io answers enter the resolution TTL.
     for docs in [CachedDocs::Readable, CachedDocs::Any] {
-        if let Some(resolved) = cache.find_cached_crate(name, spec, docs).await? {
-            return Ok(resolved);
+        if let Some(cached) = cache.find_cached_crate(name, spec, docs.clone()).await? {
+            if matches!(docs, CachedDocs::Readable)
+                && freshness == FreshnessPolicy::DailyCheck
+                && matches!(spec, VersionSpec::Latest | VersionSpec::Req(_))
+                && let Some(target) = docs_rs.newer_than_cached(cache, &cached, spec).await
+            {
+                let opt = docs_rs.optional();
+                let res = cache
+                    .get_or_load(&cached.name, &target.version, || async {
+                        opt.fetch_rustdoc_json(&target.name, &target.version)
+                            .await
+                            .map_err(ToolError::from)
+                    })
+                    .await;
+                match res {
+                    Ok(_) => {
+                        let (name, version) = (cached.name, target.version);
+                        return Ok(ResolvedCrate { name, version });
+                    }
+                    Err(err) => {
+                        tracing::debug!("upgrade {} {} failed: {err}", cached.name, target.version);
+                        let slot = CacheSlot::registry(cached.name.clone(), target.version);
+                        let src = err.source_error();
+                        docs_rs.note_upgrade_failure(cache, &slot, src).await;
+                    }
+                }
+            }
+            return Ok(cached);
         }
     }
     cache
         .resolve_crate_for(name, spec, CachedDocs::Readable, || async {
             docs_rs
-                .resolve_crate(name, spec)
+                .resolve_crate_daily(cache, name, spec)
                 .await
                 .map_err(ToolError::from)
         })

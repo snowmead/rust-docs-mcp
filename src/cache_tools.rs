@@ -1,6 +1,8 @@
 //! MCP cache tools: `cache_crate`, `remove_crate`, and `cache_status`.
 
-use crate::cache::{CacheError, CacheSlot, DocsCache, find_package_cache_dir, io_err};
+use crate::cache::{
+    CacheError, CacheSlot, DocsCache, find_package_cache_dir, io_err, remove_empty_crate_dir_sync,
+};
 use crate::docs_rs::DocsRsClient;
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::sources::{
@@ -34,7 +36,7 @@ pub enum SourceParam {
         /// Crate name on crates.io.
         #[serde(rename = "crate")]
         crate_name: String,
-        /// Exact semver, semver requirement, or `"latest"` (default: `"latest"`). A cached version that matches `"latest"` or a requirement is kept unless `force` is true.
+        /// Exact semver, semver requirement, or `"latest"` (default: `"latest"`). `"latest"` and requirements check crates.io at most once a day per crate unless `force` is true.
         version: Option<String>,
     },
     /// Git repository cloned shallowly via `git --depth 1`.
@@ -391,6 +393,7 @@ pub async fn remove_crate(
     for removal in &plan.slots {
         let _lock = cache.lock_slot(&removal.slot).await?;
         let target_c = removal.target.clone();
+        let is_registry = removal.slot.is_registry();
         let removed_bytes =
             tokio::task::spawn_blocking(move || -> Result<Option<u64>, SourceLoadError> {
                 let Ok(meta) = fs::symlink_metadata(&target_c) else {
@@ -402,10 +405,12 @@ pub async fn remove_crate(
                 }
                 let freed = surface::dir_size(&target_c);
                 fs::remove_dir_all(&target_c).map_err(io_err(&target_c))?;
-                if let Some(parent) = target_c.parent()
-                    && fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none())
-                {
-                    let _ = fs::remove_dir(parent);
+                if let Some(parent) = target_c.parent() {
+                    if is_registry {
+                        remove_empty_crate_dir_sync(parent);
+                    } else if fs::read_dir(parent).is_ok_and(|mut it| it.next().is_none()) {
+                        let _ = fs::remove_dir(parent);
+                    }
                 }
                 Ok(Some(freed))
             })
@@ -430,10 +435,8 @@ pub async fn remove_crate(
             }
             CrateRoot::Dir(dir) => {
                 let _ = tokio::task::spawn_blocking(move || {
-                    if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
-                        && fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none())
-                    {
-                        let _ = fs::remove_dir(&dir);
+                    if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                        remove_empty_crate_dir_sync(&dir);
                     }
                 })
                 .await;
