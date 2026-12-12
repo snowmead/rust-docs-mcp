@@ -152,6 +152,17 @@ impl CacheSlot {
         }
     }
 
+    /// Returns `true` when this slot is a crates.io registry crate.
+    pub(crate) fn is_registry(&self) -> bool {
+        matches!(
+            self,
+            Self::Registry {
+                name: _,
+                version: _
+            }
+        )
+    }
+
     /// Returns the on-disk directory for this slot under `root`.
     pub(crate) fn dir(&self, root: &Path) -> PathBuf {
         match self {
@@ -243,8 +254,7 @@ pub(crate) enum ReadableDocs {
 
 #[derive(Clone)]
 struct CachedVersion {
-    canonical_name: Option<CrateName>,
-    version: CrateVersion,
+    resolved: ResolvedCrate,
     expires_at: Instant,
 }
 
@@ -321,45 +331,6 @@ impl LruCache {
             self.entries.pop_front();
         }
         self.entries.push_back(LruEntry { key, krate });
-    }
-
-    /// Promotes and returns the cached canonical name for a matching registry `(name, version, variant)`,
-    /// preferring an exact name match over a `same_package` match in one pass.
-    fn get_matching_registry(
-        &mut self,
-        name: &CrateName,
-        version: &CrateVersion,
-        variant: Option<&str>,
-    ) -> Option<CrateName> {
-        let mut fallback: Option<(usize, &CrateName)> = None;
-        let mut exact: Option<(usize, &CrateName)> = None;
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let CacheSlot::Registry {
-                name: entry_name,
-                version: entry_ver,
-            } = &entry.key.slot
-            else {
-                continue;
-            };
-            if entry_ver != version
-                || entry.key.member.is_some()
-                || entry.key.variant.as_deref() != variant
-            {
-                continue;
-            }
-            if entry_name == name {
-                exact = Some((idx, entry_name));
-                break;
-            }
-            if fallback.is_none() && entry_name.same_package(name) {
-                fallback = Some((idx, entry_name));
-            }
-        }
-        let (pos, cached_name) = exact.or(fallback)?;
-        let cached_name = cached_name.clone();
-        let entry = self.entries.remove(pos)?;
-        self.entries.push_back(entry);
-        Some(cached_name)
     }
 }
 
@@ -465,45 +436,13 @@ impl DocsCache {
         dir.join("docs.json")
     }
 
-    /// Resolves `(name, spec)` from the in-memory TTL cache or on-disk cached
-    /// versions first, calling `resolve_remote` only on a cache miss.
+    /// Resolves `(name, spec)` to a canonical [`ResolvedCrate`] from the in-memory TTL
+    /// cache or on-disk cache first, calling `resolve_remote` only on a cache miss.
     ///
     /// # Errors
     ///
     /// Returns any error produced by `resolve_remote` or a blocking worker task failure.
-    pub async fn resolve_version<E, F, Fut>(
-        &self,
-        name: &CrateName,
-        spec: &VersionSpec,
-        resolve_remote: F,
-    ) -> Result<CrateVersion, E>
-    where
-        E: From<CacheError>,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<CrateVersion, E>>,
-    {
-        let docs = CachedDocs::for_spec(spec);
-        let cache_key = VersionCacheKey {
-            normalized_name: name.normalized_key(),
-            spec: spec.clone(),
-            docs: docs.clone(),
-        };
-        if let Some(entry) = self.cached_version(&cache_key) {
-            return Ok(entry.version);
-        }
-        if let Some(local) = self.find_cached_crate(name, spec, docs).await? {
-            self.store_cached_version(cache_key, Some(local.name), local.version.clone());
-            return Ok(local.version);
-        }
-        let version = resolve_remote().await?;
-        // Remote closure returns only a version, not a canonical name; record `None` so
-        // `resolve_crate_for` never inherits an uncanonicalized caller spelling.
-        self.store_cached_version(cache_key, None, version.clone());
-        Ok(version)
-    }
-
-    /// Resolves `(name, spec)` to a canonical [`ResolvedCrate`] using [`CachedDocs::for_spec`].
-    pub(crate) async fn resolve_crate<E, F, Fut>(
+    pub async fn resolve_crate<E, F, Fut>(
         &self,
         name: &CrateName,
         spec: &VersionSpec,
@@ -514,12 +453,15 @@ impl DocsCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ResolvedCrate, E>>,
     {
-        self.resolve_crate_for(name, spec, CachedDocs::for_spec(spec), resolve_remote)
+        let docs = match spec {
+            VersionSpec::Exact(_) => CachedDocs::Any,
+            VersionSpec::Latest | VersionSpec::Req(_) => CachedDocs::Automatic,
+        };
+        self.resolve_crate_for(name, spec, docs, resolve_remote)
             .await
     }
 
-    /// Resolves `(name, spec)` to a canonical [`ResolvedCrate`] from the in-memory TTL cache
-    /// or on-disk cache first, calling `resolve_remote` only on a cache miss.
+    /// Resolves `(name, spec)` to a canonical [`ResolvedCrate`] for the requested [`CachedDocs`].
     pub(crate) async fn resolve_crate_for<E, F, Fut>(
         &self,
         name: &CrateName,
@@ -537,26 +479,26 @@ impl DocsCache {
             spec: spec.clone(),
             docs: docs.clone(),
         };
-        if let Some(entry) = self.cached_version(&cache_key)
-            && let Some(canonical_name) = entry.canonical_name
         {
-            return Ok(ResolvedCrate {
-                name: canonical_name,
-                version: entry.version,
-            });
+            let now = Instant::now();
+            let mut map = self.versions.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, entry| entry.expires_at > now);
+            if let Some(entry) = map.get(&cache_key) {
+                return Ok(entry.resolved.clone());
+            }
         }
-
-        if let Some(local) = self.find_cached_crate(name, spec, docs).await? {
-            self.store_cached_version(cache_key, Some(local.name.clone()), local.version.clone());
-            return Ok(local);
-        }
-
-        let resolved = resolve_remote().await?;
-        self.store_cached_version(
-            cache_key,
-            Some(resolved.name.clone()),
-            resolved.version.clone(),
-        );
+        let resolved = match self.find_cached_crate(name, spec, docs).await? {
+            Some(local) => local,
+            None => resolve_remote().await?,
+        };
+        let entry = CachedVersion {
+            resolved: resolved.clone(),
+            expires_at: Instant::now() + VERSION_RESOLUTION_TTL,
+        };
+        self.versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, entry);
         Ok(resolved)
     }
 
@@ -709,151 +651,55 @@ impl DocsCache {
         ))
     }
 
-    fn cached_version(&self, key: &VersionCacheKey) -> Option<CachedVersion> {
-        let now = Instant::now();
-        let mut map = self.versions.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, entry| entry.expires_at > now);
-        map.get(key).cloned()
-    }
-
-    fn store_cached_version(
-        &self,
-        key: VersionCacheKey,
-        canonical_name: Option<CrateName>,
-        version: CrateVersion,
-    ) {
-        let expires_at = Instant::now() + VERSION_RESOLUTION_TTL;
-        let mut map = self.versions.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(
-            key,
-            CachedVersion {
-                canonical_name,
-                version,
-                expires_at,
-            },
-        );
-    }
-
-    /// Returns the version matching `spec` whose exact `crates/<name>/` slot holds `docs`.
-    pub(crate) async fn find_cached_version(
-        &self,
-        name: &CrateName,
-        spec: &VersionSpec,
-        docs: CachedDocs,
-    ) -> Result<Option<CrateVersion>, CacheError> {
-        if let VersionSpec::Exact(ver) = spec {
-            let exact = CrateVersion::new(ver.clone());
-            let slot = CacheSlot::registry(name.clone(), exact.clone());
-            let variant = match &docs {
-                CachedDocs::Variant(key) => Some(key.as_str()),
-                CachedDocs::Automatic | CachedDocs::Readable | CachedDocs::Any => None,
-            };
-            if let Ok(key) = CacheKey::new(slot.clone(), None, variant)
-                && self.lru.lock().await.get(&key).is_some()
-            {
-                return Ok(Some(exact));
-            }
-            let dir = self.slot_dir(&slot);
-            let exists = tokio::task::spawn_blocking(move || docs.is_cached_in(&dir)).await?;
-            return Ok(exists.then_some(exact));
-        }
-        let root = self.root.clone();
-        let name_c = name.clone();
-        let spec_c = spec.clone();
-        tokio::task::spawn_blocking(move || {
-            let versions = cached_versions_in_dir(&root, &name_c, &docs);
-            spec_c.select(&versions)
-        })
-        .await
-        .map_err(CacheError::from)
-    }
-
     /// Returns the cached crate name and version matching `(name, spec)` whose slot holds `docs`.
-    ///
-    /// Matches on-disk directory entries modulo ASCII case and `-`/`_` so alternate spellings
-    /// and existing pre-canonical caches share the same entry offline while always returning
-    /// the true on-disk directory spelling (avoiding case-folding drift on APFS/NTFS).
     pub(crate) async fn find_cached_crate(
         &self,
         name: &CrateName,
         spec: &VersionSpec,
         docs: CachedDocs,
     ) -> Result<Option<ResolvedCrate>, CacheError> {
-        match spec {
-            VersionSpec::Exact(ver) => {
-                self.find_cached_exact(name, CrateVersion::new(ver.clone()), docs)
-                    .await
-            }
-            VersionSpec::Latest | VersionSpec::Req(_) => {
-                self.find_cached_non_exact(name, spec, docs).await
+        if let VersionSpec::Exact(ver) = spec {
+            let version = CrateVersion::new(ver.clone());
+            let variant = match &docs {
+                CachedDocs::Variant(key) => Some(key.as_str()),
+                CachedDocs::Automatic | CachedDocs::Readable | CachedDocs::Any => None,
+            };
+            let slot = CacheSlot::registry(name.clone(), version.clone());
+            if let Ok(key) = CacheKey::new(slot, None, variant)
+                && self.lru.lock().await.get(&key).is_some()
+            {
+                return Ok(Some(ResolvedCrate {
+                    name: name.clone(),
+                    version,
+                }));
             }
         }
-    }
-
-    async fn find_cached_exact(
-        &self,
-        name: &CrateName,
-        exact: CrateVersion,
-        docs: CachedDocs,
-    ) -> Result<Option<ResolvedCrate>, CacheError> {
-        let variant = match &docs {
-            CachedDocs::Variant(key) => Some(key.as_str()),
-            CachedDocs::Automatic | CachedDocs::Readable | CachedDocs::Any => None,
-        };
-        if let Some(cached_name) = self
-            .lru
-            .lock()
-            .await
-            .get_matching_registry(name, &exact, variant)
-        {
-            return Ok(Some(ResolvedCrate {
-                name: cached_name,
-                version: exact,
-            }));
-        }
-        let root = self.root.clone();
-        let name_c = name.clone();
-        let exact_c = exact.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            matching_package_cache_dirs(&root, &name_c)
-                .into_iter()
-                .find(|cand| {
-                    let dir = CacheSlot::registry(cand.clone(), exact_c.clone()).dir(&root);
-                    docs.is_cached_in(&dir)
-                })
-        })
-        .await?;
-        Ok(found.map(|cached_name| ResolvedCrate {
-            name: cached_name,
-            version: exact,
-        }))
-    }
-
-    async fn find_cached_non_exact(
-        &self,
-        name: &CrateName,
-        spec: &VersionSpec,
-        docs: CachedDocs,
-    ) -> Result<Option<ResolvedCrate>, CacheError> {
         let root = self.root.clone();
         let name_c = name.clone();
         let spec_c = spec.clone();
         tokio::task::spawn_blocking(move || {
-            let mut candidates: Vec<(CrateName, Version)> = Vec::new();
-            for cand in matching_package_cache_dirs(&root, &name_c) {
-                for ver in cached_versions_in_dir(&root, &cand, &docs) {
-                    candidates.push((cand.clone(), ver));
+            let dir_name = find_package_cache_dir(&root, &name_c)?;
+            let version = match &spec_c {
+                VersionSpec::Exact(ver) => {
+                    let exact = CrateVersion::new(ver.clone());
+                    let dir = CacheSlot::registry(dir_name.clone(), exact.clone()).dir(&root);
+                    docs.is_cached_in(&dir).then_some(exact)?
                 }
-            }
-            let versions: Vec<Version> = candidates.iter().map(|(_, v)| v.clone()).collect();
-            let picked = spec_c.select(&versions)?;
-            let owner = candidates
-                .into_iter()
-                .find(|(_, v)| v == picked.as_semver())
-                .map(|(cand, _)| cand)?;
+                VersionSpec::Latest | VersionSpec::Req(_) => {
+                    let versions: Vec<Version> =
+                        fs::read_dir(root.join("crates").join(dir_name.as_str()))
+                            .ok()?
+                            .filter_map(Result::ok)
+                            .filter(|e| docs.is_cached_in(&e.path()))
+                            .filter_map(|e| e.file_name().into_string().ok())
+                            .filter_map(|raw| Version::parse(&raw).ok())
+                            .collect();
+                    spec_c.select(&versions)?
+                }
+            };
             Some(ResolvedCrate {
-                name: owner,
-                version: picked,
+                name: dir_name,
+                version,
             })
         })
         .await
@@ -861,55 +707,18 @@ impl DocsCache {
     }
 }
 
-fn cached_versions_in_dir(root: &Path, name: &CrateName, docs: &CachedDocs) -> Vec<Version> {
-    let crate_dir = root.join("crates").join(name.as_str());
-    let Ok(entries) = fs::read_dir(&crate_dir) else {
-        return Vec::new();
-    };
+/// Scans `root/crates/` once and returns the on-disk directory name matching `name`
+/// modulo ASCII case and `-`/`_`.
+pub(crate) fn find_package_cache_dir(root: &Path, name: &CrateName) -> Option<CrateName> {
+    let entries = fs::read_dir(root.join("crates")).ok()?;
     entries
         .filter_map(Result::ok)
-        .filter(|entry| docs.is_cached_in(&entry.path()))
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter_map(|raw| Version::parse(&raw).ok())
-        .collect()
-}
-
-/// Returns on-disk entry names under `root/crates/` whose exact filenames parse as valid
-/// [`CrateName`]s matching `name` modulo ASCII case and `-`/`_`.
-///
-/// An exact-spelling entry is sorted first, followed by other matching entries in
-/// lexicographical order, with no duplicates.
-pub(crate) fn matching_package_cache_dirs(root: &Path, name: &CrateName) -> Vec<CrateName> {
-    let Ok(entries) = fs::read_dir(root.join("crates")) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<CrateName> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter_map(|raw| {
-            raw.parse::<CrateName>()
-                .ok()
-                .filter(|cand| cand.as_str() == raw && cand.same_package(name))
-        })
-        .collect();
-    dirs.sort_by(|a, b| {
-        (a != name)
-            .cmp(&(b != name))
-            .then_with(|| a.as_str().cmp(b.as_str()))
-    });
-    dirs.dedup();
-    dirs
+        .filter_map(|raw| raw.parse::<CrateName>().ok())
+        .find(|cand| cand.same_package(name))
 }
 
 impl CachedDocs {
-    /// Returns the cached-docs requirement for resolving `spec`: an exact version is the
-    /// answer either way, so any cached docs spare the remote lookup.
-    pub(crate) fn for_spec(spec: &VersionSpec) -> Self {
-        match spec {
-            VersionSpec::Exact(_) => Self::Any,
-            VersionSpec::Latest | VersionSpec::Req(_) => Self::Automatic,
-        }
-    }
     /// Returns `true` when the slot or member directory `dir` holds these docs.
     pub(crate) fn is_cached_in(&self, dir: &Path) -> bool {
         match self {
@@ -1162,172 +971,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn resolve_version_does_not_poison_canonical_ttl_and_evict_clears_aliases() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let dir = tempfile::TempDir::new().unwrap();
-        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
-        let under: CrateName = "futures_util".parse().unwrap();
-        let dash: CrateName = "futures-util".parse().unwrap();
-        let v31 = CrateVersion::new("0.3.31".parse().unwrap());
-
-        // 1. A remote `resolve_version` miss records version-only (no canonical name):
-        // subsequent `resolve_version` calls hit that TTL across spellings, while
-        // `resolve_crate` still runs its canonical resolver and never inherits `futures_util`.
-        let v = cache
-            .resolve_version::<CacheError, _, _>(&under, &VersionSpec::Latest, || async {
-                Ok(v31.clone())
-            })
-            .await
-            .unwrap();
-        assert_eq!(v, v31);
-        let v_hit = cache
-            .resolve_version::<CacheError, _, _>(&dash, &VersionSpec::Latest, || async {
-                panic!("must hit version-only TTL cache across spellings")
-            })
-            .await
-            .unwrap();
-        assert_eq!(v_hit, v31);
-
-        let remote_calls = AtomicUsize::new(0);
-        let resolved = cache
-            .resolve_crate::<CacheError, _, _>(&under, &VersionSpec::Latest, || async {
-                remote_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(ResolvedCrate {
-                    name: dash.clone(),
-                    version: v31.clone(),
-                })
-            })
-            .await
-            .unwrap();
-        assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(resolved.name, dash);
-
-        // 2. Subsequent `resolve_crate` under either spelling hits the shared TTL entry.
-        let hit = cache
-            .resolve_crate::<CacheError, _, _>(&dash, &VersionSpec::Latest, || async {
-                panic!("must hit TTL cache across spellings")
-            })
-            .await
-            .unwrap();
-        assert_eq!(hit, resolved);
-
-        // 3. Remove disk files immediately after loading so the exact lookup can succeed ONLY
-        // via the warm LRU entry across alternate spellings, then verify `evict` clears both.
-        cache
-            .get_or_load::<CacheError, _, _>(&dash, &v31, || async { Ok(MINIMAL.to_vec()) })
-            .await
-            .unwrap();
-        fs::remove_dir_all(dir.path().join("crates")).unwrap();
-        let exact_spec = VersionSpec::Exact(v31.as_semver().clone());
-        let lru_hit = cache
-            .find_cached_crate(&under, &exact_spec, CachedDocs::Any)
-            .await
-            .unwrap()
-            .expect("warm LRU hit across alternate spelling without disk files");
-        assert_eq!(lru_hit.name, dash);
-        assert_eq!(lru_hit.version, v31);
-
-        cache.evict(&under, None).await;
-        assert!(
-            cache
-                .find_cached_crate(&dash, &exact_spec, CachedDocs::Any)
-                .await
-                .unwrap()
-                .is_none(),
-            "evict under alternate spelling must clear LRU"
-        );
-        let after_evict = cache
-            .resolve_crate::<CacheError, _, _>(&dash, &VersionSpec::Latest, || async {
-                remote_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(ResolvedCrate {
-                    name: dash.clone(),
-                    version: v31.clone(),
-                })
-            })
-            .await
-            .unwrap();
-        assert_eq!(after_evict.name, dash);
-        assert_eq!(
-            remote_calls.load(Ordering::SeqCst),
-            2,
-            "evict under alternate spelling must clear versions TTL"
-        );
-    }
-
-    #[tokio::test]
-    async fn find_cached_crate_preserves_on_disk_casing_picks_newest_and_ignores_padded_dirs() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
-
-        // 1. Mixed-case on-disk directory `Inflector` returns true on-disk casing even when
-        // queried as `inflector` on case-insensitive filesystems (macOS APFS / Windows NTFS).
-        let inflector_path = dir.path().join("crates/Inflector/0.11.4/docs.json");
-        write_atomic(&inflector_path, MINIMAL).unwrap();
-        let lower: CrateName = "inflector".parse().unwrap();
-        let exact = VersionSpec::Exact("0.11.4".parse().unwrap());
-        assert_eq!(
-            cache
-                .find_cached_crate(&lower, &exact, CachedDocs::Any)
-                .await
-                .unwrap()
-                .unwrap()
-                .name
-                .as_str(),
-            "Inflector"
-        );
-        assert_eq!(
-            cache
-                .find_cached_crate(&lower, &VersionSpec::Latest, CachedDocs::Readable)
-                .await
-                .unwrap()
-                .unwrap()
-                .name
-                .as_str(),
-            "Inflector"
-        );
-
-        // 2. Non-exact lookup selects the newest/stable version across all matching dirs
-        // rather than getting stuck on an older or prerelease exact-spelling directory.
-        write_atomic(
-            &dir.path().join("crates/futures_util/0.3.30/docs.json"),
-            MINIMAL,
-        )
-        .unwrap();
-        write_atomic(
-            &dir.path().join("crates/futures-util/0.3.31/docs.json"),
-            MINIMAL,
-        )
-        .unwrap();
-        // Stray whitespace-padded dir name must be ignored, not aliased.
-        write_atomic(
-            &dir.path().join("crates/ padded-only /9.9.9/docs.json"),
-            MINIMAL,
-        )
-        .unwrap();
-        assert!(
-            matching_package_cache_dirs(dir.path(), &"padded-only".parse().unwrap()).is_empty()
-        );
-
-        let under: CrateName = "futures_util".parse().unwrap();
-        let picked = cache
-            .find_cached_crate(&under, &VersionSpec::Latest, CachedDocs::Readable)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(picked.name.as_str(), "futures-util");
-        assert_eq!(picked.version.to_string(), "0.3.31");
-
-        // Exact version on disk with alternate spelling hits cold cache.
-        let exact_31 = VersionSpec::Exact("0.3.31".parse().unwrap());
-        let cold_exact = cache
-            .find_cached_crate(&under, &exact_31, CachedDocs::Any)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(cold_exact.name.as_str(), "futures-util");
     }
 }

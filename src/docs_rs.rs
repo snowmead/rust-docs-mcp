@@ -14,11 +14,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
-/// Maximum number of sparse-index HTTP requests per lookup across `-`/`_` spellings.
-pub const MAX_INDEX_SPELLING_REQUESTS: usize = 8;
-/// Largest separator count for which all `2^k` `-`/`_` spellings fit in [`MAX_INDEX_SPELLING_REQUESTS`].
-const MAX_EXHAUSTIVE_SEPARATORS: usize = 3;
-const _: () = assert!((1usize << MAX_EXHAUSTIVE_SEPARATORS) == MAX_INDEX_SPELLING_REQUESTS);
+/// Maximum number of sparse-index HTTP requests per lookup (as given, all `-`, all `_`).
+pub const MAX_INDEX_SPELLING_REQUESTS: usize = 3;
 
 /// A crates.io package resolved to its canonical package name and concrete version.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,16 +26,10 @@ pub struct ResolvedCrate {
     pub version: CrateVersion,
 }
 
-/// Fetched crates.io sparse index body paired with its canonical package name.
+/// Fetched sparse index body paired with its canonical package name.
 pub(crate) struct ResolvedIndex {
     pub(crate) name: CrateName,
     pub(crate) body: String,
-}
-
-/// Resolved SHA-256 hex checksum paired with the canonical package name from the index.
-pub(crate) struct CrateChecksum {
-    pub(crate) name: CrateName,
-    pub(crate) cksum: String,
 }
 
 /// Errors produced while resolving crate versions or fetching rustdoc JSON.
@@ -164,11 +155,7 @@ impl DocsRsClient {
         &self.client
     }
 
-    /// Resolves a crate name and [`VersionSpec`] into a canonical [`ResolvedCrate`].
-    ///
-    /// If the crates.io sparse index returns 404 for `name`, probes alternative `-`/`_`
-    /// spellings up to [`MAX_INDEX_SPELLING_REQUESTS`] requests and returns the canonical
-    /// package name recorded in the sparse index.
+    /// Resolves `(name, spec)` into a canonical [`ResolvedCrate`], probing all `-` and `_` on 404.
     ///
     /// # Errors
     ///
@@ -186,68 +173,23 @@ impl DocsRsClient {
         })
     }
 
-    /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SourceError`] if the sparse-index request fails or no version matches.
-    pub async fn resolve_version(
-        &self,
-        name: &CrateName,
-        spec: &VersionSpec,
-    ) -> Result<CrateVersion, SourceError> {
-        self.resolve_crate(name, spec).await.map(|r| r.version)
-    }
-
-    /// Fetches the canonical package name and SHA-256 hex checksum for `(name, version)`
-    /// from the crates.io sparse index.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SourceError`] if the sparse-index request fails or the version is missing.
-    pub(crate) async fn fetch_crate_checksum(
-        &self,
-        name: &CrateName,
-        version: &CrateVersion,
-    ) -> Result<CrateChecksum, SourceError> {
-        let index = self.fetch_sparse_index(name).await?;
-        let cksum = parse_checksum_from_index(&index.body, &index.name, version)?;
-        Ok(CrateChecksum {
-            name: index.name,
-            cksum,
-        })
-    }
-
-    /// Fetches the newline-delimited crates.io sparse index file for `name`, probing
-    /// alternative `-`/`_` spellings (up to [`MAX_INDEX_SPELLING_REQUESTS`]) on HTTP 404.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SourceError::CrateNotFound`] if no probed spelling exists, or another
-    /// [`SourceError`] if a request fails or the body exceeds the index byte cap.
+    /// Fetches the sparse index file for `name`, probing as given, all `-`, then all `_` on 404.
     pub(crate) async fn fetch_sparse_index(
         &self,
         name: &CrateName,
     ) -> Result<ResolvedIndex, SourceError> {
-        let candidates = name.index_spelling_candidates(MAX_INDEX_SPELLING_REQUESTS);
-        assert!(candidates.len() <= MAX_INDEX_SPELLING_REQUESTS);
-        for candidate in candidates {
+        for candidate in name.index_spelling_candidates() {
             let url = format!("{}/{}", self.endpoints.index, candidate.sparse_index_path());
-            match self
-                .get_bytes(url, MAX_INDEX_BYTES, |status| {
-                    (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
-                        crate_name: candidate.clone(),
-                    })
+            let on_status = |status| {
+                (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
+                    crate_name: candidate.clone(),
                 })
-                .await
-            {
+            };
+            match self.get_bytes(url, MAX_INDEX_BYTES, on_status).await {
                 Ok(bytes) => {
                     let body = String::from_utf8_lossy(&bytes).into_owned();
-                    let canonical = canonical_name_from_index(&body, &candidate);
-                    return Ok(ResolvedIndex {
-                        name: canonical,
-                        body,
-                    });
+                    let name = canonical_name_from_index(&body, &candidate);
+                    return Ok(ResolvedIndex { name, body });
                 }
                 Err(SourceError::CrateNotFound { crate_name: _ }) => {}
                 Err(err) => return Err(err),
@@ -393,22 +335,18 @@ pub(crate) fn resolve_from_index_lines(
 }
 
 /// Says where to look next for a crate name that the sparse index does not know.
-fn not_found_hint(name: &CrateName) -> String {
+fn not_found_hint(name: &CrateName) -> &'static str {
     let raw = name.as_str();
     if matches!(raw, "std" | "core" | "alloc" | "proc_macro" | "test") {
-        return "; the standard library is not on crates.io, and this server does not serve it"
-            .to_owned();
+        return "; the standard library is not on crates.io, and this server does not serve it";
     }
-    let seps = raw.bytes().filter(|&b| b == b'-' || b == b'_').count();
-    if seps == 0 {
-        String::new()
-    } else if seps <= MAX_EXHAUSTIVE_SEPARATORS {
-        "; checked `-` and `_` spellings".to_owned()
-    } else {
-        format!(
-            "; checked {MAX_INDEX_SPELLING_REQUESTS} `-`/`_` spellings; \
+    match raw.bytes().filter(|&b| b == b'-' || b == b'_').count() {
+        0 => "",
+        1 => "; checked `-` and `_` spellings",
+        _ => {
+            "; checked `-` and `_` spellings; \
              pass the exact package name from Cargo.toml if it mixes `-` and `_`"
-        )
+        }
     }
 }
 
@@ -430,11 +368,7 @@ mod tests {
             }
             .to_string()
         };
-        for (name, other) in [
-            ("tower_http", "tower-http"),
-            ("serde-json", "serde_json"),
-            ("a_b_c_d", "a-b-c-d"),
-        ] {
+        for (name, other) in [("tower_http", "tower-http"), ("serde-json", "serde_json")] {
             let msg = message(name);
             assert!(msg.contains(name) && msg.contains("not found"), "{msg}");
             assert!(
@@ -444,12 +378,10 @@ mod tests {
             assert!(!msg.contains(&format!("try `{other}`")), "{msg}");
             assert!(!msg.contains("Cargo.toml"), "{msg}");
         }
-        let capped = message("a_b_c_d_e");
+        let mixed_hint = message("ra_ap_rustc_lexer");
         assert!(
-            capped.contains("a_b_c_d_e")
-                && capped.contains(&format!("checked {MAX_INDEX_SPELLING_REQUESTS}"))
-                && capped.contains("Cargo.toml"),
-            "{capped}"
+            mixed_hint.contains("ra_ap_rustc_lexer") && mixed_hint.contains("Cargo.toml"),
+            "{mixed_hint}"
         );
         let std_msg = message("std");
         assert!(std_msg.contains("standard library"), "{std_msg}");

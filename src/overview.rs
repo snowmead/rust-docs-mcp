@@ -3,12 +3,12 @@
 
 use crate::cache::{self, CacheSlot, DocsCache};
 use crate::cache_tools::SourceParam;
-use crate::docs_rs::DocsRsClient;
+use crate::docs_rs::{DocsRsClient, ResolvedCrate};
 use crate::domain::{CrateName, CrateVersion, ItemPath};
 use crate::mcp;
 use crate::query;
 use crate::rustdoc::{Crate, Item, ItemId, ItemKind};
-use crate::sources::{self, CrateMetadata as SourceCrateMeta, SourceLoadError, SourceOrigin};
+use crate::sources::{self, CrateMetadata as SourceCrateMeta, SourceLoadError};
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -257,21 +257,16 @@ enum LocalMetadataState {
     Unavailable,
 }
 
-/// Role of the cache slot whose `metadata.json` is being loaded.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MetadataSlot {
-    /// Crates.io registry slot (`crates/<name>/<version>/`).
-    Registry,
-    /// Slot root for a local Path or Git single-package / targeted-member build.
-    LocalRoot,
-    /// Workspace member subdirectory (`members/<member>/`) under a Path or Git slot.
-    LocalMember,
-}
-
 /// `metadata.json` read or built from a local manifest, or why it is missing.
 enum DiskMetadata {
     Ready(CrateMetadata),
     Missing { local_state: LocalMetadataState },
+}
+
+struct DiskProbe {
+    cached: Option<CrateMetadata>,
+    recorded_name: Option<String>,
+    manifest: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -283,8 +278,6 @@ struct CrateMetadata {
     local_metadata: LocalMetadataState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     package_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    workspace_members: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -332,7 +325,6 @@ struct CargoPackage {
     id: String,
     name: String,
     version: String,
-    manifest_path: PathBuf,
     dependencies: Vec<RawDep>,
     features: BTreeMap<String, Vec<String>>,
 }
@@ -554,40 +546,14 @@ async fn load_metadata(
         .map_err(err)?;
     let name = member.as_ref().unwrap_or(&target.name);
     let version = &target.version;
-    let slot_kind = match (&target.slot, target.member.as_deref()) {
-        (
-            CacheSlot::Registry {
-                name: _,
-                version: _,
-            },
-            _,
-        ) => MetadataSlot::Registry,
-        (
-            CacheSlot::Git {
-                url_hash: _,
-                commit: _,
-            }
-            | CacheSlot::Path { path_hash: _ },
-            Some(_),
-        ) => MetadataSlot::LocalMember,
-        (
-            CacheSlot::Git {
-                url_hash: _,
-                commit: _,
-            }
-            | CacheSlot::Path { path_hash: _ },
-            None,
-        ) => MetadataSlot::LocalRoot,
-    };
     let slot_dir = cache.slot_dir(&target.slot);
     let meta_path = metadata_path(cache, &target.slot, target.member.as_deref());
     let local_state =
-        match load_disk_metadata(&slot_dir, &meta_path, name, version, slot_kind, want_tree).await?
-        {
+        match load_disk_metadata(&slot_dir, &meta_path, target, name, want_tree).await? {
             DiskMetadata::Ready(meta) => return Ok(meta),
             DiskMetadata::Missing { local_state } => local_state,
         };
-    if slot_kind != MetadataSlot::Registry {
+    if !target.slot.is_registry() {
         return Err(format!(
             "local source metadata unavailable for `{name}` {version}"
         ));
@@ -614,11 +580,8 @@ async fn fetch_source_for_tree(
     let dir = cache.slot_dir(slot);
     let meta_path = metadata_path(cache, slot, None);
     let pending = tokio::task::spawn_blocking(move || {
-        if !local_tree_pending(sources::read_json::<CrateMetadata>(&meta_path).as_ref()) {
-            return false;
-        }
-        let source_meta = sources::read_json::<SourceCrateMeta>(&dir.join("source.json"));
-        local_manifest_in(&dir, source_meta.as_ref(), None).is_none()
+        local_tree_pending(sources::read_json::<CrateMetadata>(&meta_path).as_ref())
+            && local_manifest_in(&dir, None).is_none()
     })
     .await
     .map_err(err)?;
@@ -646,28 +609,19 @@ async fn write_disk_metadata(path: &Path, meta: &CrateMetadata) -> Result<(), St
         .map_err(err)
 }
 
-fn local_manifest_in(
-    dir: &Path,
-    source_meta: Option<&SourceCrateMeta>,
-    registry_fallback: Option<(&CrateName, &CrateVersion)>,
-) -> Option<PathBuf> {
-    source_meta
-        .and_then(|m| m.source_path.as_ref())
-        .map(|p| {
-            if p.is_file() {
-                p.clone()
-            } else {
-                p.join("Cargo.toml")
-            }
-        })
+fn local_manifest_in(dir: &Path, registry_fallback: Option<&ResolvedCrate>) -> Option<PathBuf> {
+    sources::read_json::<SourceCrateMeta>(&dir.join("source.json"))
+        .and_then(|m| m.source_path)
+        .map(|p| if p.is_file() { p } else { p.join("Cargo.toml") })
         .filter(|p| p.is_file())
         .or_else(|| {
             let fallback = dir.join("source").join("Cargo.toml");
             fallback.is_file().then_some(fallback)
         })
         .or_else(|| {
-            let (name, version) = registry_fallback?;
-            let path = sources::find_cargo_registry_source(name, version)?.join("Cargo.toml");
+            let reg = registry_fallback?;
+            let path =
+                sources::find_cargo_registry_source(&reg.name, &reg.version)?.join("Cargo.toml");
             path.is_file().then_some(path)
         })
 }
@@ -676,73 +630,49 @@ fn local_manifest_in(
 async fn load_disk_metadata(
     slot_dir: &Path,
     meta_path: &Path,
+    target: &mcp::CrateTarget,
     name: &CrateName,
-    version: &CrateVersion,
-    slot_kind: MetadataSlot,
     want_tree: bool,
 ) -> Result<DiskMetadata, String> {
-    let (dir, path) = (slot_dir.to_path_buf(), meta_path.to_path_buf());
-    let registry = (slot_kind == MetadataSlot::Registry).then(|| (name.clone(), version.clone()));
-    let (cached, source_meta, manifest) = tokio::task::spawn_blocking(
-        move || -> (Option<CrateMetadata>, Option<SourceCrateMeta>, Option<PathBuf>) {
-            let cached = sources::read_json::<CrateMetadata>(&path);
-            let source_meta = sources::read_json::<SourceCrateMeta>(&dir.join("source.json"));
-            // Probe `$CARGO_HOME` only for a requested tree that no local run has settled.
-            let probe = if want_tree && local_tree_pending(cached.as_ref()) {
-                registry.as_ref().map(|(n, v)| (n, v))
-            } else {
-                None
-            };
-            let manifest = local_manifest_in(&dir, source_meta.as_ref(), probe);
-            (cached, source_meta, manifest)
-        },
-    )
+    let is_registry = target.slot.is_registry();
+    let is_local_root = !is_registry && target.member.is_none();
+    let dir = slot_dir.to_path_buf();
+    let path = meta_path.to_path_buf();
+    let reg = is_registry.then(|| ResolvedCrate {
+        name: name.clone(),
+        version: target.version.clone(),
+    });
+    let probe = tokio::task::spawn_blocking(move || {
+        let cached = sources::read_json::<CrateMetadata>(&path);
+        let reg_probe = reg
+            .as_ref()
+            .filter(|_| want_tree && local_tree_pending(cached.as_ref()));
+        let manifest = local_manifest_in(&dir, reg_probe);
+        let recorded_name = is_local_root
+            .then(|| {
+                sources::read_json::<SourceCrateMeta>(&dir.join("source.json"))
+                    .and_then(|m| m.recorded_package_name().map(str::to_owned))
+            })
+            .flatten();
+        DiskProbe {
+            cached,
+            recorded_name,
+            manifest,
+        }
+    })
     .await
     .map_err(err)?;
 
-    let (recorded_name, local_origin_dir, needs_sibling_verify) = match slot_kind {
-        MetadataSlot::LocalRoot => {
-            let recorded = source_meta
+    let needs_refresh = local_tree_pending(probe.cached.as_ref())
+        || (!is_registry
+            && probe
+                .cached
                 .as_ref()
-                .and_then(SourceCrateMeta::recorded_package_name);
-            let origin_dir = source_meta.as_ref().and_then(|m| match &m.origin {
-                SourceOrigin::LocalPath { path } => Some(path.as_path()),
-                SourceOrigin::DocsRs
-                | SourceOrigin::CargoRegistry { path: _ }
-                | SourceOrigin::CrateArchive
-                | SourceOrigin::Git {
-                    url: _,
-                    reference: _,
-                    commit: _,
-                    full_commit: _,
-                } => None,
-            });
-            if let Some(meta) = cached.as_ref()
-                && let Some(pkg) = meta.package_name.as_deref()
-                && let Some(msg) =
-                    sources::sibling_mismatch_error(pkg, name, &meta.workspace_members)
-            {
-                return Err(msg);
-            }
-            // Legacy 1.0.0 `metadata.json` files lack `package_name`; refresh once when a
-            // different caller name reads a slot whose `source.json` also lacks `workspace_members`.
-            let source_has_members = source_meta
-                .as_ref()
-                .is_some_and(|m| !m.workspace_members.is_empty());
-            let verify = !source_has_members
-                && cached.as_ref().is_some_and(|c| c.package_name.is_none())
-                && recorded
-                    .and_then(|r| r.parse::<CrateName>().ok())
-                    .is_none_or(|rec| !rec.same_package(name));
-            (recorded, origin_dir, verify)
-        }
-        MetadataSlot::Registry | MetadataSlot::LocalMember => (None, None, false),
-    };
-
-    let manifest = match manifest {
-        Some(manifest) if local_tree_pending(cached.as_ref()) || needs_sibling_verify => manifest,
+                .is_some_and(|c| c.package_name.is_none()));
+    let manifest = match probe.manifest {
+        Some(manifest) if needs_refresh => manifest,
         Some(_) | None => {
-            return Ok(cached.map_or(
+            return Ok(probe.cached.map_or(
                 DiskMetadata::Missing {
                     local_state: LocalMetadataState::NotTried,
                 },
@@ -750,15 +680,20 @@ async fn load_disk_metadata(
             ));
         }
     };
-    match run_cargo_metadata(manifest, recorded_name, local_origin_dir, name, version).await {
+    match run_cargo_metadata(
+        manifest,
+        probe.recorded_name.as_deref(),
+        name,
+        &target.version,
+    )
+    .await
+    {
         Ok(meta) => {
             write_disk_metadata(meta_path, &meta).await?;
             Ok(DiskMetadata::Ready(meta))
         }
-        Err(e) if slot_kind != MetadataSlot::Registry => Err(e),
-        // Registry dependencies may not resolve offline. Record that, so later calls reuse the
-        // sparse-index metadata instead of rerunning `cargo metadata`.
-        Err(_) => match cached {
+        Err(e) if !is_registry => Err(e),
+        Err(_) => match probe.cached {
             Some(mut cached) => {
                 cached.local_metadata = LocalMetadataState::Unavailable;
                 write_disk_metadata(meta_path, &cached).await?;
@@ -771,15 +706,10 @@ async fn load_disk_metadata(
     }
 }
 
-fn canonicalize_or_self(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
 /// Runs offline `cargo metadata` for `manifest` and extracts the crate's metadata.
 async fn run_cargo_metadata(
     manifest: PathBuf,
     recorded_name: Option<&str>,
-    local_origin_dir: Option<&Path>,
     name: &CrateName,
     version: &CrateVersion,
 ) -> Result<CrateMetadata, String> {
@@ -790,17 +720,9 @@ async fn run_cargo_metadata(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let has_lockfile = manifest_dir.join("Cargo.lock").is_file();
-    let origin_rel = local_origin_dir.and_then(|origin| {
-        let canon_manifest = canonicalize_or_self(&manifest_dir);
-        let canon_origin = canonicalize_or_self(origin);
-        let rel = canon_origin
-            .strip_prefix(&canon_manifest)
-            .ok()?
-            .to_path_buf();
-        Some((canon_origin, rel))
-    });
-    let (_tmp_copy, run_manifest) = if has_lockfile {
-        (None, manifest)
+    let mut tmp_copy = None;
+    let run_manifest = if has_lockfile {
+        manifest
     } else {
         let copy_src = manifest_dir.clone();
         let tmp = tokio::task::spawn_blocking(move || -> Result<tempfile::TempDir, String> {
@@ -811,20 +733,9 @@ async fn run_cargo_metadata(
         .await
         .map_err(err)??;
         let path = tmp.path().join("Cargo.toml");
-        (Some(tmp), path)
+        tmp_copy = Some(tmp);
+        path
     };
-    let expected_pkg_dir = origin_rel.map(|(canon_origin, rel)| {
-        if has_lockfile {
-            canon_origin
-        } else {
-            let run_root = canonicalize_or_self(run_manifest.parent().unwrap_or(Path::new(".")));
-            if rel.as_os_str().is_empty() {
-                run_root
-            } else {
-                run_root.join(rel)
-            }
-        }
-    });
 
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1", "--offline"]);
@@ -838,6 +749,7 @@ async fn run_cargo_metadata(
     let out = sources::run_cmd(cmd, Duration::from_secs(60), "cargo metadata")
         .await
         .map_err(err)?;
+    drop(tmp_copy);
     if !out.status.success() {
         return Err(format!(
             "`cargo metadata` failed (exit {:?}): {}",
@@ -845,13 +757,7 @@ async fn run_cargo_metadata(
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    extract_cargo_metadata(
-        &out.stdout,
-        recorded_name,
-        expected_pkg_dir.as_deref(),
-        name,
-        version,
-    )
+    extract_cargo_metadata(&out.stdout, recorded_name, name, version)
 }
 
 fn parse_sparse_index_metadata(
@@ -875,14 +781,12 @@ fn parse_sparse_index_metadata(
         tree: None,
         local_metadata: LocalMetadataState::NotTried,
         package_name: None,
-        workspace_members: Vec::new(),
     })
 }
 
 fn extract_cargo_metadata(
     json_bytes: &[u8],
     recorded_name: Option<&str>,
-    expected_pkg_dir: Option<&Path>,
     crate_name: &CrateName,
     version: &CrateVersion,
 ) -> Result<CrateMetadata, String> {
@@ -890,51 +794,20 @@ fn extract_cargo_metadata(
     let ver = version.to_string();
     let ws: HashSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
     // Only workspace packages, so a dependency's name cannot fill the cache entry.
-    let ws_packages: Vec<&CargoPackage> = meta
-        .packages
-        .iter()
-        .filter(|p| ws.contains(p.id.as_str()))
-        .collect();
-    let mut ws_pkg_names: Vec<String> = ws_packages.iter().map(|p| p.name.clone()).collect();
-    ws_pkg_names.sort();
-    ws_pkg_names.dedup();
     let pick = |target: &str| {
-        let exact = ws_packages
+        let want: CrateName = target.parse().ok()?;
+        meta.packages
             .iter()
-            .copied()
-            .filter(|p| p.name == target)
-            .max_by_key(|p| p.version == ver);
-        if exact.is_some() {
-            return exact;
-        }
-        let target_parsed: CrateName = target.parse().ok()?;
-        ws_packages
-            .iter()
-            .copied()
             .filter(|p| {
-                p.name
-                    .parse::<CrateName>()
-                    .is_ok_and(|parsed| parsed.same_package(&target_parsed))
+                ws.contains(p.id.as_str())
+                    && p.name
+                        .parse::<CrateName>()
+                        .is_ok_and(|c| c.same_package(&want))
             })
             .max_by_key(|p| p.version == ver)
     };
-    // The name recorded in `source.json` wins when it names a workspace package; for a legacy
-    // `LocalPath` slot with a non-workspace alias, fall back lazily to the manifest at
-    // `origin.path`; otherwise the caller's name is used.
-    let recorded_pkg = recorded_name.and_then(pick).or_else(|| {
-        let dir = expected_pkg_dir?;
-        ws_packages.iter().copied().find(|p| {
-            p.manifest_path
-                .parent()
-                .is_some_and(|parent| canonicalize_or_self(parent) == dir)
-        })
-    });
-    if let Some(rec) = recorded_pkg
-        && let Some(msg) = sources::sibling_mismatch_error(&rec.name, crate_name, &ws_pkg_names)
-    {
-        return Err(msg);
-    }
-    let selected = recorded_pkg
+    let selected = recorded_name
+        .and_then(pick)
         .or_else(|| pick(crate_name.as_str()))
         .ok_or_else(|| {
             format!("package `{crate_name}` is not a workspace member in `cargo metadata`")
@@ -974,7 +847,6 @@ fn extract_cargo_metadata(
         tree,
         local_metadata: LocalMetadataState::NotTried,
         package_name: Some(selected.name.clone()),
-        workspace_members: ws_pkg_names,
     })
 }
 
@@ -1184,11 +1056,11 @@ mod tests {
         }"#;
         let name: CrateName = "app".parse().unwrap();
         let ver = CrateVersion::new("0.1.0".parse().unwrap());
-        let meta = extract_cargo_metadata(json, None, None, &name, &ver).unwrap();
+        let meta = extract_cargo_metadata(json, None, &name, &ver).unwrap();
         // Legacy-cased registry slot name still matches `app` via same_package fallback.
         let cased: CrateName = "App".parse().unwrap();
         assert_eq!(
-            extract_cargo_metadata(json, None, None, &cased, &ver)
+            extract_cargo_metadata(json, None, &cased, &ver)
                 .unwrap()
                 .package_name
                 .as_deref(),
@@ -1196,7 +1068,7 @@ mod tests {
         );
         // A dependency is no workspace member, so its name cannot select it.
         let leaf: CrateName = "leaf".parse().unwrap();
-        assert!(extract_cargo_metadata(json, None, None, &leaf, &ver).is_err());
+        assert!(extract_cargo_metadata(json, None, &leaf, &ver).is_err());
 
         assert!(meta.deps.contains("- `a` `^0.1` -> `0.1.0`"));
         assert!(meta.deps.contains("- `dev-cycle` `^0.1` -> `0.1.0` [dev]"));

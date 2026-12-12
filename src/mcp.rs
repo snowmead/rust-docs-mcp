@@ -314,11 +314,11 @@ impl McpServer {
         &self.cache
     }
 
-    pub(crate) async fn resolve_version(
+    pub(crate) async fn resolve_crate(
         &self,
         crate_name: &CrateName,
         version: &VersionSpec,
-    ) -> Result<CrateVersion, ToolError> {
+    ) -> Result<ResolvedCrate, ToolError> {
         self.cache
             .resolve_crate(crate_name, version, || async {
                 self.source
@@ -327,7 +327,6 @@ impl McpServer {
                     .map_err(ToolError::from)
             })
             .await
-            .map(|resolved| resolved.version)
     }
 
     async fn resolve_and_render_items(

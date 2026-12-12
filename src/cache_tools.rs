@@ -1,6 +1,6 @@
 //! MCP cache tools: `cache_crate`, `remove_crate`, and `cache_status`.
 
-use crate::cache::{CacheError, CacheSlot, DocsCache, io_err, matching_package_cache_dirs};
+use crate::cache::{CacheError, CacheSlot, DocsCache, find_package_cache_dir, io_err};
 use crate::docs_rs::DocsRsClient;
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::sources::{
@@ -299,62 +299,78 @@ pub async fn remove_crate(
         .transpose()?;
     let root = cache.root().to_path_buf();
 
+    enum CrateRoot {
+        Symlink(PathBuf),
+        Dir(PathBuf),
+    }
+    struct SlotRemoval {
+        slot: CacheSlot,
+        target: PathBuf,
+    }
+    struct RemovePlan {
+        slots: Vec<SlotRemoval>,
+        crate_root: Option<CrateRoot>,
+    }
+
     // Discover matching slots, then lock each slot with the same single-flight lock used by builds.
-    let (slots_to_remove, symlink_roots, dir_roots) = {
-        let (root_c, name_c, ver_c) = (root.clone(), name.clone(), version.clone());
+    let plan = {
+        let root_c = root.clone();
+        let name_c = name.clone();
+        let ver_c = version.clone();
         tokio::task::spawn_blocking(move || {
             let mut slots = Vec::new();
-            let mut symlink_roots = Vec::new();
-            let mut dir_roots = Vec::new();
-            // Discover entries solely from `fs::read_dir` so case-insensitive filesystems
-            // visit each physical entry once under its real on-disk name and slot lock.
-            for reg_name in matching_package_cache_dirs(&root_c, &name_c) {
-                let crate_root = root_c.join("crates").join(reg_name.as_str());
-                let symlink_root =
-                    fs::symlink_metadata(&crate_root).is_ok_and(|m| m.file_type().is_symlink());
-                if symlink_root {
-                    symlink_roots.push(crate_root);
-                    continue;
-                }
-                dir_roots.push(crate_root.clone());
-                if let Some(ver) = &ver_c {
-                    let target = crate_root.join(ver.to_string());
-                    if fs::symlink_metadata(&target).is_ok() {
-                        slots.push((CacheSlot::registry(reg_name.clone(), ver.clone()), target));
-                    }
-                } else if let Ok(rd) = fs::read_dir(&crate_root) {
-                    for e in rd.flatten() {
-                        if let Ok(raw) = e.file_name().into_string()
-                            && let Ok(v) = Version::parse(&raw)
-                        {
-                            slots.push((
-                                CacheSlot::registry(reg_name.clone(), CrateVersion::new(v)),
-                                e.path(),
-                            ));
+            let mut crate_root = None;
+            if let Some(reg_name) = find_package_cache_dir(&root_c, &name_c) {
+                let dir = root_c.join("crates").join(reg_name.as_str());
+                if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                    crate_root = Some(CrateRoot::Symlink(dir));
+                } else {
+                    if let Some(ver) = &ver_c {
+                        let target = dir.join(ver.to_string());
+                        if fs::symlink_metadata(&target).is_ok() {
+                            slots.push(SlotRemoval {
+                                slot: CacheSlot::registry(reg_name, ver.clone()),
+                                target,
+                            });
+                        }
+                    } else if let Ok(rd) = fs::read_dir(&dir) {
+                        for e in rd.flatten() {
+                            if let Ok(raw) = e.file_name().into_string()
+                                && let Ok(v) = Version::parse(&raw)
+                            {
+                                let slot =
+                                    CacheSlot::registry(reg_name.clone(), CrateVersion::new(v));
+                                slots.push(SlotRemoval {
+                                    slot,
+                                    target: e.path(),
+                                });
+                            }
                         }
                     }
+                    crate_root = Some(CrateRoot::Dir(dir));
                 }
             }
             let ver_filter = ver_c.as_ref().map(ToString::to_string);
             for (url_hash, url_dir) in surface::sorted_subdirs(&root_c.join("git")) {
-                for (commit, slot_dir) in surface::sorted_subdirs(&url_dir) {
-                    if slot_matches(&slot_dir, &name_c, ver_filter.as_deref()) {
-                        slots.push((
-                            CacheSlot::Git {
-                                url_hash: url_hash.clone(),
-                                commit,
-                            },
-                            slot_dir,
-                        ));
+                for (commit, target) in surface::sorted_subdirs(&url_dir) {
+                    if slot_matches(&target, &name_c, ver_filter.as_deref()) {
+                        let slot = CacheSlot::Git {
+                            url_hash: url_hash.clone(),
+                            commit,
+                        };
+                        slots.push(SlotRemoval { slot, target });
                     }
                 }
             }
-            for (path_hash, slot_dir) in surface::sorted_subdirs(&root_c.join("path")) {
-                if slot_matches(&slot_dir, &name_c, ver_filter.as_deref()) {
-                    slots.push((CacheSlot::Path { path_hash }, slot_dir));
+            for (path_hash, target) in surface::sorted_subdirs(&root_c.join("path")) {
+                if slot_matches(&target, &name_c, ver_filter.as_deref()) {
+                    slots.push(SlotRemoval {
+                        slot: CacheSlot::Path { path_hash },
+                        target,
+                    });
                 }
             }
-            (slots, symlink_roots, dir_roots)
+            RemovePlan { slots, crate_root }
         })
         .await
         .map_err(CacheError::from)?
@@ -363,20 +379,9 @@ pub async fn remove_crate(
     let mut freed_total = 0u64;
     let mut removed_any = false;
 
-    if version.is_none() {
-        for link_path in symlink_roots {
-            tokio::task::spawn_blocking(move || {
-                fs::remove_file(&link_path).map_err(io_err(&link_path))
-            })
-            .await
-            .map_err(CacheError::from)??;
-            removed_any = true;
-        }
-    }
-
-    for (slot, target) in &slots_to_remove {
-        let _lock = cache.lock_slot(slot).await?;
-        let target_c = target.clone();
+    for removal in &plan.slots {
+        let _lock = cache.lock_slot(&removal.slot).await?;
+        let target_c = removal.target.clone();
         let removed_bytes =
             tokio::task::spawn_blocking(move || -> Result<Option<u64>, SourceLoadError> {
                 let Ok(meta) = fs::symlink_metadata(&target_c) else {
@@ -400,22 +405,33 @@ pub async fn remove_crate(
         if let Some(b) = removed_bytes {
             removed_any = true;
             freed_total = freed_total.saturating_add(b);
-            cache.evict_slot(slot).await;
+            cache.evict_slot(&removal.slot).await;
         }
     }
 
-    // Remove empty crate directories if all versions were removed.
-    if version.is_none() {
-        let _ = tokio::task::spawn_blocking(move || {
-            for crate_root in dir_roots {
-                if fs::symlink_metadata(&crate_root).is_ok_and(|m| m.is_dir())
-                    && fs::read_dir(&crate_root).is_ok_and(|mut it| it.next().is_none())
-                {
-                    let _ = fs::remove_dir(&crate_root);
-                }
+    if version.is_none()
+        && let Some(crate_root) = plan.crate_root
+    {
+        match crate_root {
+            CrateRoot::Symlink(link_path) => {
+                tokio::task::spawn_blocking(move || {
+                    fs::remove_file(&link_path).map_err(io_err(&link_path))
+                })
+                .await
+                .map_err(CacheError::from)??;
+                removed_any = true;
             }
-        })
-        .await;
+            CrateRoot::Dir(dir) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+                        && fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none())
+                    {
+                        let _ = fs::remove_dir(&dir);
+                    }
+                })
+                .await;
+            }
+        }
     }
 
     let removed = removed_any.then_some(freed_total);
@@ -439,56 +455,20 @@ pub async fn cache_status(
     cache: &DocsCache,
     params: CacheStatusParams,
 ) -> Result<CacheStatus, SourceLoadError> {
-    let requested: Option<Vec<CrateName>> = params
+    let allowed: Option<HashSet<String>> = params
         .crates
-        .map(|list| list.into_iter().map(|s| s.parse::<CrateName>()).collect())
+        .map(|list| {
+            list.into_iter()
+                .map(|s| s.parse::<CrateName>().map(|n| n.normalized_key()))
+                .collect()
+        })
         .transpose()?;
     let root = cache.root().to_path_buf();
-    Ok(tokio::task::spawn_blocking(move || {
-        let allowed = requested.map(|names| expand_allowed_crate_names(&root, &names));
-        surface::scan_cache_sync(&root, allowed.as_ref())
-    })
-    .await
-    .map_err(CacheError::from)?)
-}
-
-/// Expands requested crate filters in a single pass across registry, Git, and Path slots so
-/// `-`/`_` and ASCII-case variants match every cached source kind without modifying `surface.rs`.
-fn expand_allowed_crate_names(root: &Path, requested: &[CrateName]) -> HashSet<String> {
-    let wanted_keys: HashSet<String> = requested.iter().map(CrateName::normalized_key).collect();
-    let mut allowed: HashSet<String> = requested.iter().map(|n| n.as_str().to_owned()).collect();
-    let mut record_if_matches = |raw: &str| {
-        if let Ok(parsed) = raw.parse::<CrateName>()
-            && parsed.as_str() == raw
-            && wanted_keys.contains(&parsed.normalized_key())
-        {
-            allowed.insert(raw.to_owned());
-        }
-    };
-    if let Ok(entries) = fs::read_dir(root.join("crates")) {
-        for entry in entries.flatten() {
-            if let Ok(raw) = entry.file_name().into_string() {
-                record_if_matches(&raw);
-            }
-        }
-    }
-    for (_, url_dir) in surface::sorted_subdirs(&root.join("git")) {
-        for (_, slot_dir) in surface::sorted_subdirs(&url_dir) {
-            if let Some(name) =
-                read_json::<CrateMetadata>(&slot_dir.join("source.json")).and_then(|m| m.crate_name)
-            {
-                record_if_matches(&name);
-            }
-        }
-    }
-    for (_, slot_dir) in surface::sorted_subdirs(&root.join("path")) {
-        if let Some(name) =
-            read_json::<CrateMetadata>(&slot_dir.join("source.json")).and_then(|m| m.crate_name)
-        {
-            record_if_matches(&name);
-        }
-    }
-    allowed
+    Ok(
+        tokio::task::spawn_blocking(move || surface::scan_cache_sync(&root, allowed.as_ref()))
+            .await
+            .map_err(CacheError::from)?,
+    )
 }
 
 fn slot_matches(slot_dir: &Path, name: &CrateName, version: Option<&str>) -> bool {
@@ -589,7 +569,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_status_and_remove_crate_handle_git_aliases_mixed_case_and_padded_dirs() {
+    async fn cache_status_and_remove_crate_handle_git_aliases_and_symlinks() {
         use crate::cache::{DEFAULT_LRU_CAPACITY, write_atomic};
         use crate::sources::SourceOrigin;
 
@@ -598,13 +578,13 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
 
-        // 1. Git slot matches alternate `-`/`_` spelling in `cache_status` and `remove_crate`.
         let git_slot = CacheSlot::git("https://example.com/git-demo.git", "deadbeef1234".into());
         let git_dir = cache.slot_dir(&git_slot);
         write_atomic(&git_dir.join("docs.json"), MINIMAL).unwrap();
         let git_meta = CrateMetadata {
             crate_name: Some("git-demo".into()),
             package_name: Some("git-demo".into()),
+            lib_name: None,
             version: Some("0.1.0+git.deadbeef1234".into()),
             origin: SourceOrigin::Git {
                 url: "https://example.com/git-demo.git".into(),
@@ -613,7 +593,6 @@ mod tests {
                 full_commit: None,
             },
             source_path: None,
-            workspace_members: Vec::new(),
         };
         write_atomic(
             &git_dir.join("source.json"),
@@ -645,51 +624,13 @@ mod tests {
         assert!(removed_git.starts_with("Removed "), "got: {removed_git}");
         assert!(!git_dir.exists());
 
-        // 2. Whitespace-padded registry directory is excluded from filtered `cache_status`.
-        write_atomic(
-            &dir.path().join("crates/ foo-bar /0.1.0/docs.json"),
-            MINIMAL,
-        )
-        .unwrap();
-        let padded = cache_status(
-            &cache,
-            CacheStatusParams {
-                crates: Some(vec!["foo_bar".into()]),
-            },
-        )
-        .await
-        .unwrap();
-        assert!(padded.crates.is_empty(), "got: {:?}", padded.crates);
-        assert!(padded.entries.is_empty(), "got: {:?}", padded.entries);
-
-        // 3. Mixed-case registry directory and symlink root are removed once under their real
-        // on-disk names without double-unlink errors on case-insensitive filesystems.
-        write_atomic(
-            &dir.path().join("crates/Mixed_Case/0.1.0/docs.json"),
-            MINIMAL,
-        )
-        .unwrap();
-        let removed_mixed = remove_crate(
-            &cache,
-            RemoveCrateParams {
-                crate_name: "mixed_case".into(),
-                version: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            removed_mixed.starts_with("Removed "),
-            "got: {removed_mixed}"
-        );
-        assert!(!dir.path().join("crates/Mixed_Case").exists());
-
         #[cfg(unix)]
         {
             let target = tempfile::TempDir::new().unwrap();
             let marker = target.path().join("keep.txt");
             fs::write(&marker, "untouched").unwrap();
-            let link = dir.path().join("crates/Linked_Crate");
+            fs::create_dir_all(dir.path().join("crates")).unwrap();
+            let link = dir.path().join("crates/linked-crate");
             std::os::unix::fs::symlink(target.path(), &link).unwrap();
             let removed_link = remove_crate(
                 &cache,

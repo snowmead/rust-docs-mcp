@@ -1157,21 +1157,28 @@ async fn targeted_workspace_member_slot_rejects_sibling_and_allows_lib_name_or_o
     }"#;
     write_atomic(&cache.slot_variant_json_path(&x_slot, None, None), x_docs).unwrap();
 
-    // Seed a 1.0.0-style `source.json` (no `workspace_members` field) for the targeted member `ws-x`.
-    let write_source_meta = |crate_name: &str| {
-        let meta = json!({
-            "crate_name": crate_name,
-            "version": "0.1.0",
-            "origin": { "kind": "local_path", "path": x_dir },
-            "source_path": ws_root,
-        });
-        write_atomic(
-            &cache.slot_dir(&x_slot).join("source.json"),
-            meta.to_string().as_bytes(),
-        )
-        .unwrap();
-    };
-    write_source_meta("ws-x");
+    // Seed `source.json` recording package `ws-x` and its custom lib target `custom_x_lib`.
+    let write_source_meta =
+        |crate_name: &str, package_name: Option<&str>, lib_name: Option<&str>| {
+            let mut meta = json!({
+                "crate_name": crate_name,
+                "version": "0.1.0",
+                "origin": { "kind": "local_path", "path": x_dir },
+                "source_path": ws_root,
+            });
+            if let Some(pkg) = package_name {
+                meta["package_name"] = json!(pkg);
+            }
+            if let Some(lib) = lib_name {
+                meta["lib_name"] = json!(lib);
+            }
+            write_atomic(
+                &cache.slot_dir(&x_slot).join("source.json"),
+                meta.to_string().as_bytes(),
+            )
+            .unwrap();
+        };
+    write_source_meta("ws-x", Some("ws-x"), Some("custom_x_lib"));
 
     let source = DocsRsClient::new().unwrap();
     let call = |crate_name: &str| {
@@ -1196,18 +1203,19 @@ async fn targeted_workspace_member_slot_rejects_sibling_and_allows_lib_name_or_o
         )
     };
 
-    // 1. Reading with sibling's name (`ws-y` or `ws_y`) must fail and must NOT write metadata.json.
-    for sibling in ["ws-y", "ws_y"] {
-        let err = call(sibling)
+    // 1. Reading with sibling (`ws-y`, `ws_y`) OR unrelated (`anything_else`) names must fail
+    // and must NOT write metadata.json.
+    for other in ["ws-y", "ws_y", "anything_else"] {
+        let err = call(other)
             .await
-            .expect_err("reading sibling from ws-x slot must error");
+            .expect_err("reading non-matching crate from ws-x slot must error");
         assert!(
-            err.contains("ws-x") && err.contains(sibling),
+            err.contains("ws-x") && err.contains(other),
             "expected clear mismatch error, got: {err}"
         );
         assert!(
             !cache.slot_dir(&x_slot).join("metadata.json").exists(),
-            "rejected sibling read must not store metadata.json"
+            "rejected read must not store metadata.json"
         );
     }
 
@@ -1262,57 +1270,65 @@ async fn targeted_workspace_member_slot_rejects_sibling_and_allows_lib_name_or_o
     assert!(by_pkg.structure.as_deref().unwrap().contains("FromX"));
     assert_eq!(by_pkg.features.as_deref(), Some("- `feat_x`"));
 
-    // 4. Legacy 1.0.0 `metadata.json` (with `tree` set and no `package_name`/`workspace_members`)
-    // triggers a one-time refresh that rejects sibling `ws-y` and upgrades `metadata.json`
-    // for `custom_x_lib` with `package_name` and `workspace_members`.
+    // 4. A 1.0.0 slot poisoned with `ws-y`'s features in `metadata.json` (lacking `package_name`
+    // in both `source.json` and `metadata.json`) heals when reading `ws-x`, rejects `ws-y` and
+    // `anything_else`, and persists `package_name: "ws-x"` so later reads stay cached.
+    write_source_meta("ws-x", None, None);
     write_atomic(
         &cache.slot_dir(&x_slot).join("metadata.json"),
-        br#"{"features":"- `stale_legacy`","deps":"*(none)*","tree":"ws-x 0.1.0"}"#,
+        br#"{"features":"- `feat_y`","deps":"*(none)*","tree":"ws-y 0.1.0"}"#,
     )
     .unwrap();
-    let err_legacy_meta = call("ws-y")
+    for other in ["ws-y", "anything_else"] {
+        let err_legacy = call(other)
+            .await
+            .expect_err("non-matching read against poisoned 1.0.0 slot must error");
+        assert!(
+            err_legacy.contains("ws-x") && err_legacy.contains(other),
+            "got: {err_legacy}"
+        );
+    }
+    let (_, healed) = call("ws-x")
         .await
-        .expect_err("sibling read against legacy metadata.json must still error");
-    assert!(
-        err_legacy_meta.contains("ws-x") && err_legacy_meta.contains("ws-y"),
-        "got: {err_legacy_meta}"
-    );
-    let (_, upgraded) = call("custom_x_lib")
-        .await
-        .expect("lib-name read upgrades legacy metadata.json");
-    assert_eq!(upgraded.features.as_deref(), Some("- `feat_x`"));
-    let upgraded_disk: Value =
+        .expect("reading ws-x must heal poisoned 1.0.0 metadata.json");
+    assert_eq!(healed.features.as_deref(), Some("- `feat_x`"));
+    let healed_disk: Value =
         serde_json::from_slice(&fs::read(cache.slot_dir(&x_slot).join("metadata.json")).unwrap())
             .unwrap();
-    assert_eq!(upgraded_disk["package_name"], "ws-x");
-    assert_eq!(upgraded_disk["workspace_members"], json!(["ws-x", "ws-y"]));
+    assert_eq!(healed_disk["package_name"], "ws-x");
 
-    // 5. When `source.json` records a non-workspace alias (`custom-alias`), the manifest at
-    // `origin.path` still identifies `ws-x`: `ws-x` succeeds while sibling `ws-y` is rejected
-    // (both before and after `metadata.json` is cached).
+    // 5. When `source.json` records a `crate` override (`custom-alias`) alongside `package_name`
+    // and `lib_name`, `custom-alias`, `ws-x`, and `custom_x_lib` all serve `ws-x`'s features
+    // while `ws-y` and `anything_else` are rejected (even after corrupting Cargo.toml).
     let _ = fs::remove_file(cache.slot_dir(&x_slot).join("metadata.json"));
-    write_source_meta("custom-alias");
-    let err_alias_sibling = call("ws-y")
+    write_source_meta("custom-alias", Some("ws-x"), Some("custom_x_lib"));
+    for other in ["ws-y", "anything_else"] {
+        let err_alias = call(other)
+            .await
+            .expect_err("non-matching read on custom-alias slot must error");
+        assert!(
+            err_alias.contains("ws-x") && err_alias.contains(other),
+            "got: {err_alias}"
+        );
+    }
+    let (_, by_override) = call("custom-alias")
         .await
-        .expect_err("sibling read on legacy custom-alias LocalPath slot must error");
-    assert!(
-        err_alias_sibling.contains("ws-x") && err_alias_sibling.contains("ws-y"),
-        "got: {err_alias_sibling}"
-    );
-    let (_, by_override) = call("ws-x")
-        .await
-        .expect("package name works when source.json crate_name is a non-workspace alias");
+        .expect("crate override alias works and uses recorded package_name");
     assert_eq!(by_override.features.as_deref(), Some("- `feat_x`"));
-    // Even after overwriting the workspace manifest with invalid TOML so `cargo metadata` would
-    // fail if re-run, cached `metadata.json` still blocks sibling `ws-y` and serves `custom_x_lib`.
+    // Corrupt workspace Cargo.toml: cached `metadata.json` still serves `ws-x` and `custom_x_lib`
+    // without re-running `cargo metadata`, and `source.json` still rejects `ws-y`.
     fs::write(ws_root.join("Cargo.toml"), "invalid = [").unwrap();
     let err_cached_only = call("ws-y")
         .await
-        .expect_err("cached metadata.json must block sibling without re-running cargo metadata");
+        .expect_err("cached slot must still block sibling without re-running cargo metadata");
     assert!(
         err_cached_only.contains("ws-x") && err_cached_only.contains("ws-y"),
         "got: {err_cached_only}"
     );
+    let (_, cached_pkg) = call("ws-x")
+        .await
+        .expect("cached metadata.json serves ws-x without re-running cargo metadata");
+    assert_eq!(cached_pkg.features.as_deref(), Some("- `feat_x`"));
     let (_, cached_lib) = call("custom_x_lib")
         .await
         .expect("cached metadata.json serves lib name without re-running cargo metadata");
@@ -1344,6 +1360,8 @@ async fn single_package_local_crate_custom_lib_name_converges_in_one_metadata_ru
         &cache.slot_dir(&single_slot).join("source.json"),
         json!({
             "crate_name": "solo-pkg",
+            "package_name": "solo-pkg",
+            "lib_name": "solo_lib",
             "version": "0.1.0",
             "origin": { "kind": "local_path", "path": single_root },
             "source_path": single_root,
@@ -1420,7 +1438,6 @@ async fn git_slot_with_crate_override_uses_recorded_package_name() {
                 "commit": "deadbeef1234"
             },
             "source_path": slot_dir.join("source"),
-            "workspace_members": ["solo-pkg"]
         })
         .to_string()
         .as_bytes(),

@@ -1334,14 +1334,14 @@ async fn namespaces_isolate_registry_git_and_path_and_refresh_on_edit() {
 
     // Registry resolution MUST still return 1.0.28, never the git repo's 9.9.9!
     let resolved = cache
-        .resolve_version::<rust_docs_mcp::cache::CacheError, _, _>(
+        .resolve_crate::<rust_docs_mcp::cache::CacheError, _, _>(
             &semver_name,
             &VersionSpec::Latest,
             || async { panic!("must resolve from registry cache") },
         )
         .await
         .unwrap();
-    assert_eq!(resolved, semver_v28);
+    assert_eq!(resolved.version, semver_v28);
     assert!(cache_dir.path().join("git").is_dir());
 
     // Path crates live under `path/<canonical-path-hash>/` and same-named folders never collide.
@@ -3096,18 +3096,25 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     assert_eq!(bogus.name.as_str(), "bogus-name");
     take_hits();
 
-    // 0b. Cold `McpServer::resolve_version` (reached via `rustdoc://.../source/...`) populates
-    // canonical TTL so a subsequent `cache_crate` on the same server skips sparse-index fetches
-    // and stores under canonical `crates/demo-util/`.
+    // 0b. `rustdoc://demo_util/latest/source/src/lib.rs` resolves canonically to `demo-util`,
+    // reads the cached source file, populates TTL, and alias completions find versions/paths.
     {
         use rmcp::model::{
-            ClientJsonRpcMessage, ClientRequest, ReadResourceRequest, ReadResourceRequestParams,
-            RequestId,
+            ClientJsonRpcMessage, ClientRequest, CompleteRequest, CompleteRequestParams,
+            ReadResourceRequest, ReadResourceRequestParams, RequestId, ServerJsonRpcMessage,
+            ServerResult,
         };
         use rmcp::service::serve_directly;
         use rmcp::transport::OneshotTransport;
 
         let res_dir = TempDir::new().unwrap();
+        write_atomic(
+            &res_dir
+                .path()
+                .join("crates/demo-util/0.3.31/source/src/lib.rs"),
+            b"pub struct Marker;\n",
+        )
+        .unwrap();
         let res_server = McpServer::new(
             DocsCache::new(res_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
             docs_rs.clone(),
@@ -3120,12 +3127,25 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
         );
         let (transport, mut rx) = OneshotTransport::new(msg);
         let running = serve_directly(res_server.clone(), transport, None);
-        let _ = rx.recv().await;
+        let reply = rx.recv().await.expect("expected resource response");
         let _ = running.waiting().await;
+        match reply {
+            ServerJsonRpcMessage::Response(resp) => match resp.result {
+                ServerResult::ReadResourceResult(res) => {
+                    let body = serde_json::to_string(&res).unwrap();
+                    assert!(
+                        body.contains("pub struct Marker;"),
+                        "alias source resource must return file text, got: {body}"
+                    );
+                }
+                other => panic!("unexpected resource result: {other:?}"),
+            },
+            other => panic!("unexpected resource reply: {other:?}"),
+        }
         take_hits();
 
         let cached_out = rust_docs_mcp::cli::call_tool(
-            res_server,
+            res_server.clone(),
             "cache_crate",
             r#"{"source":{"type":"registry","crate":"demo_util"}}"#,
         )
@@ -3143,6 +3163,32 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
             !post_hits.iter().any(|p| p.contains("/de/mo/")),
             "expected TTL hit without extra sparse-index fetches, got: {post_hits:?}"
         );
+
+        // Completions for `version` and `path` under alias `demo_util` find canonical `demo-util`.
+        for (arg_name, arg_val, expected) in [
+            ("version", "0.3", "0.3.31"),
+            ("path", "Mar", "demo_util::Marker"),
+        ] {
+            let req: CompleteRequestParams = serde_json::from_value(json!({
+                "ref": { "type": "ref/resource", "uri": "rustdoc://{crate}/{version}/item/{path}" },
+                "argument": { "name": arg_name, "value": arg_val },
+                "context": { "arguments": { "crate": "demo_util", "version": "latest" } }
+            }))
+            .unwrap();
+            let cmsg = ClientJsonRpcMessage::request(
+                ClientRequest::CompleteRequest(CompleteRequest::new(req)),
+                RequestId::Number(2),
+            );
+            let (ctransport, mut crx) = OneshotTransport::new(cmsg);
+            let crunning = serve_directly(res_server.clone(), ctransport, None);
+            let creply = crx.recv().await.expect("expected completion response");
+            let _ = crunning.waiting().await;
+            let body = serde_json::to_string(&creply).unwrap();
+            assert!(
+                body.contains(expected),
+                "completion for {arg_name} under alias demo_util must contain `{expected}`, got: {body}"
+            );
+        }
     }
     let cache_dir = TempDir::new().unwrap();
     let make_cache = || DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
@@ -3322,7 +3368,7 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     // Re-warm `shared_cache`'s version TTL from remaining `0.3.31`, then remove all versions
     // via `demo_util` and verify both LRU and TTL entries are evicted from `shared_cache`.
     let _ = shared_cache
-        .resolve_version::<CacheError, _, _>(&demo_dash, &VersionSpec::Latest, || async {
+        .resolve_crate::<CacheError, _, _>(&demo_dash, &VersionSpec::Latest, || async {
             panic!("0.3.31 disk hit expected")
         })
         .await
@@ -3347,7 +3393,7 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     );
     assert!(
         shared_cache
-            .resolve_version::<CacheError, _, _>(&demo_dash, &VersionSpec::Latest, || async {
+            .resolve_crate::<CacheError, _, _>(&demo_dash, &VersionSpec::Latest, || async {
                 Err(miss_err())
             })
             .await
@@ -3470,11 +3516,29 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
             .any(|p| p == "/demo_json/demo_json-0.1.0.crate")
     );
 
-    // 7. Mixed `-`/`_` package name (`foo-bar_baz`) resolves from all-underscore input.
-    let mixed = server
+    // 7. Mixed `-`/`_` package name (`foo-bar_baz`) is not guessed from `foo_bar_baz`
+    // (probes only given, all `-`, all `_`: at most 3 requests) and tells caller to pass the
+    // exact package name; passing `foo-bar_baz` directly resolves in 1 index request.
+    take_hits();
+    let mixed_miss = server
         .lookup_item(get_item_params("foo_bar_baz", "Marker"))
         .await
-        .expect("foo_bar_baz should resolve to foo-bar_baz");
+        .unwrap_err()
+        .to_string();
+    assert!(
+        mixed_miss.contains("`foo_bar_baz`") && mixed_miss.contains("Cargo.toml"),
+        "got: {mixed_miss}"
+    );
+    let mixed_miss_hits = take_hits();
+    assert_eq!(
+        mixed_miss_hits.len(),
+        2,
+        "all-underscore name should probe only given and all-dash: {mixed_miss_hits:?}"
+    );
+    let mixed = server
+        .lookup_item(get_item_params("foo-bar_baz", "Marker"))
+        .await
+        .expect("exact mixed spelling foo-bar_baz should resolve");
     assert!(mixed.contains("struct Marker"), "got:\n{mixed}");
     assert!(
         cache_dir
@@ -3484,15 +3548,15 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     );
 
     // 8. Missing crates preserve the original spelling without suggesting already-checked
-    // variants, respect the 8-request bound, and non-404 errors stop on the first request.
+    // variants, respect the 3-request bound, and non-404 errors stop on the first request.
     take_hits();
     let missing = server
-        .lookup_item(get_item_params("no_such_crate", "X"))
+        .lookup_item(get_item_params("no-such_crate", "X"))
         .await
         .unwrap_err()
         .to_string();
     assert!(
-        missing.contains("`no_such_crate`") && missing.contains("was not found on crates.io"),
+        missing.contains("`no-such_crate`") && missing.contains("was not found on crates.io"),
         "got: {missing}"
     );
     assert!(
@@ -3500,9 +3564,10 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
         "must not suggest an already-checked spelling: {missing}"
     );
     let missing_hits = take_hits();
-    assert!(
-        missing_hits.len() <= 4,
-        "2-separator missing crate should make at most 4 index requests, got: {missing_hits:?}"
+    assert_eq!(
+        missing_hits.len(),
+        rust_docs_mcp::docs_rs::MAX_INDEX_SPELLING_REQUESTS,
+        "mixed missing crate should probe given, all `-`, all `_`: {missing_hits:?}"
     );
 
     let many_err = server
@@ -3516,8 +3581,8 @@ async fn canonical_registry_names_resolve_across_dash_and_underscore_and_share_c
     );
     let many_hits = take_hits();
     assert!(
-        many_hits.len() <= 8,
-        "index spelling probes must be bounded at 8, got {}: {many_hits:?}",
+        many_hits.len() <= rust_docs_mcp::docs_rs::MAX_INDEX_SPELLING_REQUESTS,
+        "index spelling probes must be bounded at 3, got {}: {many_hits:?}",
         many_hits.len()
     );
 
@@ -3770,9 +3835,9 @@ async fn cached_workspace_member_path_slot_blocks_sibling_reads_across_tools() {
         "got: {err_after_members}"
     );
 
-    // Single-package local crate built via `sources::load` records `workspace_members` in
-    // `source.json`, so reading by custom lib name reuses a legacy `metadata.json` without
-    // re-running `cargo metadata`.
+    // Single-package local crate built via `sources::load` records `package_name` and `lib_name`
+    // in `source.json`: reading by custom lib name heals legacy `metadata.json` lacking
+    // `package_name`, caches `package_name` so later reads stay offline, and rejects unrelated names.
     let solo = TempDir::new().unwrap();
     fs::create_dir_all(solo.path().join("src")).unwrap();
     fs::write(
@@ -3798,16 +3863,35 @@ async fn cached_workspace_member_path_slot_blocks_sibling_reads_across_tools() {
     let solo_slot = CacheSlot::path(&solo_canon);
     write_atomic(
         &cache.slot_dir(&solo_slot).join("metadata.json"),
-        br#"{"features":"- `cached_legacy`","deps":"*(none)*","tree":"solo-crate 0.1.0"}"#,
+        br#"{"features":"- `stale_legacy`","deps":"*(none)*","tree":"solo-crate 0.1.0"}"#,
     )
     .unwrap();
-    fs::write(solo.path().join("Cargo.toml"), "invalid = [").unwrap();
     let (_, solo_ov) = overview(
         "solo_custom",
         solo.path(),
         Some(vec![OverviewSection::Features]),
     )
     .await
-    .expect("single-package source.json workspace_members avoids re-running cargo metadata");
-    assert_eq!(solo_ov.features.as_deref(), Some("- `cached_legacy`"));
+    .expect("custom lib name reads and heals legacy metadata.json");
+    assert_eq!(solo_ov.features.as_deref(), Some("- `feat_a`"));
+    let err_unrelated = overview(
+        "anything_else",
+        solo.path(),
+        Some(vec![OverviewSection::Features]),
+    )
+    .await
+    .expect_err("unrelated crate name must be rejected on single-package path slot");
+    assert!(
+        err_unrelated.contains("solo-crate") && err_unrelated.contains("anything_else"),
+        "got: {err_unrelated}"
+    );
+    fs::write(solo.path().join("Cargo.toml"), "invalid = [").unwrap();
+    let (_, solo_cached) = overview(
+        "solo_custom",
+        solo.path(),
+        Some(vec![OverviewSection::Features]),
+    )
+    .await
+    .expect("healed metadata.json with package_name must not re-run cargo metadata");
+    assert_eq!(solo_cached.features.as_deref(), Some("- `feat_a`"));
 }
