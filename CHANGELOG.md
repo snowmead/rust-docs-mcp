@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.1
+
+Better "did you mean" (#91).
+
+- A typo now gets a suggestion through a re-export (`clap::Comand` suggests
+  `clap::Command`), in a middle segment (`tokio::snyc::Mutex` suggests
+  `tokio::sync::Mutex`) and among associated items
+  (`tokio::sync::Mutex::lok` suggests `lock`).
+- A miss in a large module is faster: about 0.8 ms in `libc`'s root module,
+  against 3.7 ms in 1.2.0. No suggestion that 1.2.0 made is lost.
+
 ## 1.2.0
 
 Small fixes from the 1.0 smoke test (#82). One of them changes what the tools
