@@ -1,10 +1,16 @@
 //! crates.io version resolution and docs.rs prebuilt rustdoc JSON fetching.
 
+use crate::cache::{
+    CacheSlot, CachedDocs, DocsCache, VERSION_RESOLUTION_TTL, find_package_cache_dir, write_atomic,
+};
 use crate::domain::{CrateName, CrateVersion, VersionSpec};
 use reqwest::StatusCode;
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::Deserialize;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const INDEX_BASE_URL: &str = "https://index.crates.io";
@@ -14,14 +20,75 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DEP_CACHE_ENTRIES: usize = 256;
+const DEPS_FILE: &str = "deps.json";
+const NO_DOCS_FILE: &str = "no-docs";
 
 /// A crates.io package resolved to its canonical package name and concrete version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolvedCrate {
     /// Canonical package name from the crates.io sparse index.
     pub name: CrateName,
     /// Concrete resolved crate version.
     pub version: CrateVersion,
+}
+
+/// Direct dependency package and merged semver requirement selected for a re-export hop.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ResolvedDep {
+    pub(crate) package: CrateName,
+    pub(crate) req: VersionReq,
+}
+
+/// Outcome of resolving a re-exported crate ident against a parent crate's dependencies.
+pub(crate) enum DepLookup {
+    Resolved(ResolvedDep),
+    NotADependency,
+    FailedRecently,
+    AttemptsExhausted,
+    TransportFailed,
+}
+
+/// Whether hops may use the network or must stay offline after a transport failure.
+#[derive(Clone, Copy)]
+pub(crate) enum HopMode {
+    Online,
+    CacheOnly,
+}
+
+pub(crate) struct HopWalk {
+    pub(crate) remaining: usize,
+    pub(crate) mode: HopMode,
+}
+
+enum DepFailure {
+    Transport,
+    NoDocs(CacheSlot),
+    Other,
+}
+
+enum Deps {
+    Ready(Vec<ResolvedDep>),
+    FailedRecently,
+    TransportFailed,
+}
+
+enum SlotFile {
+    Deps(Vec<u8>),
+    NoDocs,
+}
+
+#[derive(Clone)]
+enum CachedDeps {
+    Pending(String),
+    Cached(Vec<ResolvedDep>),
+    Unavailable(Instant),
+}
+
+#[derive(Default)]
+struct HopCache {
+    deps: HashMap<ResolvedCrate, CachedDeps>,
+    failed: HashMap<ResolvedDep, Instant>,
 }
 
 /// Fetched sparse index body paired with its canonical package name.
@@ -95,6 +162,8 @@ pub enum SourceError {
 pub struct DocsRsClient {
     client: reqwest::Client,
     endpoints: Endpoints,
+    hops: Arc<StdMutex<HopCache>>,
+    failure_ttl: Duration,
 }
 
 /// Base URLs that a [`DocsRsClient`] fetches from, without trailing slashes.
@@ -140,7 +209,19 @@ impl DocsRsClient {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(SourceError::HttpClientInit)?;
-        Ok(Self { client, endpoints })
+        Ok(Self {
+            client,
+            endpoints,
+            hops: Arc::default(),
+            failure_ttl: VERSION_RESOLUTION_TTL,
+        })
+    }
+
+    /// Overrides how long failed re-export index/docs lookups are remembered (default 300s).
+    #[must_use]
+    pub fn with_failure_ttl(mut self, ttl: Duration) -> Self {
+        self.failure_ttl = ttl;
+        self
     }
 
     /// Returns the `.crate` archive download URL for `(name, version)`.
@@ -165,10 +246,172 @@ impl DocsRsClient {
     ) -> Result<ResolvedCrate, SourceError> {
         let index = self.fetch_sparse_index(name).await?;
         let version = resolve_from_index_lines(&index.body, spec, &index.name)?;
-        Ok(ResolvedCrate {
-            name: index.name,
-            version,
+        let name = index.name;
+        let resolved = ResolvedCrate { name, version };
+        if let Some(raw) = find_index_line(&index.body, &resolved.version) {
+            self.put_deps(resolved.clone(), CachedDeps::Pending(raw.to_owned()));
+        }
+        Ok(resolved)
+    }
+
+    /// Resolves a re-exported crate ident against `parent`'s cached or sparse-index dependencies.
+    pub(crate) async fn resolve_dep(
+        &self,
+        cache: &DocsCache,
+        p: &ResolvedCrate,
+        ident: &str,
+        walk: &mut HopWalk,
+    ) -> DepLookup {
+        if walk.remaining == 0 {
+            return DepLookup::AttemptsExhausted;
+        }
+        let want = match (!is_stdlib_crate(ident)).then(|| ident.parse::<CrateName>()) {
+            Some(Ok(w)) => w,
+            Some(Err(_)) | None => return DepLookup::NotADependency,
+        };
+        let deps = match self.load_deps(cache, p, walk).await {
+            Deps::Ready(deps) => deps,
+            Deps::FailedRecently => return DepLookup::FailedRecently,
+            Deps::TransportFailed => return DepLookup::TransportFailed,
+        };
+        let Some(dep) = deps.into_iter().find(|x| x.package.same_package(&want)) else {
+            return DepLookup::NotADependency;
+        };
+        match walk.mode {
+            HopMode::Online if self.is_dep_failed(cache, &dep).await => DepLookup::FailedRecently,
+            HopMode::Online => DepLookup::Resolved(dep),
+            HopMode::CacheOnly => {
+                let spec = VersionSpec::Req(dep.req.clone());
+                let docs = CachedDocs::Readable;
+                match cache.find_cached_crate(&dep.package, &spec, docs).await {
+                    Ok(Some(_)) => DepLookup::Resolved(dep),
+                    Ok(None) => DepLookup::FailedRecently,
+                    Err(err) => {
+                        tracing::debug!("cache check {}: {err}", dep.package);
+                        DepLookup::FailedRecently
+                    }
+                }
+            }
+        }
+    }
+
+    async fn load_deps(&self, cache: &DocsCache, p: &ResolvedCrate, walk: &mut HopWalk) -> Deps {
+        let cached = self.hop_cache().deps.get(p).cloned();
+        match cached {
+            Some(CachedDeps::Cached(deps)) => Deps::Ready(deps),
+            Some(CachedDeps::Unavailable(u)) if Instant::now() < u => Deps::FailedRecently,
+            Some(CachedDeps::Pending(raw)) => self.save_deps(cache, p, Some(raw)).await,
+            Some(CachedDeps::Unavailable(_)) | None => {
+                let slot = CacheSlot::registry(p.name.clone(), p.version.clone());
+                let path = cache.slot_dir(&slot).join(DEPS_FILE);
+                if let Ok(Ok(raw)) =
+                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await
+                    && let Some(deps) = parse_deps_line(&raw)
+                {
+                    self.put_deps(p.clone(), CachedDeps::Cached(deps.clone()));
+                    return Deps::Ready(deps);
+                }
+                match walk.mode {
+                    HopMode::Online => self.fetch_deps(cache, p, walk).await,
+                    HopMode::CacheOnly => Deps::FailedRecently,
+                }
+            }
+        }
+    }
+
+    async fn fetch_deps(&self, cache: &DocsCache, p: &ResolvedCrate, walk: &mut HopWalk) -> Deps {
+        walk.remaining -= 1;
+        match self.fetch_sparse_index(&p.name).await {
+            Ok(index) => {
+                let raw = find_index_line(&index.body, &p.version).map(str::to_owned);
+                self.save_deps(cache, p, raw).await
+            }
+            Err(err) => {
+                tracing::debug!("index {} {}: {err}", p.name, p.version);
+                let until = Instant::now() + self.failure_ttl;
+                self.put_deps(p.clone(), CachedDeps::Unavailable(until));
+                match classify_source_error(&err) {
+                    DepFailure::Transport => Deps::TransportFailed,
+                    DepFailure::NoDocs(_) | DepFailure::Other => Deps::FailedRecently,
+                }
+            }
+        }
+    }
+
+    async fn save_deps(&self, cache: &DocsCache, p: &ResolvedCrate, raw: Option<String>) -> Deps {
+        if let Some(raw) = raw
+            && let Some(deps) = parse_deps_line(&raw)
+        {
+            let slot = CacheSlot::registry(p.name.clone(), p.version.clone());
+            write_slot_file(cache, &slot, SlotFile::Deps(raw.into_bytes())).await;
+            self.put_deps(p.clone(), CachedDeps::Cached(deps.clone()));
+            return Deps::Ready(deps);
+        }
+        let until = Instant::now() + self.failure_ttl;
+        self.put_deps(p.clone(), CachedDeps::Unavailable(until));
+        Deps::FailedRecently
+    }
+
+    async fn is_dep_failed(&self, cache: &DocsCache, dep: &ResolvedDep) -> bool {
+        {
+            let c = &mut self.hop_cache().failed;
+            c.retain(|_, until| *until > Instant::now());
+            if c.contains_key(dep) {
+                return true;
+            }
+        }
+        let root = cache.root().to_path_buf();
+        let (pkg, req, ttl) = (dep.package.clone(), dep.req.clone(), self.failure_ttl);
+        if let Ok(Some(rem)) = tokio::task::spawn_blocking(move || {
+            let dir_name = find_package_cache_dir(&root, &pkg)?;
+            let dir = root.join("crates").join(dir_name.as_str());
+            let mut newest: Option<Version> = None;
+            for e in std::fs::read_dir(&dir).ok()?.flatten() {
+                if let Some(v) = e.file_name().to_str().and_then(|s| Version::parse(s).ok())
+                    && req.matches(&v)
+                {
+                    if CachedDocs::Any.is_cached_in(&e.path()) {
+                        return None;
+                    }
+                    newest = newest.max(Some(v));
+                }
+            }
+            let p = dir.join(newest?.to_string()).join(NO_DOCS_FILE);
+            ttl.checked_sub(std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok()?)
         })
+        .await
+        {
+            let until = Instant::now() + rem;
+            put_bounded(&mut self.hop_cache().failed, dep.clone(), until);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) async fn record_failure(
+        &self,
+        cache: &DocsCache,
+        dep: ResolvedDep,
+        err: Option<&SourceError>,
+    ) -> HopMode {
+        let until = Instant::now() + self.failure_ttl;
+        put_bounded(&mut self.hop_cache().failed, dep, until);
+        match err.map(classify_source_error) {
+            Some(DepFailure::Transport) => HopMode::CacheOnly,
+            Some(DepFailure::NoDocs(slot)) => {
+                write_slot_file(cache, &slot, SlotFile::NoDocs).await;
+                HopMode::Online
+            }
+            Some(DepFailure::Other) | None => HopMode::Online,
+        }
+    }
+
+    fn put_deps(&self, key: ResolvedCrate, val: CachedDeps) {
+        put_bounded(&mut self.hop_cache().deps, key, val);
+    }
+
+    fn hop_cache(&self) -> std::sync::MutexGuard<'_, HopCache> {
+        self.hops.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Fetches the sparse index file for `name`, probing as given, all `-`, then all `_` on 404.
@@ -269,15 +512,35 @@ impl DocsRsClient {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DepKind {
+    #[default]
+    Normal,
+    Dev,
+    Build,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RegistryDep {
+    name: String,
+    package: Option<String>,
+    req: String,
+    kind: Option<DepKind>,
+}
+
 #[derive(Deserialize)]
 struct SparseIndexEntry {
-    #[serde(default)]
     name: Option<String>,
     vers: String,
     #[serde(default)]
     yanked: bool,
-    #[serde(default)]
     cksum: Option<String>,
+    #[serde(default)]
+    deps: Vec<RegistryDep>,
 }
 
 /// Extracts the canonical package name from sparse index lines, falling back to `matched`
@@ -285,12 +548,16 @@ struct SparseIndexEntry {
 fn canonical_name_from_index(body: &str, matched: &CrateName) -> CrateName {
     body.lines()
         .rev()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
-        .filter_map(|entry| entry.name)
-        .filter_map(|raw| raw.parse::<CrateName>().ok())
+        .filter_map(|l| serde_json::from_str::<SparseIndexEntry>(l).ok())
+        .filter_map(|e| e.name?.parse::<CrateName>().ok())
         .find(|parsed| parsed.same_package(matched))
         .unwrap_or_else(|| matched.clone())
+}
+
+fn find_index_line<'a>(body: &'a str, version: &CrateVersion) -> Option<&'a str> {
+    let target = version.to_string();
+    body.lines()
+        .find(|l| serde_json::from_str::<SparseIndexEntry>(l).is_ok_and(|e| e.vers == target))
 }
 
 pub(crate) fn parse_checksum_from_index(
@@ -298,12 +565,9 @@ pub(crate) fn parse_checksum_from_index(
     crate_name: &CrateName,
     version: &CrateVersion,
 ) -> Result<String, SourceError> {
-    let target = version.to_string();
-    body.lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
-        .find(|entry| entry.vers == target)
-        .and_then(|entry| entry.cksum)
+    find_index_line(body, version)
+        .and_then(|l| serde_json::from_str::<SparseIndexEntry>(l).ok())
+        .and_then(|e| e.cksum)
         .filter(|c| !c.trim().is_empty())
         .ok_or_else(|| SourceError::VersionNotFound {
             crate_name: crate_name.clone(),
@@ -319,7 +583,6 @@ pub(crate) fn resolve_from_index_lines(
 ) -> Result<CrateVersion, SourceError> {
     let versions: Vec<Version> = body
         .lines()
-        .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
         .filter(|entry| !entry.yanked)
         .filter_map(|entry| Version::parse(&entry.vers).ok())
@@ -332,10 +595,89 @@ pub(crate) fn resolve_from_index_lines(
         })
 }
 
+fn parse_deps_line(line: &str) -> Option<Vec<ResolvedDep>> {
+    let entry: SparseIndexEntry = serde_json::from_str(line).ok()?;
+    let mut deps: Vec<ResolvedDep> = Vec::new();
+    for d in entry.deps {
+        match d.kind.unwrap_or_default() {
+            DepKind::Normal => {}
+            DepKind::Dev | DepKind::Build | DepKind::Other => continue,
+        }
+        let raw_pkg = d.package.as_deref().unwrap_or(&d.name);
+        if let Ok(package) = raw_pkg.parse::<CrateName>()
+            && let Ok(req) = VersionReq::parse(&d.req)
+        {
+            if let Some(prev) = deps.iter_mut().find(|e| e.package.same_package(&package)) {
+                for comp in req.comparators {
+                    if !prev.req.comparators.contains(&comp) {
+                        prev.req.comparators.push(comp);
+                    }
+                }
+            } else {
+                deps.push(ResolvedDep { package, req });
+            }
+        }
+    }
+    Some(deps)
+}
+
+fn classify_source_error(err: &SourceError) -> DepFailure {
+    use SourceError as E;
+    match err {
+        E::HttpRequest { url: _, source: _ } => DepFailure::Transport,
+        E::DocsRsUnavailable {
+            crate_name: n,
+            version: v,
+        } => DepFailure::NoDocs(CacheSlot::registry(n.clone(), v.clone())),
+        E::HttpClientInit(_) | E::HttpStatus { url: _, status: _ } => DepFailure::Other,
+        E::ResponseTooLarge {
+            url: _,
+            limit_bytes: _,
+        } => DepFailure::Other,
+        E::CrateNotFound { crate_name: _ }
+        | E::VersionNotFound {
+            crate_name: _,
+            spec: _,
+        } => DepFailure::Other,
+    }
+}
+
+fn put_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, val: V) {
+    if map.len() >= MAX_DEP_CACHE_ENTRIES {
+        map.clear();
+    }
+    map.insert(key, val);
+}
+
+async fn write_slot_file(cache: &DocsCache, slot: &CacheSlot, file: SlotFile) {
+    let dir = cache.slot_dir(slot);
+    match cache.try_lock_slot(slot).await {
+        Err(err) => tracing::debug!("lock {}: {err}", dir.display()),
+        Ok(None) => tracing::debug!("slot busy, skipped write in {}", dir.display()),
+        Ok(Some(_lock)) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let res = match file {
+                    SlotFile::Deps(b) if dir.is_dir() => write_atomic(&dir.join(DEPS_FILE), &b),
+                    SlotFile::Deps(_) => return,
+                    SlotFile::NoDocs => write_atomic(&dir.join(NO_DOCS_FILE), &[]),
+                };
+                if let Err(err) = res {
+                    tracing::debug!("write sidecar in {}: {err}", dir.display());
+                }
+            })
+            .await;
+        }
+    }
+}
+
+fn is_stdlib_crate(raw: &str) -> bool {
+    matches!(raw, "std" | "core" | "alloc" | "proc_macro" | "test")
+}
+
 /// Says where to look next for a crate name that the sparse index does not know.
 fn not_found_hint(name: &CrateName) -> &'static str {
     let raw = name.as_str();
-    if matches!(raw, "std" | "core" | "alloc" | "proc_macro" | "test") {
+    if is_stdlib_crate(raw) {
         return "; the standard library is not on crates.io, and this server does not serve it";
     }
     match raw.bytes().filter(|&b| b == b'-' || b == b'_').count() {
