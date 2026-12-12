@@ -12,6 +12,7 @@ use crate::rustdoc::{
 };
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
@@ -21,6 +22,10 @@ use thiserror::Error;
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_SUGGESTION_DISTANCE: usize = 4;
 const SUGGESTION_LEN_DIVISOR: usize = 3;
+/// Upper bound on near middle-segment candidates probed for a resolving tail.
+const MAX_MIDDLE_PROBES: usize = 8;
+/// ASCII table size for the character-bag lower-bound filter.
+const ASCII_TABLE_LEN: usize = 128;
 
 /// Sections that [`render_item`] and `get_item` can include in Markdown output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -116,7 +121,30 @@ pub struct Reexports {
 #[derive(Debug, Default)]
 struct MissDetails {
     hops: Vec<ReexportHop>,
-    suggestions: Vec<String>,
+    suggestions: Vec<Suggestion>,
+}
+
+/// Ranked near-path suggestion for a missing item, ordered by edit distance then path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Suggestion {
+    folded_dist: usize,
+    exact_dist: usize,
+    path: String,
+}
+
+impl Ord for Suggestion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.folded_dist
+            .cmp(&other.folded_dist)
+            .then_with(|| self.exact_dist.cmp(&other.exact_dist))
+            .then_with(|| self.path.cmp(&other.path))
+    }
+}
+
+impl PartialOrd for Suggestion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// One external re-export hop discovered during path lookup.
@@ -137,7 +165,8 @@ pub(crate) fn external_use_hop(krate: &Crate, item: &Item, rem: &[String]) -> Op
     }
     let mut full = summary.path.clone();
     full.extend_from_slice(rem);
-    let (prefix, target) = (summary.path.join("::"), full.join("::").parse().ok()?);
+    let prefix = summary.path.join("::");
+    let target = full.join("::").parse().ok()?;
     Some(ReexportHop { prefix, target })
 }
 
@@ -146,9 +175,44 @@ impl Reexports {
         self.details.as_deref().map_or(&[], |d| &d.hops)
     }
 
-    fn for_miss(krate: &Crate, segments: &[String]) -> Self {
+    /// Rewrites suggestions from a failed re-export hop into the facade path namespace.
+    pub(crate) fn merge_from_hop(&mut self, hop: &ReexportHop, via: &str, src: &Self) {
+        let Some(src) = src.details.as_deref().filter(|d| !d.suggestions.is_empty()) else {
+            return;
+        };
+        let target = hop.target.to_string();
+        let Some(facade) = target
+            .strip_prefix(&hop.prefix)
+            .and_then(|r| via.strip_suffix(r))
+        else {
+            return;
+        };
+        let dst = &mut self.details.get_or_insert_with(Box::default).suggestions;
+        fn strip_seg<'a>(s: &'a str, p: &str) -> Option<&'a str> {
+            s.strip_prefix(p)
+                .filter(|r| r.is_empty() || r.starts_with("::"))
+        }
+        for s in &src.suggestions {
+            let path = strip_seg(&s.path, &hop.prefix)
+                .map(|rest| format!("{facade}{rest}"))
+                .or_else(|| strip_seg(&s.path, facade).map(|_| s.path.clone()));
+            if let Some(path) = path {
+                dst.push(Suggestion {
+                    folded_dist: s.folded_dist,
+                    exact_dist: s.exact_dist,
+                    path,
+                });
+            }
+        }
+        dst.sort();
+        let mut seen = HashSet::new();
+        dst.retain(|s| seen.insert(s.path.clone()));
+        dst.truncate(MAX_SUGGESTIONS);
+    }
+
+    fn for_miss(krate: &Crate, segments: &[String], parents: &[ResolvedItem<'_>]) -> Self {
         let hops = nearest_reexports(krate, segments);
-        let suggestions = suggest_same_module_names(krate, segments);
+        let suggestions = suggest_names(krate, segments, parents);
         let details = (!hops.is_empty() || !suggestions.is_empty())
             .then(|| Box::new(MissDetails { hops, suggestions }));
         Self { details }
@@ -164,37 +228,33 @@ fn nearest_reexports(krate: &Crate, segments: &[String]) -> Vec<ReexportHop> {
         let ItemKind::Module(module) = &current.inner else {
             break;
         };
-        let children = find_module_children(krate, module, current.id, seg);
-        if let Some(submod) = children
+        let children = step_children(krate, &[current], seg);
+        if let Some(sub) = children
             .iter()
             .find(|i| matches!(i.inner, ItemKind::Module(_)))
         {
-            current = submod;
+            current = sub;
             continue;
         }
         use ItemKind as K;
-        let leaf = |k: &ItemKind| {
+        let leaf = |i: &&Item| {
             matches!(
-                k,
+                i.inner,
                 K::Use(_) | K::Function(_) | K::Constant(_) | K::Static(_)
-            ) || matches!(k, K::Macro(_) | K::ProcMacro(_))
+            ) || matches!(i.inner, K::Macro(_) | K::ProcMacro(_))
         };
-        if children.iter().any(|item| !leaf(&item.inner)) {
+        if !children.iter().all(leaf) {
             return Vec::new();
         }
-        let mut has_use = false;
-        let mut hops = Vec::new();
-        for item in children {
-            if matches!(item.inner, ItemKind::Use(_)) {
-                has_use = true;
+        if children.iter().any(|i| matches!(i.inner, ItemKind::Use(_))) {
+            let mut hops = Vec::new();
+            for item in children {
                 if let Some(hop) = external_use_hop(krate, item, &segments[idx + 1..])
                     && !hops.contains(&hop)
                 {
                     hops.push(hop);
                 }
             }
-        }
-        if has_use {
             return hops;
         }
         return module
@@ -214,7 +274,8 @@ impl fmt::Display for Reexports {
         if let Some(d) = self.details.as_deref()
             && !d.suggestions.is_empty()
         {
-            let list: Vec<_> = d.suggestions.iter().map(|s| format!("`{s}`")).collect();
+            let fmt = |s: &Suggestion| format!("`{}`", s.path);
+            let list: Vec<_> = d.suggestions.iter().map(fmt).collect();
             write!(f, ". Did you mean {}?", list.join(", "))?;
             (use_lead, this_lead) = (" Use", " This");
         }
@@ -312,21 +373,20 @@ pub fn resolve_item_all<'a>(
         return Ok(exact);
     }
 
+    let mut parents = Vec::new();
     if let Some((assoc_name, parent_segments)) = candidate.split_last()
         && !parent_segments.is_empty()
     {
-        let parents = lookup_exact_all(krate, parent_segments);
+        parents = lookup_exact_all(krate, parent_segments);
         let mut members = Vec::new();
         let mut seen = HashSet::new();
-        for parent in parents {
-            for item in find_associated_items(krate, parent.item, assoc_name) {
-                if seen.insert(item.id) {
-                    members.push(ResolvedItem {
-                        item,
-                        path: format!("{}::{assoc_name}", parent.path),
-                    });
+        for parent in &parents {
+            visit_associated_items(krate, parent.item, |name, item| {
+                if name == assoc_name && seen.insert(item.id) {
+                    let path = format!("{}::{assoc_name}", parent.path);
+                    members.push(ResolvedItem { item, path });
                 }
-            }
+            });
         }
         if !members.is_empty() {
             return Ok(members);
@@ -337,7 +397,7 @@ pub fn resolve_item_all<'a>(
         crate_name: crate_name.clone(),
         version: version.clone(),
         selector: ItemSelector::Path(item_path.clone()),
-        reexports: Reexports::for_miss(krate, &candidate),
+        reexports: Reexports::for_miss(krate, &candidate, &parents),
     })
 }
 
@@ -448,11 +508,6 @@ pub(crate) fn normalize_path(
     normalized
 }
 
-struct ModuleNode<'a> {
-    id: ItemId,
-    module: &'a Module,
-}
-
 fn lookup_exact_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<ResolvedItem<'a>> {
     // Walk the module tree alongside `krate.paths` so external `pub use` re-exports
     // and glob re-exports (absent from `krate.paths` at `segments`) are included too.
@@ -485,71 +540,41 @@ fn lookup_exact_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<ResolvedIt
 }
 
 fn walk_module_path_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<&'a Item> {
-    let Some(root_item) = krate.index.get(&krate.root) else {
-        return Vec::new();
-    };
-    let Some(root_name) = root_item.name.as_deref() else {
-        return Vec::new();
-    };
     let Some((first, rest)) = segments.split_first() else {
         return Vec::new();
     };
-    if first != root_name {
-        return Vec::new();
+    match krate.index.get(&krate.root) {
+        Some(root) if root.name.as_deref() == Some(first.as_str()) => walk_from(krate, root, rest),
+        Some(_) | None => Vec::new(),
     }
-    let Some((last, intermediate)) = rest.split_last() else {
-        return vec![root_item];
-    };
-    let ItemKind::Module(root_mod) = &root_item.inner else {
-        return Vec::new();
-    };
-
-    let mut current_modules = vec![ModuleNode {
-        id: root_item.id,
-        module: root_mod,
-    }];
-
-    for seg in intermediate {
-        let mut next_modules = Vec::new();
-        let mut seen_next = HashSet::new();
-        for node in &current_modules {
-            for child in find_module_children(krate, node.module, node.id, seg) {
-                if let ItemKind::Module(child_mod) = &child.inner
-                    && seen_next.insert(child.id)
-                {
-                    next_modules.push(ModuleNode {
-                        id: child.id,
-                        module: child_mod,
-                    });
-                }
-            }
-        }
-        if next_modules.is_empty() {
-            return Vec::new();
-        }
-        current_modules = next_modules;
-    }
-
-    current_modules
-        .into_iter()
-        .flat_map(|node| find_module_children(krate, node.module, node.id, last))
-        .collect()
 }
 
-fn find_module_children<'a>(
-    krate: &'a Crate,
-    root_module: &'a Module,
-    root_id: ItemId,
-    seg: &str,
-) -> Vec<&'a Item> {
-    let mut matches = Vec::new();
-    let mut seen = HashSet::new();
-    visit_module_items(krate, root_module, root_id, |name, item, dedup_id| {
-        if name == seg && seen.insert(dedup_id) {
-            matches.push(item);
+/// Walks module children from `start` along `segs`, stopping early when empty.
+fn walk_from<'a>(krate: &'a Crate, start: &'a Item, segs: &[String]) -> Vec<&'a Item> {
+    let mut current = vec![start];
+    for seg in segs {
+        current = step_children(krate, &current, seg);
+        if current.is_empty() {
+            break;
         }
-    });
-    matches
+    }
+    current
+}
+
+/// Returns deduplicated module children named `seg` across all module items in `holders`.
+fn step_children<'a>(krate: &'a Crate, holders: &[&'a Item], seg: &str) -> Vec<&'a Item> {
+    let mut next = Vec::new();
+    let mut seen = HashSet::new();
+    for item in holders {
+        if let ItemKind::Module(module) = &item.inner {
+            visit_module_items(krate, module, item.id, |name, child, dedup_id| {
+                if name == seg && seen.insert(dedup_id) {
+                    next.push(child);
+                }
+            });
+        }
+    }
+    next
 }
 
 fn visit_module_items<'a>(
@@ -630,60 +655,156 @@ fn visit_module_items<'a>(
     }
 }
 
-fn find_all_named<'a, 'b>(
-    krate: &'a Crate,
-    ids: &'b [ItemId],
-    name: &'b str,
-) -> impl Iterator<Item = &'a Item> + use<'a, 'b> {
-    ids.iter()
-        .filter_map(|id| krate.index.get(id))
-        .filter(move |item| item.name.as_deref() == Some(name))
+/// Candidate item collected during near-name suggestion ranking.
+struct NearCandidate<'a> {
+    suggestion: Suggestion,
+    item: &'a Item,
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
-struct NearName<'a> {
-    distance: usize,
-    exact_distance: usize,
-    name: &'a str,
+/// Returns whether `item` is a `use` targeting a module in another crate.
+fn is_external_module(krate: &Crate, item: &Item) -> bool {
+    if let ItemKind::Use(imp) = &item.inner
+        && let Some(s) = imp.id.and_then(|id| krate.paths.get(&id))
+    {
+        return s.crate_id != LOCAL_CRATE_ID && s.kind.as_deref() == Some("module");
+    }
+    false
 }
 
-fn suggest_same_module_names(krate: &Crate, candidate: &[String]) -> Vec<String> {
-    let Some((target, parent)) = candidate.split_last().filter(|(_, p)| !p.is_empty()) else {
-        return Vec::new();
-    };
-    let mut names = HashSet::new();
-    for item in walk_module_path_all(krate, parent) {
-        if let ItemKind::Module(module) = &item.inner {
-            visit_module_items(krate, module, item.id, |name, _, _| {
-                names.insert(name);
-            });
+/// Returns whether `cand` is within `max` character-bag distance of `bag`.
+fn within_ascii_bag(bag: &[u8; ASCII_TABLE_LEN], len: usize, cand: &str, max: usize) -> bool {
+    let mut seen = [0u8; ASCII_TABLE_LEN];
+    let mut matched = 0usize;
+    for byte in cand.bytes() {
+        let idx = usize::from(byte.to_ascii_lowercase());
+        if seen[idx] < bag[idx] {
+            seen[idx] += 1;
+            matched += 1;
         }
     }
+    len.max(cand.len()) - matched <= max
+}
+
+/// Suggests up to [`MAX_SUGGESTIONS`] near paths for a missed lookup.
+fn suggest_names<'a>(
+    krate: &'a Crate,
+    candidate: &[String],
+    parents: &[ResolvedItem<'a>],
+) -> Vec<Suggestion> {
+    let Some(first) = candidate.first().filter(|_| candidate.len() >= 2) else {
+        return Vec::new();
+    };
+    let mut idx = candidate.len() - 1;
+    let mut holders: Vec<&'a Item> = parents.iter().map(|r| r.item).collect();
+    if holders.is_empty() {
+        match krate.index.get(&krate.root) {
+            Some(root) if root.name.as_deref() == Some(first.as_str()) => holders.push(root),
+            Some(_) | None => return Vec::new(),
+        }
+        idx = 1;
+        while idx + 1 < candidate.len() {
+            let next = step_children(krate, &holders, &candidate[idx]);
+            if next.is_empty() {
+                break;
+            }
+            holders = next;
+            idx += 1;
+        }
+    }
+    let target = &candidate[idx];
+    let tail = &candidate[idx + 1..];
     let target_lower = target.to_ascii_lowercase();
     let target_len = target_lower.chars().count();
     let max_dist = (target_len / SUGGESTION_LEN_DIVISOR).clamp(1, MAX_SUGGESTION_DISTANCE);
-    let mut ranked: Vec<NearName<'_>> = names
-        .into_iter()
-        .filter_map(|name| {
-            let cand_len = name.chars().count();
-            if name == target || cand_len.abs_diff(target_len) > max_dist {
-                return None;
-            }
-            let distance = strsim::damerau_levenshtein(&target_lower, &name.to_ascii_lowercase());
-            (distance <= max_dist && distance < target_len.max(cand_len)).then(|| NearName {
-                distance,
-                exact_distance: strsim::damerau_levenshtein(target, name),
-                name,
+    let mut bag = [0u8; ASCII_TABLE_LEN];
+    let target_bag = (target_lower.is_ascii() && target_len <= usize::from(u8::MAX)).then(|| {
+        target_lower.bytes().for_each(|b| bag[usize::from(b)] += 1);
+        bag
+    });
+    let prefix = candidate[..idx].join("::");
+    let mut matches = Vec::new();
+    let mut consider = |name: &str, item: &'a Item| {
+        let can_hold_tail = tail.is_empty()
+            || matches!(item.inner, ItemKind::Module(_))
+            || is_external_module(krate, item)
+            || (tail.len() == 1
+                && (!item.inner.impls().is_empty() || !item.inner.child_items().is_empty()));
+        let cand_len = name.chars().count();
+        if !can_hold_tail
+            || name == target
+            || cand_len.abs_diff(target_len) > max_dist
+            || target_bag.as_ref().is_some_and(|b| {
+                name.is_ascii() && !within_ascii_bag(b, target_len, name, max_dist)
             })
-        })
-        .collect();
-    ranked.sort();
-    let prefix = parent.join("::");
-    ranked
+        {
+            return;
+        }
+        let folded_dist = strsim::damerau_levenshtein(&target_lower, &name.to_ascii_lowercase());
+        if folded_dist <= max_dist && folded_dist < target_len.max(cand_len) {
+            let exact_dist = strsim::damerau_levenshtein(target, name);
+            let mut path = format!("{prefix}::{name}");
+            for seg in tail {
+                let _ = write!(path, "::{seg}");
+            }
+            let suggestion = Suggestion {
+                folded_dist,
+                exact_dist,
+                path,
+            };
+            matches.push(NearCandidate { suggestion, item });
+        }
+    };
+    for holder in holders {
+        if let ItemKind::Module(module) = &holder.inner {
+            visit_module_items(krate, module, holder.id, |n, i, _| consider(n, i));
+        }
+        if tail.is_empty() {
+            visit_associated_items(krate, holder, &mut consider);
+        }
+    }
+    matches.sort_by(|a, b| {
+        a.suggestion
+            .cmp(&b.suggestion)
+            .then(a.item.id.cmp(&b.item.id))
+    });
+    matches.dedup_by(|a, b| a.suggestion.path == b.suggestion.path && a.item.id == b.item.id);
+    if !tail.is_empty() {
+        matches.truncate(MAX_MIDDLE_PROBES);
+    }
+    let mut seen = HashSet::new();
+    matches
         .into_iter()
+        .filter(|e| tail.is_empty() || tail_resolves_from(krate, e.item, tail))
+        .filter(|e| seen.insert(e.suggestion.path.clone()))
         .take(MAX_SUGGESTIONS)
-        .map(|entry| format!("{prefix}::{}", entry.name))
+        .map(|e| e.suggestion)
         .collect()
+}
+
+/// Returns whether `tail` resolves starting from `start` (or enters an external module).
+fn tail_resolves_from(krate: &Crate, start: &Item, tail: &[String]) -> bool {
+    if is_external_module(krate, start) {
+        return true;
+    }
+    let Some((last, mid)) = tail.split_last() else {
+        return false;
+    };
+    let holders = walk_from(krate, start, mid);
+    let mut found = !step_children(krate, &holders, last).is_empty();
+    if !found {
+        holders
+            .into_iter()
+            .for_each(|h| visit_associated_items(krate, h, |n, _| found |= n == last));
+    }
+    found
+}
+
+/// Candidate owner for ID-based canonical path fallback, ordered by directness then path and ID.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct OwnerRank {
+    rank: u8,
+    path: String,
+    id: ItemId,
 }
 
 fn canonical_path_for_id(
@@ -696,115 +817,110 @@ fn canonical_path_for_id(
     {
         return summary.path.join("::");
     }
-    let name = item
-        .name
-        .as_deref()
-        .or(if let ItemKind::Use(imp) = &item.inner {
-            Some(imp.name.as_str())
-        } else {
-            None
+    let use_name = if let ItemKind::Use(imp) = &item.inner {
+        Some(imp.name.as_str())
+    } else {
+        None
+    };
+    let Some(name) = item.name.as_deref().or(use_name) else {
+        return format!("#{}", item.id);
+    };
+    let mut best: Option<OwnerRank> = None;
+    for (owner_id, owner) in &krate.index {
+        let direct = owner.inner.child_items().contains(&item.id)
+            || matches!(&owner.inner, ItemKind::Module(m) if m.items.contains(&item.id));
+        let mut rank = direct.then_some(0u8);
+        if rank.is_none() {
+            for imp_id in owner.inner.impls() {
+                if let Some(ItemKind::Impl(imp)) = krate.index.get(imp_id).map(|i| &i.inner)
+                    && imp.items.contains(&item.id)
+                {
+                    let r = u8::from(imp.trait_path.is_some());
+                    rank = Some(rank.map_or(r, |prev| prev.min(r)));
+                }
+            }
+        }
+        let Some(rank) = rank else { continue };
+        let owner_path = id_paths.and_then(|p| p.get(owner_id).cloned()).or_else(|| {
+            let summary = krate.paths.get(owner_id)?;
+            (!summary.path.is_empty()).then(|| summary.path.join("::"))
         });
-    if let Some(name) = name {
-        let mut best_owner: Option<(u8, String, ItemId)> = None;
-        for (owner_id, owner) in &krate.index {
-            let direct = owner.inner.child_items().contains(&item.id)
-                || matches!(&owner.inner, ItemKind::Module(m) if m.items.contains(&item.id));
-            let mut impl_rank: Option<u8> = None;
-            if !direct {
-                for imp_id in owner.inner.impls() {
-                    if let Some(i) = krate.index.get(imp_id)
-                        && let ItemKind::Impl(imp) = &i.inner
-                        && imp.items.contains(&item.id)
-                    {
-                        let r = u8::from(imp.trait_path.is_some());
-                        impl_rank = Some(impl_rank.map_or(r, |prev| prev.min(r)));
-                    }
-                }
-            }
-            let Some(rank) = (if direct { Some(0u8) } else { impl_rank }) else {
-                continue;
-            };
-            let owner_path = id_paths
-                .and_then(|paths| paths.get(owner_id).cloned())
-                .or_else(|| {
-                    krate
-                        .paths
-                        .get(owner_id)
-                        .filter(|p| !p.path.is_empty())
-                        .map(|p| p.path.join("::"))
-                });
-            let Some(owner_path) = owner_path else {
-                continue;
-            };
-            let replace = match &best_owner {
-                None => true,
-                Some((best_rank, best_path, best_id)) => {
-                    (rank, owner_path.as_str(), *owner_id)
-                        < (*best_rank, best_path.as_str(), *best_id)
-                }
-            };
-            if replace {
-                best_owner = Some((rank, owner_path, *owner_id));
-            }
+        let Some(path) = owner_path else { continue };
+        let id = *owner_id;
+        let candidate = OwnerRank { rank, path, id };
+        if best.as_ref().is_none_or(|prev| candidate < *prev) {
+            best = Some(candidate);
         }
-        if let Some((_, owner_path, _)) = best_owner {
-            return format!("{owner_path}::{name}");
-        }
-        return name.to_owned();
     }
-    format!("#{}", item.id)
+    best.map_or_else(|| name.to_owned(), |o| format!("{}::{name}", o.path))
 }
 
-fn find_associated_items<'a>(krate: &'a Crate, parent: &'a Item, name: &str) -> Vec<&'a Item> {
-    let mut matches = Vec::new();
-    let mut seen = HashSet::new();
-    for inherent_only in [true, false] {
-        for impl_id in parent.inner.impls() {
-            let Some(impl_item) = krate.index.get(impl_id) else {
-                continue;
-            };
-            let ItemKind::Impl(imp) = &impl_item.inner else {
-                continue;
-            };
-            if (inherent_only && imp.trait_path.is_some())
-                || (!inherent_only && imp.trait_path.is_none())
-            {
-                continue;
+/// Visits inherent impl items, trait impl items, and direct child items of `parent`.
+fn visit_associated_items<'a>(
+    krate: &'a Crate,
+    parent: &'a Item,
+    mut emit: impl FnMut(&'a str, &'a Item),
+) {
+    let mut emit_ids = |ids: &[ItemId]| {
+        for item in ids.iter().filter_map(|id| krate.index.get(id)) {
+            if let Some(name) = item.name.as_deref() {
+                emit(name, item);
             }
-            for found in find_all_named(krate, &imp.items, name) {
-                if seen.insert(found.id) {
-                    matches.push(found);
-                }
+        }
+    };
+    let mut trait_impls = Vec::new();
+    for id in parent.inner.impls() {
+        if let Some(ItemKind::Impl(imp)) = krate.index.get(id).map(|i| &i.inner) {
+            if imp.trait_path.is_none() {
+                emit_ids(&imp.items);
+            } else {
+                trait_impls.push(imp.items.as_slice());
             }
         }
     }
-    for found in find_all_named(krate, parent.inner.child_items(), name) {
-        if seen.insert(found.id) {
-            matches.push(found);
-        }
-    }
-    matches
+    trait_impls.into_iter().for_each(&mut emit_ids);
+    emit_ids(parent.inner.child_items());
 }
 
 fn render_methods_section(krate: &Crate, item: &Item, out: &mut String) {
     if let ItemKind::Trait(tr) = &item.inner {
-        let lines: Vec<String> = tr
-            .items
-            .iter()
-            .filter_map(|id| krate.index.get(id))
-            .map(|member| inline_signature(krate, member))
-            .collect();
-        if !lines.is_empty() {
+        let ids = &tr.items;
+        let members: Vec<_> = ids.iter().filter_map(|id| krate.index.get(id)).collect();
+        if !members.is_empty() {
             let _ = writeln!(out, "\n## Associated Items\n");
-            for line in lines {
-                let _ = writeln!(out, "- `{line}`");
+            for member in members {
+                let _ = writeln!(out, "- `{}`", inline_signature(krate, member));
             }
         }
         return;
     }
-    let impls = item.inner.impls();
-    if !impls.is_empty() {
-        render_impl_methods(krate, impls, out);
+    let mut inherent_items = Vec::new();
+    let mut trait_names = Vec::new();
+    for impl_id in item.inner.impls() {
+        let Some(ItemKind::Impl(imp)) = krate.index.get(impl_id).map(|i| &i.inner) else {
+            continue;
+        };
+        if let Some(trait_path) = &imp.trait_path {
+            if !imp.is_synthetic && imp.blanket_impl.is_none() {
+                trait_names.push(format_path(trait_path));
+            }
+        } else {
+            for member in imp.items.iter().filter_map(|id| krate.index.get(id)) {
+                inherent_items.push(inline_signature(krate, member));
+            }
+        }
+    }
+    if !inherent_items.is_empty() {
+        let _ = writeln!(out, "\n## Methods\n");
+        for sig in inherent_items {
+            let _ = writeln!(out, "- `{sig}`");
+        }
+    }
+    if !trait_names.is_empty() {
+        trait_names.sort();
+        trait_names.dedup();
+        let traits = trait_names.join(", ");
+        let _ = writeln!(out, "\n## Trait Implementations\n\n{traits}");
     }
 }
 
@@ -812,51 +928,6 @@ fn inline_signature(krate: &Crate, item: &Item) -> String {
     render_signature(krate, item)
         .replace("\nwhere\n    ", " where ")
         .replace(",\n    ", ", ")
-}
-
-fn render_impl_methods(krate: &Crate, impl_ids: &[ItemId], out: &mut String) {
-    let mut inherent_items = Vec::new();
-    let mut trait_names = Vec::new();
-    let mut seen_traits = HashSet::new();
-
-    for impl_id in impl_ids {
-        let Some(impl_item) = krate.index.get(impl_id) else {
-            continue;
-        };
-        let ItemKind::Impl(imp) = &impl_item.inner else {
-            continue;
-        };
-        if let Some(trait_path) = &imp.trait_path {
-            if !imp.is_synthetic && imp.blanket_impl.is_none() {
-                let rendered = format_path(trait_path);
-                if seen_traits.insert(rendered.clone()) {
-                    trait_names.push(rendered);
-                }
-            }
-        } else {
-            for member_id in &imp.items {
-                if let Some(member) = krate.index.get(member_id) {
-                    inherent_items.push(inline_signature(krate, member));
-                }
-            }
-        }
-    }
-
-    if !inherent_items.is_empty() {
-        let _ = writeln!(out, "\n## Methods\n");
-        for sig in inherent_items {
-            let _ = writeln!(out, "- `{sig}`");
-        }
-    }
-
-    if !trait_names.is_empty() {
-        trait_names.sort();
-        let _ = writeln!(
-            out,
-            "\n## Trait Implementations\n\n{}",
-            trait_names.join(", ")
-        );
-    }
 }
 
 fn render_signature(krate: &Crate, item: &Item) -> String {

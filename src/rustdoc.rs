@@ -136,6 +136,8 @@ pub struct ItemSummary {
     pub crate_id: u32,
     /// Path segments from the crate root.
     pub path: Vec<String>,
+    /// Item kind tag (for example `"module"`, `"struct"`, `"trait"`).
+    pub kind: Option<String>,
 }
 
 /// A single item entry inside [`Crate::index`].
