@@ -41,7 +41,7 @@ MSYS2). Installer options: `--install-dir DIR`, `--version vX.Y.Z`,
 ### Cargo
 
 ```sh
-cargo install --locked --git https://github.com/snowmead/rust-docs-mcp --tag v1.1.0
+cargo install --locked --git https://github.com/snowmead/rust-docs-mcp --tag v1.2.0
 ```
 
 This needs Rust 1.100 or newer. It does not change your Claude Code settings.
