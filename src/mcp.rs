@@ -131,7 +131,7 @@ impl McpServer {
         }
     }
 
-    /// Look up one or more Rust items by path or item ID and return compact Markdown with signature, docs, methods, and optional source.
+    /// Look up one or more Rust items by path or item ID and return compact Markdown with signature, docs, methods, and optional source. A path returns every item sharing that path (for example a module and a macro or function); pass an item ID for a single item.
     #[tool]
     pub async fn get_item(
         &self,
