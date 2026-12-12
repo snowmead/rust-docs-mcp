@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2
+
+Published on crates.io: `cargo install --locked rust-docs-mcp`. Each final
+release tag now publishes the crate (#97). The code is the same as 1.2.1.
+
 ## 1.2.1
 
 Better "did you mean" (#91).
