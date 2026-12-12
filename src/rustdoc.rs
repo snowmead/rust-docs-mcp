@@ -128,6 +128,36 @@ pub struct Crate {
     pub paths: HashMap<ItemId, ItemSummary>,
 }
 
+/// Rustdoc item kind tag stored in [`Crate::paths`] summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SummaryKind {
+    Module,
+    ExternCrate,
+    Use,
+    Struct,
+    StructField,
+    Union,
+    Enum,
+    Variant,
+    Function,
+    TypeAlias,
+    Constant,
+    Trait,
+    TraitAlias,
+    Impl,
+    Static,
+    ExternType,
+    Macro,
+    ProcAttribute,
+    ProcDerive,
+    AssocConst,
+    AssocType,
+    Primitive,
+    Keyword,
+    Attribute,
+}
+
 /// Summary path entry from [`Crate::paths`].
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -136,6 +166,8 @@ pub struct ItemSummary {
     pub crate_id: u32,
     /// Path segments from the crate root.
     pub path: Vec<String>,
+    /// Rustdoc item kind tag when present in `paths`.
+    pub(crate) kind: Lenient<SummaryKind>,
 }
 
 /// A single item entry inside [`Crate::index`].

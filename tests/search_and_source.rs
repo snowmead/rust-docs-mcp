@@ -12,7 +12,7 @@ use rust_docs_mcp::cache_tools::SourceParam;
 use rust_docs_mcp::docs_rs::{DocsRsClient, Endpoints, SourceError};
 use rust_docs_mcp::domain::{CrateName, CrateVersion, VersionSpec};
 use rust_docs_mcp::mcp::{MAX_BATCH_ITEMS, McpServer, ToolError};
-use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_selector_all};
+use rust_docs_mcp::query::{IncludeSection, ItemSelector, resolve_item, resolve_selector_all};
 use rust_docs_mcp::rustdoc::{self, Span};
 use rust_docs_mcp::search::{
     DEFAULT_SEARCH_LIMIT, ItemKindFilter, SearchError, SearchIndex, SearchItemsParams, SearchMode,
@@ -387,6 +387,542 @@ fn path_lookup_returns_both_method_and_field_on_name_collision() {
     assert_eq!(all.len(), 2);
     assert_eq!(all[0].item.kind_tag(), "fn");
     assert_eq!(all[1].item.kind_tag(), "field");
+}
+
+#[tokio::test]
+async fn get_item_returns_every_item_sharing_a_path_and_keeps_id_and_single_unchanged() {
+    // Fixture covering namespace collisions, shadowing, and edge cases at one path:
+    // - `collide::dual`: module + fn + declarative macro + attribute proc macro (listed out of ID order in root.items)
+    // - `collide::attr`: external `use` listed BEFORE the module in `root.items` (`Helper` omitted from `paths`)
+    // - `collide::globbed`: module (`TYPE`) + glob-re-exported function (`VALUE`)
+    // - `collide::Shadowed` & `collide::utils`: outer items shadow same-namespace glob items in `inner`
+    // - `collide::Dup`: same external `use` target (#999) re-exported both directly and via glob
+    // - `collide::Widget`: `fn` (#12) has LOWER ID than `struct` (#13), plus inherent method `Widget::run`
+    // - `collide::OnlyOne`: single item (common case)
+    // - `collide::hidden_dual`: paths-only collision (#17, #18, #19 absent from `root.items`)
+    let json = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": { "id": 0, "name": "collide", "visibility": "public",
+                   "inner": { "module": { "items": [4, 2, 3, 1, 7, 5, 10, 8, 12, 13, 15, 20, 22, 25] } } },
+            "1": { "id": 1, "name": "dual", "visibility": "public", "docs": "Dual module.",
+                   "span": { "filename": "src/lib.rs", "begin": [1, 1], "end": [1, 15] },
+                   "inner": { "module": { "items": [] } } },
+            "2": { "id": 2, "name": "dual", "visibility": "public", "docs": "Dual function.",
+                   "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "3": { "id": 3, "name": "dual", "visibility": "public", "docs": "Dual declarative macro.",
+                   "inner": { "macro": "macro_rules! dual { () => {} }" } },
+            "4": { "id": 4, "name": "dual", "visibility": "public", "docs": "Dual attribute macro.",
+                   "inner": { "proc_macro": { "kind": "attr", "helpers": [] } } },
+            "5": { "id": 5, "name": "attr", "visibility": "public", "docs": "Attr module.",
+                   "inner": { "module": { "items": [6] } } },
+            "6": { "id": 6, "name": "Helper", "visibility": "public", "docs": "Inside attr module.",
+                   "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "7": { "id": 7, "name": null, "visibility": "public",
+                   "inner": { "use": { "source": "collide_macros::attr", "name": "attr", "id": 99, "is_glob": false } } },
+            "8": { "id": 8, "name": "globbed", "visibility": "public", "docs": "Globbed module.",
+                   "inner": { "module": { "items": [] } } },
+            "9": { "id": 9, "name": "globbed", "visibility": "public", "docs": "Globbed function.",
+                   "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "10": { "id": 10, "name": null, "visibility": "public",
+                    "inner": { "use": { "source": "inner", "name": "inner", "id": 11, "is_glob": true } } },
+            "11": { "id": 11, "name": "inner", "visibility": "default",
+                    "inner": { "module": { "items": [9, 21, 23, 26] } } },
+            "12": { "id": 12, "name": "Widget", "visibility": "public", "docs": "Widget constructor fn.",
+                    "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "13": { "id": 13, "name": "Widget", "visibility": "public", "docs": "Widget struct.",
+                    "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [14] } } },
+            "14": { "id": 14, "inner": { "impl": { "generics": {}, "for": { "resolved_path": { "path": "Widget", "id": 13 } }, "items": [16] } } },
+            "15": { "id": 15, "name": "OnlyOne", "visibility": "public", "docs": "Single item.",
+                    "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "16": { "id": 16, "name": "run", "visibility": "public", "docs": "Runs the widget.",
+                    "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "17": { "id": 17, "name": "hidden_dual", "visibility": "public", "docs": "Hidden fn.",
+                    "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "18": { "id": 18, "name": "hidden_dual", "visibility": "public", "docs": "Hidden macro.",
+                    "inner": { "macro": "macro_rules! hidden_dual { () => {} }" } },
+            "19": { "id": 19, "name": "hidden_dual", "visibility": "public", "docs": "Hidden module.",
+                    "inner": { "module": { "items": [] } } },
+            "20": { "id": 20, "name": "Shadowed", "visibility": "public", "docs": "Outer Shadowed.",
+                    "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "21": { "id": 21, "name": "Shadowed", "visibility": "public", "docs": "Inner Shadowed.",
+                    "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "22": { "id": 22, "name": "utils", "visibility": "public", "docs": "Outer utils module.",
+                    "inner": { "module": { "items": [] } } },
+            "23": { "id": 23, "name": "utils", "visibility": "public", "docs": "Inner utils module.",
+                    "inner": { "module": { "items": [24] } } },
+            "24": { "id": 24, "name": "Hidden", "visibility": "public", "docs": "Inside shadowed inner::utils.",
+                    "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "25": { "id": 25, "name": null, "visibility": "public",
+                    "inner": { "use": { "source": "ext::Dup", "name": "Dup", "id": 999, "is_glob": false } } },
+            "26": { "id": 26, "name": null, "visibility": "public",
+                    "inner": { "use": { "source": "ext::Dup", "name": "Dup", "id": 999, "is_glob": false } } }
+        },
+        "paths": {
+            "1": { "crate_id": 0, "path": ["collide", "dual"], "kind": "module" },
+            "2": { "crate_id": 0, "path": ["collide", "dual"], "kind": "function" },
+            "3": { "crate_id": 0, "path": ["collide", "dual"], "kind": "macro" },
+            "4": { "crate_id": 0, "path": ["collide", "dual"], "kind": "proc_attribute" },
+            "5": { "crate_id": 0, "path": ["collide", "attr"], "kind": "module" },
+            "8": { "crate_id": 0, "path": ["collide", "globbed"], "kind": "module" },
+            "9": { "crate_id": 0, "path": ["collide", "inner", "globbed"], "kind": "function" },
+            "12": { "crate_id": 0, "path": ["collide", "Widget"], "kind": "function" },
+            "13": { "crate_id": 0, "path": ["collide", "Widget"], "kind": "struct" },
+            "15": { "crate_id": 0, "path": ["collide", "OnlyOne"], "kind": "struct" },
+            "17": { "crate_id": 0, "path": ["collide", "hidden_dual"], "kind": "function" },
+            "18": { "crate_id": 0, "path": ["collide", "hidden_dual"], "kind": "macro" },
+            "19": { "crate_id": 0, "path": ["collide", "hidden_dual"], "kind": "module" },
+            "20": { "crate_id": 0, "path": ["collide", "Shadowed"], "kind": "struct" },
+            "21": { "crate_id": 0, "path": ["collide", "inner", "Shadowed"], "kind": "struct" },
+            "22": { "crate_id": 0, "path": ["collide", "utils"], "kind": "module" },
+            "23": { "crate_id": 0, "path": ["collide", "inner", "utils"], "kind": "module" },
+            "99": { "crate_id": 1, "path": ["collide_macros", "attr"], "kind": "proc_attribute" },
+            "999": { "crate_id": 1, "path": ["ext", "Dup"], "kind": "struct" }
+        }
+    }"#;
+
+    let cache_dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let name: CrateName = "collide".parse().unwrap();
+    let version = CrateVersion::new("0.1.0".parse().unwrap());
+    let json_path = cache.crate_json_path(&name, &version);
+    write_atomic(&json_path, json).unwrap();
+
+    // Seed a source file for `collide::dual` (item #1 has a span; #2-#4 have `span: None`).
+    let src_file = json_path.with_file_name("source").join("src/lib.rs");
+    fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+    fs::write(&src_file, "pub mod dual {}\n").unwrap();
+
+    let server = McpServer::new(cache, DocsRsClient::new().unwrap());
+    let lookup = |path: &str| {
+        let mut p = get_item_params("collide", path);
+        p.version = Some("0.1.0".to_owned());
+        server.lookup_item(p)
+    };
+
+    // 1. Module + fn + macro + attribute macro at one path all appear in one response.
+    let dual = lookup("collide::dual").await.unwrap();
+    assert!(dual.contains("pub mod dual"), "missing module:\n{dual}");
+    assert!(dual.contains("pub fn dual()"), "missing fn:\n{dual}");
+    assert!(dual.contains("macro_rules! dual"), "missing macro:\n{dual}");
+    assert!(dual.contains("#[dual]"), "missing attr macro:\n{dual}");
+    assert_eq!(dual.matches("\n\n---\n\n").count(), 3, "got:\n{dual}");
+
+    // 2. Module + external re-export (`tracing::instrument` / `sqlx::query` shape).
+    let attr = lookup("collide::attr").await.unwrap();
+    assert!(attr.contains("pub mod attr"), "missing module:\n{attr}");
+    assert!(
+        attr.contains("pub use collide_macros::attr;"),
+        "missing external re-export:\n{attr}"
+    );
+
+    // Intermediate segment descends into `#5` past `#7` (`Helper` is absent from `paths`).
+    let helper = lookup("collide::attr::Helper").await.unwrap();
+    assert!(helper.contains("pub struct Helper;"), "got:\n{helper}");
+
+    // Missing child of `collide::attr` stops in `mod attr`, not the external re-export.
+    let missing_err = lookup("collide::attr::Missing")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !missing_err.contains("collide_macros"),
+        "unexpected re-export hint:\n{missing_err}"
+    );
+
+    // 3. Direct module + glob-re-exported function in different namespaces both resolve,
+    // while same-namespace direct items shadow glob-re-exported types and modules.
+    let globbed = lookup("collide::globbed").await.unwrap();
+    assert!(globbed.contains("pub mod globbed"), "got:\n{globbed}");
+    assert!(globbed.contains("pub fn globbed()"), "got:\n{globbed}");
+
+    let shadowed = lookup("collide::Shadowed").await.unwrap();
+    assert!(shadowed.contains("Outer Shadowed."), "got:\n{shadowed}");
+    assert!(!shadowed.contains("Inner Shadowed."), "got:\n{shadowed}");
+    assert!(!shadowed.contains("\n\n---\n\n"), "got:\n{shadowed}");
+
+    let shadowed_sub = lookup("collide::utils::Hidden").await;
+    assert!(
+        matches!(shadowed_sub, Err(ToolError::Query(_))),
+        "shadowed inner::utils::Hidden should not resolve: {shadowed_sub:?}"
+    );
+
+    // External `use` re-exported both directly and via glob deduplicates by target ID.
+    let dup = lookup("collide::Dup").await.unwrap();
+    assert!(dup.contains("pub use ext::Dup;"), "got:\n{dup}");
+    assert!(!dup.contains("\n\n---\n\n"), "duplicate re-export:\n{dup}");
+
+    // 4. Lower-ID `fn Widget` (#12) + `struct Widget` (#13): both resolve, and
+    // `Widget::run` iterates past `#12` to find the method on `#13`.
+    let widget = lookup("collide::Widget").await.unwrap();
+    assert!(widget.contains("pub struct Widget;"), "got:\n{widget}");
+    assert!(widget.contains("pub fn Widget()"), "got:\n{widget}");
+    let run = lookup("collide::Widget::run").await.unwrap();
+    assert!(run.contains("pub fn run()"), "got:\n{run}");
+
+    // 5. Common single-item case stays compact with no separator.
+    let single = lookup("collide::OnlyOne").await.unwrap();
+    assert!(single.contains("pub struct OnlyOne;"), "got:\n{single}");
+    assert!(!single.contains("\n\n---\n\n"), "got:\n{single}");
+
+    // 6. Lookup by numeric ID returns only that single item.
+    let by_id = lookup("#4").await.unwrap();
+    assert!(by_id.contains("#[dual]"), "got:\n{by_id}");
+    assert!(!by_id.contains("pub mod dual"), "got:\n{by_id}");
+    assert!(!by_id.contains("\n\n---\n\n"), "got:\n{by_id}");
+
+    // 7. Source-only lookup returns available spans on partial success and fails when none succeed.
+    let source_only_lookup = |path: &str| {
+        let mut p = get_item_params("collide", path);
+        p.version = Some("0.1.0".to_owned());
+        p.include = Some(vec![IncludeSection::Source]);
+        server.lookup_item(p)
+    };
+    let src_md = source_only_lookup("collide::dual").await.unwrap();
+    assert!(src_md.contains("1 | pub mod dual {}"), "got:\n{src_md}");
+    assert!(matches!(
+        source_only_lookup("collide::Widget").await,
+        Err(ToolError::SourceRead(_))
+    ));
+    assert!(matches!(
+        source_only_lookup("collide::OnlyOne").await,
+        Err(ToolError::SourceRead(_))
+    ));
+
+    // 8. Determinism across out-of-order `root.items` AND `krate.paths`-only `HashMap` scans.
+    for (path, expected_ids) in [
+        ("collide::dual", vec![1u32, 2, 3, 4]),
+        ("collide::hidden_dual", vec![17u32, 18, 19]),
+    ] {
+        for _ in 0..8 {
+            let krate = rustdoc::parse_bytes(json).unwrap();
+            let sel: ItemSelector = path.parse().unwrap();
+            let ids: Vec<u32> = resolve_selector_all(&krate, &name, &version, &sel, None)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.item.id.as_u32())
+                .collect();
+            assert_eq!(ids, expected_ids, "non-deterministic order for `{path}`");
+        }
+    }
+
+    // 9. `resolve_item` prefers modules, then local type-namespace items (even over lower-ID
+    // local functions), then other local items, then definite type-namespace `Use` over
+    // unknown/macro `Use`; `Reexports::nearest` tie-breaks unknown-kind `Use` behind local types.
+    let collide_krate = rustdoc::parse_bytes(json).unwrap();
+    assert_eq!(
+        resolve_item(
+            &collide_krate,
+            &name,
+            &version,
+            &"collide::Widget".parse().unwrap(),
+        )
+        .unwrap()
+        .item
+        .kind_tag(),
+        "struct"
+    );
+
+    let precedence = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": { "id": 0, "name": "demo", "inner": { "module": { "items": [1, 2, 3, 4, 5, 6, 7, 8] } } },
+            "1": { "id": 1, "name": "sub", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "2": { "id": 2, "name": "sub", "inner": { "module": { "items": [] } } },
+            "3": { "id": 3, "name": null, "inner": { "use": { "source": "demo_derive::Serialize", "name": "Serialize", "id": 90, "is_glob": false } } },
+            "4": { "id": 4, "name": "Serialize", "inner": { "trait": { "items": [], "generics": {}, "bounds": [] } } },
+            "5": { "id": 5, "name": null, "inner": { "use": { "source": "ext_unknown::UnknownFirst", "name": "UnknownFirst", "id": 91, "is_glob": false } } },
+            "6": { "id": 6, "name": "UnknownFirst", "inner": { "trait": { "items": [], "generics": {}, "bounds": [] } } },
+            "7": { "id": 7, "name": null, "inner": { "use": { "source": "stripped::DualUse", "name": "DualUse", "id": 92, "is_glob": false } } },
+            "8": { "id": 8, "name": null, "inner": { "use": { "source": "ext_mod::DualUse", "name": "DualUse", "id": 93, "is_glob": false } } }
+        },
+        "paths": {
+            "1": { "crate_id": 0, "path": ["demo", "sub"], "kind": "function" },
+            "2": { "crate_id": 0, "path": ["demo", "sub"], "kind": "module" },
+            "4": { "crate_id": 0, "path": ["demo", "Serialize"], "kind": "trait" },
+            "6": { "crate_id": 0, "path": ["demo", "UnknownFirst"], "kind": "trait" },
+            "90": { "crate_id": 1, "path": ["demo_derive", "Serialize"], "kind": "proc_derive" },
+            "91": { "crate_id": 1, "path": ["ext_unknown", "UnknownFirst"] },
+            "93": { "crate_id": 1, "path": ["ext_mod", "DualUse"], "kind": "module" }
+        }
+    }"#;
+    let krate = rustdoc::parse_bytes(precedence).unwrap();
+    let demo_name: CrateName = "demo".parse().unwrap();
+    let demo_err =
+        |path: &str| match resolve_item(&krate, &demo_name, &version, &path.parse().unwrap()) {
+            Ok(found) => panic!("unexpected match: {}", found.path),
+            Err(err) => err.to_string(),
+        };
+    assert_eq!(
+        resolve_item(&krate, &demo_name, &version, &"demo::sub".parse().unwrap())
+            .unwrap()
+            .item
+            .kind_tag(),
+        "module"
+    );
+    assert_eq!(
+        resolve_item(
+            &krate,
+            &demo_name,
+            &version,
+            &"demo::Serialize".parse().unwrap()
+        )
+        .unwrap()
+        .item
+        .kind_tag(),
+        "trait"
+    );
+    // Earlier unknown-kind `Use` (#5, survives NS_TYPE filter) loses tie-break to local trait (#6).
+    let unknown_miss = demo_err("demo::UnknownFirst::missing");
+    assert!(
+        !unknown_miss.contains("ext_unknown"),
+        "unexpected re-export hint for local trait:\n{unknown_miss}"
+    );
+    // Definite `NS_TYPE` `Use` (#8) beats earlier unknown/stripped `Use` (#7) in both
+    // `resolve_item` and `Reexports::nearest`.
+    assert_eq!(
+        resolve_item(
+            &krate,
+            &demo_name,
+            &version,
+            &"demo::DualUse".parse().unwrap()
+        )
+        .unwrap()
+        .item
+        .id
+        .as_u32(),
+        8
+    );
+    let dual_use_miss = demo_err("demo::DualUse::missing");
+    assert!(
+        dual_use_miss.contains("`ext_mod::DualUse::*`"),
+        "expected definite NS_TYPE use hint:\n{dual_use_miss}"
+    );
+}
+
+#[test]
+fn same_path_namespace_shadowing_diamond_globs_and_reexport_hints() {
+    let json = br#"{
+        "root": 0,
+        "format_version": 61,
+        "index": {
+            "0": { "id": 0, "name": "ns", "visibility": "public",
+                   "inner": { "module": { "items": [
+                       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                       61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 91
+                   ] } } },
+
+            "1": { "id": 1, "inner": { "use": { "source": "a", "name": "a", "id": 30, "is_glob": true } } },
+            "2": { "id": 2, "inner": { "use": { "source": "b", "name": "b", "id": 31, "is_glob": true } } },
+            "3": { "id": 3, "inner": { "use": { "source": "inner", "name": "inner", "id": 40, "is_glob": true } } },
+            "4": { "id": 4, "inner": { "use": { "source": "E", "name": "E", "id": 50, "is_glob": true } } },
+            "5": { "id": 5, "inner": { "use": { "source": "ext_glob", "name": "ext_glob", "id": 900, "is_glob": true } } },
+
+            "6": { "id": 6, "name": "UnitVal", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "7": { "id": 7, "name": "PlainVal", "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": false } }, "generics": {}, "impls": [] } } },
+            "8": { "id": 8, "name": "mac", "docs": "Outer macro.", "inner": { "macro": "macro_rules! mac { () => {} }" } },
+
+            "9": { "id": 9, "name": "UnitVar", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "10": { "id": 10, "name": "PlainUnit", "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": false } }, "generics": {}, "impls": [] } } },
+            "11": { "id": 11, "name": "StructVar", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "12": { "id": 12, "name": "StructShadow", "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": false } }, "generics": {}, "impls": [] } } },
+
+            "13": { "id": 13, "inner": { "use": { "source": "ext::ext_mod", "name": "ext_mod", "id": 901, "is_glob": false } } },
+            "14": { "id": 14, "inner": { "use": { "source": "ext::ext_attr", "name": "ext_attr", "id": 902, "is_glob": false } } },
+            "15": { "id": 15, "inner": { "use": { "source": "ext::unknown_ext", "name": "unknown_ext", "id": 903, "is_glob": false } } },
+            "16": { "id": 16, "name": "outer_mod", "inner": { "module": { "items": [] } } },
+
+            "17": { "id": 17, "inner": { "use": { "source": "crate", "name": "v1", "id": 0, "is_glob": false } } },
+            "18": { "id": 18, "name": "Client", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+
+            "19": { "id": 19, "name": "span", "inner": { "macro": "macro_rules! span { () => {} }" } },
+            "20": { "id": 20, "inner": { "use": { "source": "ext_core::span", "name": "span", "id": 904, "is_glob": false } } },
+            "21": { "id": 21, "name": "only_fn", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "22": { "id": 22, "inner": { "use": { "source": "ext_macros::attr_only", "name": "attr_only", "id": 906, "is_glob": false } } },
+
+            "30": { "id": 30, "name": "a", "inner": { "module": { "items": [33, 34] } } },
+            "31": { "id": 31, "name": "b", "inner": { "module": { "items": [35] } } },
+            "32": { "id": 32, "name": "leaf", "inner": { "module": { "items": [36, 37, 38] } } },
+            "33": { "id": 33, "name": "Shared", "docs": "From a.", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "34": { "id": 34, "inner": { "use": { "source": "leaf", "name": "leaf", "id": 32, "is_glob": true } } },
+            "35": { "id": 35, "inner": { "use": { "source": "leaf", "name": "leaf", "id": 32, "is_glob": true } } },
+            "36": { "id": 36, "name": "Shared", "docs": "From leaf.", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "37": { "id": 37, "inner": { "use": { "source": "a", "name": "a", "id": 30, "is_glob": true } } },
+            "38": { "id": 38, "inner": { "use": { "source": "crate", "name": "ns", "id": 0, "is_glob": true } } },
+
+            "40": { "id": 40, "name": "inner", "inner": { "module": { "items": [
+                41, 42, 43, 44, 45, 46, 48, 49, 60, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83
+            ] } } },
+            "41": { "id": 41, "name": "UnitVal", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "42": { "id": 42, "name": "PlainVal", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "43": { "id": 43, "name": "mac", "docs": "Inner macro.", "inner": { "macro": "macro_rules! mac { () => {} }" } },
+            "44": { "id": 44, "name": "mac", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "45": { "id": 45, "name": "mac", "inner": { "module": { "items": [] } } },
+            "46": { "id": 46, "name": "ext_mod", "inner": { "module": { "items": [47] } } },
+            "47": { "id": 47, "name": "Hidden", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "48": { "id": 48, "name": "ext_attr", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "49": { "id": 49, "name": "unknown_ext", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "60": { "id": 60, "inner": { "use": { "source": "ext::outer_mod", "name": "outer_mod", "id": 905, "is_glob": false } } },
+
+            "50": { "id": 50, "name": "E", "inner": { "enum": { "generics": {}, "variants": [51, 52, 53, 54, 55, 56], "impls": [] } } },
+            "51": { "id": 51, "name": "UnitVar", "inner": { "variant": { "kind": "plain" } } },
+            "52": { "id": 52, "name": "PlainUnit", "inner": { "variant": { "kind": "plain" } } },
+            "53": { "id": 53, "name": "StructVar", "inner": { "variant": { "kind": { "struct": { "fields": [], "has_stripped_fields": false } } } } },
+            "54": { "id": 54, "name": "StructShadow", "inner": { "variant": { "kind": { "struct": { "fields": [], "has_stripped_fields": false } } } } },
+            "55": { "id": 55, "name": "ExtOk", "inner": { "variant": { "kind": "plain" } } },
+            "56": { "id": 56, "name": "ShadowedUnit", "inner": { "variant": { "kind": "plain" } } },
+
+            "61": { "id": 61, "inner": { "use": { "source": "ext::ExtStruct", "name": "ExtStruct", "id": 907, "is_glob": false } } },
+            "62": { "id": 62, "name": "PlainVsExtStruct", "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": false } }, "generics": {}, "impls": [] } } },
+            "63": { "id": 63, "name": "UnitVsExtStruct", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [] } } },
+            "64": { "id": 64, "inner": { "use": { "source": "ext::ext_fn", "name": "ext_fn", "id": 908, "is_glob": false } } },
+            "65": { "id": 65, "name": "outer_fn", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "66": { "id": 66, "inner": { "use": { "source": "ext::ExtOk", "name": "ExtOk", "id": 911, "is_glob": false } } },
+            "67": { "id": 67, "name": "ShadowedUnit", "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": false } }, "generics": {}, "impls": [] } } },
+            "68": { "id": 68, "name": "NoMethodLeak", "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": false } }, "generics": {}, "impls": [] } } },
+            "69": { "id": 69, "inner": { "use": { "source": "defs::PrivTuple", "name": "PrivTuple", "id": 85, "is_glob": false } } },
+            "70": { "id": 70, "name": "PrivTupleGlob", "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": false } }, "generics": {}, "impls": [] } } },
+            "71": { "id": 71, "inner": { "use": { "source": "defs::PubTuple", "name": "PubTuple", "id": 86, "is_glob": false } } },
+            "72": { "id": 72, "name": "mac_shadow_ext", "inner": { "macro": "macro_rules! mac_shadow_ext { () => {} }" } },
+
+            "73": { "id": 73, "name": "ExtStruct", "inner": { "module": { "items": [] } } },
+            "74": { "id": 74, "name": "ExtStruct", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "75": { "id": 75, "inner": { "use": { "source": "ext::PlainVsExtStruct", "name": "PlainVsExtStruct", "id": 909, "is_glob": false } } },
+            "76": { "id": 76, "inner": { "use": { "source": "ext::UnitVsExtStruct", "name": "UnitVsExtStruct", "id": 910, "is_glob": false } } },
+            "77": { "id": 77, "name": "ext_fn", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "78": { "id": 78, "inner": { "use": { "source": "ext::outer_fn", "name": "outer_fn", "id": 912, "is_glob": false } } },
+            "79": { "id": 79, "name": "ext_attr", "inner": { "macro": "macro_rules! ext_attr { () => {} }" } },
+            "80": { "id": 80, "inner": { "use": { "source": "ext::mac_shadow_ext", "name": "mac_shadow_ext", "id": 913, "is_glob": false } } },
+            "81": { "id": 81, "name": "NoMethodLeak", "inner": { "struct": { "kind": "unit", "generics": {}, "impls": [88] } } },
+            "82": { "id": 82, "name": "PrivTuple", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "83": { "id": 83, "name": "PrivTupleGlob", "inner": { "struct": { "kind": { "tuple": [null] }, "generics": {}, "impls": [] } } },
+
+            "84": { "id": 84, "name": "PubTuple", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "85": { "id": 85, "name": "PrivTuple", "inner": { "struct": { "kind": { "tuple": [null] }, "generics": {}, "impls": [] } } },
+            "86": { "id": 86, "name": "PubTuple", "inner": { "struct": { "kind": { "tuple": [87] }, "generics": {}, "impls": [] } } },
+            "87": { "id": 87, "name": "0", "visibility": "public", "inner": { "struct_field": { "primitive": "u32" } } },
+            "88": { "id": 88, "inner": { "impl": { "generics": {}, "for": { "resolved_path": { "path": "NoMethodLeak", "id": 81 } }, "items": [89] } } },
+            "89": { "id": 89, "name": "leaked", "inner": { "function": { "sig": { "inputs": [], "output": null }, "generics": {}, "header": {} } } },
+            "90": { "id": 90, "name": "builders", "inner": { "module": { "items": [84] } } },
+            "91": { "id": 91, "inner": { "use": { "source": "builders", "name": "builders", "id": 90, "is_glob": true } } }
+        },
+        "paths": {
+            "900": { "crate_id": 1, "path": ["ext_glob"], "kind": "module" },
+            "901": { "crate_id": 1, "path": ["ext", "ext_mod"], "kind": "module" },
+            "902": { "crate_id": 1, "path": ["ext", "ext_attr"], "kind": "proc_attribute" },
+            "903": { "crate_id": 1, "path": ["ext", "unknown_ext"] },
+            "904": { "crate_id": 1, "path": ["ext_core", "span"], "kind": "module" },
+            "905": { "crate_id": 1, "path": ["ext", "outer_mod"], "kind": "module" },
+            "906": { "crate_id": 1, "path": ["ext_macros", "attr_only"], "kind": "proc_attribute" },
+            "907": { "crate_id": 1, "path": ["ext", "ExtStruct"], "kind": "struct" },
+            "908": { "crate_id": 1, "path": ["ext", "ext_fn"], "kind": "function" },
+            "909": { "crate_id": 1, "path": ["ext", "PlainVsExtStruct"], "kind": "struct" },
+            "910": { "crate_id": 1, "path": ["ext", "UnitVsExtStruct"], "kind": "struct" },
+            "911": { "crate_id": 1, "path": ["ext", "ExtOk"], "kind": "module" },
+            "912": { "crate_id": 1, "path": ["ext", "outer_fn"], "kind": "function" },
+            "913": { "crate_id": 1, "path": ["ext", "mac_shadow_ext"], "kind": "proc_attribute" }
+        }
+    }"#;
+    let krate = rustdoc::parse_bytes(json).unwrap();
+    let name: CrateName = "ns".parse().unwrap();
+    let version = CrateVersion::new("0.1.0".parse().unwrap());
+    let ids = |path: &str| -> Vec<u32> {
+        let sel: ItemSelector = path.parse().unwrap();
+        resolve_selector_all(&krate, &name, &version, &sel, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.item.id.as_u32())
+            .collect()
+    };
+    let resolve_err = |path: &str| -> String {
+        match resolve_item(&krate, &name, &version, &path.parse().unwrap()) {
+            Ok(found) => panic!("unexpected match: {}", found.path),
+            Err(err) => err.to_string(),
+        }
+    };
+
+    // 1. Diamond glob + glob cycle (`a` shadows `leaf::Shared`, `b` exposes `leaf::Shared`).
+    assert_eq!(ids("ns::Shared"), vec![33, 36]);
+
+    // 2. Unit struct shadows globbed `fn` (`TYPE | VALUE`); plain struct coexists (`TYPE` only).
+    assert_eq!(ids("ns::UnitVal"), vec![6]);
+    assert_eq!(ids("ns::PlainVal"), vec![7, 42]);
+
+    // 3. Direct macro shadows globbed macro (`MACRO`) without shadowing globbed `fn` or `mod`.
+    assert_eq!(ids("ns::mac"), vec![8, 44, 45]);
+
+    // 4. Glob-imported enum variants follow Rust's `Plain` (`TYPE | VALUE`) vs `Struct` (`TYPE`) split.
+    assert_eq!(ids("ns::UnitVar"), vec![9]);
+    assert_eq!(ids("ns::PlainUnit"), vec![10, 52]);
+    assert_eq!(ids("ns::StructVar"), vec![11, 53]);
+    assert_eq!(ids("ns::StructShadow"), vec![12]);
+
+    // 5. External `use` items derive `NamespaceMasks` from `ItemSummary::kind`:
+    // - `module` shadows globbed module (and blocks descent) and is shadowed by outer module.
+    assert_eq!(ids("ns::ext_mod"), vec![13]);
+    assert!(resolve_err("ns::ext_mod::Hidden").contains("not found"));
+    assert_eq!(ids("ns::outer_mod"), vec![16]);
+    // - `struct` (`definite: TYPE, possible: TYPE | VALUE`): shadows globbed module (#73) while
+    //   coexisting with globbed fn (#74); globbed external struct survives outer plain struct
+    //   (#62) and is shadowed by outer unit struct (#63).
+    assert_eq!(ids("ns::ExtStruct"), vec![61, 74]);
+    assert_eq!(ids("ns::PlainVsExtStruct"), vec![62, 75]);
+    assert_eq!(ids("ns::UnitVsExtStruct"), vec![63]);
+    // - `function` (`VALUE`): shadows globbed fn (#77), is shadowed by outer fn (#65), and is
+    //   skipped by `Reexports::nearest`.
+    assert_eq!(ids("ns::ext_fn"), vec![64]);
+    assert_eq!(ids("ns::outer_fn"), vec![65]);
+    assert!(resolve_err("ns::ext_fn::Missing").contains("`ext_glob::*`"));
+    // - `proc_attribute` (`MACRO`): coexists with globbed fn (#48), shadows globbed macro (#79),
+    //   and a globbed `proc_attribute` (#80) is shadowed by an outer macro (#72).
+    assert_eq!(ids("ns::ext_attr"), vec![14, 48]);
+    assert_eq!(ids("ns::mac_shadow_ext"), vec![72]);
+    // - omitted `kind` (`definite: 0, possible: ALL`) coexists with globbed fn (#49).
+    assert_eq!(ids("ns::unknown_ext"), vec![15, 49]);
+
+    // 6. Effective unshadowed masks propagate to `Reexports::nearest`, `resolve_item`, and
+    // associated-item parent filtering:
+    // - `ExtOk` (#66 `module` `Use`) shadows `E::ExtOk` (#55 plain variant) in `NS_TYPE`, so
+    //   `#55` has only `NS_VALUE` left and cannot suppress `ext::ExtOk::*`.
+    assert!(resolve_err("ns::ExtOk::Missing").contains("`ext::ExtOk::*`"));
+    // - Higher-ID direct plain struct `ShadowedUnit` (#67) beats lower-ID globbed variant (#56)
+    //   whose `NS_TYPE` was shadowed.
+    assert_eq!(
+        resolve_item(
+            &krate,
+            &name,
+            &version,
+            &"ns::ShadowedUnit".parse().unwrap(),
+        )
+        .unwrap()
+        .item
+        .id
+        .as_u32(),
+        67
+    );
+    // - Methods on globbed unit struct `NoMethodLeak` (#81) shadowed in `NS_TYPE` by direct
+    //   plain struct (#68) do not leak via `ns::NoMethodLeak::leaked`.
+    assert!(resolve_err("ns::NoMethodLeak::leaked").contains("not found"));
+
+    // 7. Private-field tuple structs export `NS_TYPE` only across `use`/glob boundaries,
+    // while all-public tuple structs export `NS_TYPE | NS_VALUE`.
+    assert_eq!(ids("ns::PrivTuple"), vec![82, 85]);
+    assert_eq!(ids("ns::PrivTupleGlob"), vec![70]);
+    assert_eq!(ids("ns::PubTuple"), vec![86]);
+
+    // 8. Self-aliased module (`pub use crate as v1`) resolves nested items cleanly.
+    assert_eq!(ids("ns::v1::Client"), vec![18]);
+
+    // 9. `Reexports::nearest` skips value/macro items so external `use` and glob hints survive.
+    assert!(resolve_err("ns::span::Missing").contains("`ext_core::span::*`"));
+    assert!(resolve_err("ns::only_fn::Missing").contains("`ext_glob::*`"));
+    let attr_err = resolve_err("ns::attr_only::Missing");
+    assert!(
+        attr_err.contains("`ext_glob::*`") && !attr_err.contains("ext_macros"),
+        "expected glob fallback past external proc_attribute use:\n{attr_err}"
+    );
 }
 
 #[test]
