@@ -254,11 +254,6 @@ struct RenderedItems {
     markdown: String,
 }
 
-struct RenderedItem {
-    path: String,
-    markdown: String,
-}
-
 impl McpServer {
     async fn run_search_structured(
         &self,
@@ -633,6 +628,7 @@ fn render_targets_blocking(
     let sections = sections.as_slice();
     let source_fetch_err = source_fetch_err.as_deref();
     let want_source = sections.contains(&IncludeSection::Source);
+    let source_only = want_source && sections.iter().all(|s| *s == IncludeSection::Source);
     let mut reader = want_source.then(|| {
         let roots = source::slot_source_roots(cache, &loaded.target.slot);
         SourceReader::new(
@@ -649,29 +645,64 @@ fn render_targets_blocking(
     let mut any_ok = false;
 
     for (raw, parsed) in raw_targets.into_iter().zip(parsed_targets) {
-        let (label, res) = match parsed {
+        let (label, res): (String, Result<Vec<(String, String)>, ToolError>) = match parsed {
             Err(err) => (raw, Err(err.into())),
             Ok(selector) => {
                 let label = selector.to_string();
-                let rendered = render_selector(
-                    &loaded,
+                let id_paths = matches!(selector, ItemSelector::Id(_))
+                    .then(|| loaded.krate.search_index(&loaded.target.name).id_paths());
+                let rendered = query::resolve_selector_all(
+                    &loaded.krate,
+                    &loaded.target.name,
+                    &loaded.target.version,
                     &selector,
-                    sections,
-                    ctx_lines,
-                    source_fetch_err,
-                    reader.as_mut(),
-                );
+                    id_paths,
+                )
+                .map_err(ToolError::from)
+                .and_then(|resolved_items| {
+                    let mut out = Vec::with_capacity(resolved_items.len());
+                    for resolved in resolved_items {
+                        let mut md = query::render_item(
+                            &loaded.krate,
+                            &loaded.target.name,
+                            &loaded.target.version,
+                            &resolved,
+                            sections,
+                        );
+                        if let Some(source_reader) = reader.as_mut() {
+                            let res = source_reader
+                                .read_span(resolved.item.span.as_ref(), ctx_lines)
+                                .map_err(|err| match (err, source_fetch_err) {
+                                    (SourceReadError::Unavailable { reason }, Some(hint)) => {
+                                        SourceReadError::Unavailable {
+                                            reason: format!("{reason}; {hint}"),
+                                        }
+                                    }
+                                    (err, _) => err,
+                                });
+                            match res {
+                                Ok(src) => md.push_str(&format!("\n\n{src}")),
+                                Err(err) if source_only => return Err(err.into()),
+                                Err(err) => md.push_str(&format!(
+                                    "\n\n## Source\n\n*Source unavailable: {err}*"
+                                )),
+                            }
+                        }
+                        out.push((resolved.path, md));
+                    }
+                    Ok(out)
+                });
                 (label, rendered)
             }
         };
         match res {
             Ok(items) => {
                 any_ok = true;
-                for item in items {
-                    if !canonical_paths.contains(&item.path) {
-                        canonical_paths.push(item.path);
+                for (path, md) in items {
+                    if !canonical_paths.contains(&path) {
+                        canonical_paths.push(path);
                     }
-                    blocks.push(item.markdown);
+                    blocks.push(md);
                 }
             }
             Err(err) if !is_batch => return Err(err),
@@ -692,75 +723,6 @@ fn render_targets_blocking(
         canonical_paths,
         markdown: blocks.join("\n\n---\n\n"),
     })
-}
-
-fn render_selector(
-    loaded: &LoadedCrate,
-    selector: &ItemSelector,
-    sections: &[IncludeSection],
-    ctx_lines: usize,
-    source_fetch_err: Option<&str>,
-    mut reader: Option<&mut SourceReader>,
-) -> Result<Vec<RenderedItem>, ToolError> {
-    let id_paths = matches!(selector, ItemSelector::Id(_))
-        .then(|| loaded.krate.search_index(&loaded.target.name).id_paths());
-    let resolved_items = query::resolve_selector_all(
-        &loaded.krate,
-        &loaded.target.name,
-        &loaded.target.version,
-        selector,
-        id_paths,
-    )?;
-
-    let mut out = Vec::with_capacity(resolved_items.len());
-    let mut any_source_ok = false;
-    let mut first_source_err: Option<ToolError> = None;
-
-    for resolved in resolved_items {
-        let mut markdown = query::render_item(
-            &loaded.krate,
-            &loaded.target.name,
-            &loaded.target.version,
-            &resolved,
-            sections,
-        );
-        if let Some(source_reader) = reader.as_deref_mut() {
-            let res = source_reader
-                .read_span(resolved.item.span.as_ref(), ctx_lines)
-                .map_err(|err| match (err, source_fetch_err) {
-                    (SourceReadError::Unavailable { reason }, Some(hint)) => {
-                        SourceReadError::Unavailable {
-                            reason: format!("{reason}; {hint}"),
-                        }
-                    }
-                    (err, _) => err,
-                });
-            match res {
-                Ok(src) => {
-                    any_source_ok = true;
-                    markdown.push_str(&format!("\n\n{src}"));
-                }
-                Err(err) => {
-                    markdown.push_str(&format!("\n\n## Source\n\n*Source unavailable: {err}*"));
-                    if first_source_err.is_none() {
-                        first_source_err = Some(err.into());
-                    }
-                }
-            }
-        }
-        out.push(RenderedItem {
-            path: resolved.path,
-            markdown,
-        });
-    }
-
-    if !any_source_ok
-        && sections.iter().all(|s| *s == IncludeSection::Source)
-        && let Some(err) = first_source_err
-    {
-        return Err(err);
-    }
-    Ok(out)
 }
 
 #[tool_handler(router = self.tool_router)]

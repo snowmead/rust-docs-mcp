@@ -7,8 +7,8 @@ use crate::rustdoc::{
     Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, FunctionHeader,
     FunctionSignature, GenericArg, GenericArgs, GenericBound, GenericParam, GenericParamKind,
     Generics, Item, ItemId, ItemKind, LOCAL_CRATE_ID, Lenient, MacroKind, Module, Path,
-    PreciseCapturingArg, StructKind, SummaryKind, Term, TraitBoundModifier, Type, Use, VariantKind,
-    Visibility, WherePredicate,
+    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, Use, VariantKind, Visibility,
+    WherePredicate,
 };
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -110,11 +110,12 @@ pub struct Reexports {
 
 impl Reexports {
     /// Collects the re-exports of other crates at the point where `segments` stops resolving:
-    /// a re-exported module on the path (`pub use other::stream`), or the glob re-exports
+    /// re-exported items on the path (`pub use other::stream`), or the glob re-exports
     /// (`pub use other::*`) of the last module reached.
     ///
-    /// A path that stops inside a local type-namespace item gets none (its members are
-    /// local); local value and macro items are skipped because they cannot own `::child` paths.
+    /// A path that stops inside a local type gets none (its members are local). Local
+    /// functions, constants, statics, and macros are skipped because they cannot own
+    /// `::child` paths.
     fn nearest(krate: &Crate, segments: &[String]) -> Self {
         let Some(mut current) = krate.index.get(&krate.root) else {
             return Self::default();
@@ -130,23 +131,46 @@ impl Reexports {
                 .map(|summary| summary.path.join("::"))
         };
         for seg in segments.iter().skip(1) {
-            // `find_module_children` yields a `use` item when its target is not in `index`.
-            if let ItemKind::Use(import) = &current.inner {
-                return Self {
-                    sources: external(import).into_iter().collect(),
-                };
-            }
             let ItemKind::Module(module) = &current.inner else {
                 break;
             };
             let children = find_module_children(krate, module, current.id, seg);
-            if let Some(child) = children
-                .into_iter()
-                .filter(|entry| (entry.masks.possible & NS_TYPE) != 0)
-                .min_by_key(item_preference_rank)
+            if let Some(submod) = children
+                .iter()
+                .copied()
+                .find(|item| matches!(item.inner, ItemKind::Module(_)))
             {
-                current = child.item;
+                current = submod;
                 continue;
+            }
+            let has_local_owner = children.iter().any(|item| {
+                !matches!(
+                    item.inner,
+                    ItemKind::Use(_)
+                        | ItemKind::Function(_)
+                        | ItemKind::Constant(_)
+                        | ItemKind::Static(_)
+                        | ItemKind::Macro(_)
+                        | ItemKind::ProcMacro(_)
+                )
+            });
+            if has_local_owner {
+                return Self::default();
+            }
+            let mut has_use = false;
+            let mut sources = Vec::new();
+            for item in children {
+                if let ItemKind::Use(import) = &item.inner {
+                    has_use = true;
+                    if let Some(src) = external(import)
+                        && !sources.contains(&src)
+                    {
+                        sources.push(src);
+                    }
+                }
+            }
+            if has_use {
+                return Self { sources };
             }
             let sources = module
                 .items
@@ -253,46 +277,6 @@ pub fn resolve_item_all<'a>(
     version: &CrateVersion,
     item_path: &ItemPath,
 ) -> Result<Vec<ResolvedItem<'a>>, QueryError> {
-    resolve_item_all_visible(krate, crate_name, version, item_path)
-        .map(|items| items.into_iter().map(|(resolved, _)| resolved).collect())
-}
-
-/// Resolves `item_path` inside `krate`, supporting canonical paths, re-exports,
-/// crate-root-omitted paths, and associated items (`Type::method`, `Enum::Variant`).
-///
-/// When multiple items share a path, prefers a module, then a local type-namespace
-/// item, then another local definition, before an unresolved external `pub use`, so
-/// tree-focused callers such as `crate_overview` descend into the container.
-///
-/// # Errors
-///
-/// Returns [`QueryError::ItemNotFound`] if no item matches the path.
-pub fn resolve_item<'a>(
-    krate: &'a Crate,
-    crate_name: &CrateName,
-    version: &CrateVersion,
-    item_path: &ItemPath,
-) -> Result<ResolvedItem<'a>, QueryError> {
-    let mut items = resolve_item_all_visible(krate, crate_name, version, item_path)?;
-    let idx = items
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (resolved, masks))| {
-            item_preference_rank(&VisibleItem {
-                item: resolved.item,
-                masks: *masks,
-            })
-        })
-        .map_or(0, |(idx, _)| idx);
-    Ok(items.swap_remove(idx).0)
-}
-
-fn resolve_item_all_visible<'a>(
-    krate: &'a Crate,
-    crate_name: &CrateName,
-    version: &CrateVersion,
-    item_path: &ItemPath,
-) -> Result<Vec<(ResolvedItem<'a>, NamespaceMasks)>, QueryError> {
     let root_ident = krate
         .index
         .get(&krate.root)
@@ -301,43 +285,24 @@ fn resolve_item_all_visible<'a>(
         .unwrap_or_else(|| crate_name.lib_ident());
 
     let candidate = normalize_path(&root_ident, crate_name, item_path);
-    let exact = lookup_exact_visible(krate, &candidate);
+    let exact = lookup_exact_all(krate, &candidate);
     if !exact.is_empty() {
-        let path = candidate.join("::");
-        return Ok(exact
-            .into_iter()
-            .map(|entry| {
-                (
-                    ResolvedItem {
-                        item: entry.item,
-                        path: path.clone(),
-                    },
-                    entry.masks,
-                )
-            })
-            .collect());
+        return Ok(exact);
     }
 
     if let Some((assoc_name, parent_segments)) = candidate.split_last()
         && !parent_segments.is_empty()
     {
-        let parent_path = parent_segments.join("::");
-        let parents = lookup_exact_visible(krate, parent_segments);
+        let parents = lookup_exact_all(krate, parent_segments);
         let mut members = Vec::new();
         let mut seen = HashSet::new();
-        for parent in parents
-            .into_iter()
-            .filter(|entry| (entry.masks.possible & NS_TYPE) != 0)
-        {
+        for parent in parents {
             for item in find_associated_items(krate, parent.item, assoc_name) {
                 if seen.insert(item.id) {
-                    members.push((
-                        ResolvedItem {
-                            item,
-                            path: format!("{parent_path}::{assoc_name}"),
-                        },
-                        item_namespace_masks(krate, item, false),
-                    ));
+                    members.push(ResolvedItem {
+                        item,
+                        path: format!("{}::{assoc_name}", parent.path),
+                    });
                 }
             }
         }
@@ -352,6 +317,39 @@ fn resolve_item_all_visible<'a>(
         selector: ItemSelector::Path(item_path.clone()),
         reexports: Reexports::nearest(krate, &candidate),
     })
+}
+
+/// Resolves `item_path` inside `krate`, supporting canonical paths, re-exports,
+/// crate-root-omitted paths, and associated items (`Type::method`, `Enum::Variant`).
+///
+/// When multiple items share a path, prefers a module so tree-focused callers
+/// such as `crate_overview` descend into the module.
+///
+/// # Errors
+///
+/// Returns [`QueryError::ItemNotFound`] if no item matches the path.
+pub fn resolve_item<'a>(
+    krate: &'a Crate,
+    crate_name: &CrateName,
+    version: &CrateVersion,
+    item_path: &ItemPath,
+) -> Result<ResolvedItem<'a>, QueryError> {
+    let mut items = resolve_item_all(krate, crate_name, version, item_path)?;
+    if let Some(idx) = items
+        .iter()
+        .position(|resolved| matches!(resolved.item.inner, ItemKind::Module(_)))
+    {
+        return Ok(items.swap_remove(idx));
+    }
+    items
+        .into_iter()
+        .next()
+        .ok_or_else(|| QueryError::ItemNotFound {
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            selector: ItemSelector::Path(item_path.clone()),
+            reexports: Reexports::default(),
+        })
 }
 
 /// Renders a resolved item into compact Markdown according to `include`.
@@ -409,189 +407,12 @@ fn normalize_path(root_ident: &str, crate_name: &CrateName, item_path: &ItemPath
     normalized
 }
 
-const NS_TYPE: u8 = 1 << 0;
-const NS_VALUE: u8 = 1 << 1;
-const NS_MACRO: u8 = 1 << 2;
-const NS_ALL: u8 = NS_TYPE | NS_VALUE | NS_MACRO;
-
-/// Conservative Rust namespace masks occupied by an item.
-///
-/// `definite` is the subset of namespaces guaranteed to be occupied (used to shadow
-/// glob re-exports); `possible` is the superset of namespaces the item may occupy
-/// (used to decide visibility and `::child` descent).
-#[derive(Debug, Clone, Copy)]
-struct NamespaceMasks {
-    definite: u8,
-    possible: u8,
+struct ModuleNode<'a> {
+    id: ItemId,
+    module: &'a Module,
 }
 
-impl NamespaceMasks {
-    const fn exact(mask: u8) -> Self {
-        Self {
-            definite: mask,
-            possible: mask,
-        }
-    }
-
-    const fn unshadowed(self, shadowed: u8) -> Self {
-        Self {
-            definite: self.definite & !shadowed,
-            possible: self.possible & !shadowed,
-        }
-    }
-
-    const fn union(self, other: Self) -> Self {
-        Self {
-            definite: self.definite | other.definite,
-            possible: self.possible | other.possible,
-        }
-    }
-}
-
-struct VisibleItem<'a> {
-    item: &'a Item,
-    masks: NamespaceMasks,
-}
-
-/// Ranks same-path candidates using their effective unshadowed namespaces:
-/// `0` module, `1` local type-namespace item, `2` local value/macro item,
-/// `3` definite type-namespace `use` re-export, `4` other/unknown `use` re-export.
-fn item_preference_rank(entry: &VisibleItem<'_>) -> u8 {
-    if matches!(entry.item.inner, ItemKind::Module(_)) {
-        0
-    } else if matches!(entry.item.inner, ItemKind::Use(_)) {
-        if (entry.masks.definite & NS_TYPE) != 0 {
-            3
-        } else {
-            4
-        }
-    } else if (entry.masks.definite & NS_TYPE) != 0 {
-        1
-    } else {
-        2
-    }
-}
-
-fn tuple_struct_has_public_ctor(krate: &Crate, fields: &[Option<ItemId>]) -> bool {
-    fields.iter().all(|slot| {
-        let Some(field_id) = slot else {
-            return false;
-        };
-        krate.index.get(field_id).is_some_and(|field| {
-            !matches!(
-                field.visibility,
-                Lenient::Known(
-                    Visibility::Default | Visibility::Crate | Visibility::Restricted { path: _ }
-                )
-            )
-        })
-    })
-}
-
-/// Returns [`NamespaceMasks`] occupied by `item`.
-///
-/// Known local items have `definite == possible`. When `exported` is true (an item
-/// imported via `use` or exposed across a glob boundary), a tuple struct with any
-/// private or stripped field does not export a value constructor and occupies `NS_TYPE` only.
-fn item_namespace_masks(krate: &Crate, item: &Item, exported: bool) -> NamespaceMasks {
-    let exact = match &item.inner {
-        ItemKind::Module(_)
-        | ItemKind::Enum(_)
-        | ItemKind::Union(_)
-        | ItemKind::Trait(_)
-        | ItemKind::TraitAlias(_)
-        | ItemKind::TypeAlias(_)
-        | ItemKind::AssocType(_)
-        | ItemKind::ExternCrate(_)
-        | ItemKind::ExternType
-        | ItemKind::Primitive(_) => NS_TYPE,
-        ItemKind::Struct(st) => match &st.kind {
-            Lenient::Known(StructKind::Unit) => NS_TYPE | NS_VALUE,
-            Lenient::Known(StructKind::Tuple(fields)) => {
-                if !exported || tuple_struct_has_public_ctor(krate, fields) {
-                    NS_TYPE | NS_VALUE
-                } else {
-                    NS_TYPE
-                }
-            }
-            Lenient::Known(StructKind::Plain {
-                fields: _,
-                has_stripped_fields: _,
-            })
-            | Lenient::Unknown => NS_TYPE,
-        },
-        ItemKind::Variant(variant) => match variant.kind {
-            Lenient::Known(VariantKind::Plain | VariantKind::Tuple(_)) => NS_TYPE | NS_VALUE,
-            Lenient::Known(VariantKind::Struct {
-                fields: _,
-                has_stripped_fields: _,
-            })
-            | Lenient::Unknown => NS_TYPE,
-        },
-        ItemKind::Function(_)
-        | ItemKind::Constant(_)
-        | ItemKind::Static(_)
-        | ItemKind::StructField(_)
-        | ItemKind::AssocConst(_) => NS_VALUE,
-        ItemKind::Macro(_) | ItemKind::ProcMacro(_) => NS_MACRO,
-        ItemKind::Use(import) => {
-            let kind = import
-                .id
-                .and_then(|id| krate.paths.get(&id))
-                .map(|summary| &summary.kind);
-            return match kind {
-                Some(Lenient::Known(
-                    SummaryKind::Module
-                    | SummaryKind::Enum
-                    | SummaryKind::Union
-                    | SummaryKind::Trait
-                    | SummaryKind::TraitAlias
-                    | SummaryKind::TypeAlias
-                    | SummaryKind::AssocType
-                    | SummaryKind::ExternCrate
-                    | SummaryKind::ExternType
-                    | SummaryKind::Primitive,
-                )) => NamespaceMasks::exact(NS_TYPE),
-                Some(Lenient::Known(SummaryKind::Struct | SummaryKind::Variant)) => {
-                    NamespaceMasks {
-                        definite: NS_TYPE,
-                        possible: NS_TYPE | NS_VALUE,
-                    }
-                }
-                Some(Lenient::Known(
-                    SummaryKind::Function
-                    | SummaryKind::Constant
-                    | SummaryKind::Static
-                    | SummaryKind::StructField
-                    | SummaryKind::AssocConst,
-                )) => NamespaceMasks::exact(NS_VALUE),
-                Some(Lenient::Known(
-                    SummaryKind::Macro
-                    | SummaryKind::ProcAttribute
-                    | SummaryKind::ProcDerive
-                    | SummaryKind::Attribute,
-                )) => NamespaceMasks::exact(NS_MACRO),
-                Some(
-                    Lenient::Known(SummaryKind::Use | SummaryKind::Impl | SummaryKind::Keyword)
-                    | Lenient::Unknown,
-                )
-                | None => NamespaceMasks {
-                    definite: 0,
-                    possible: NS_ALL,
-                },
-            };
-        }
-        ItemKind::Impl(_) | ItemKind::Unknown { tag: _ } => {
-            return NamespaceMasks {
-                definite: 0,
-                possible: NS_ALL,
-            };
-        }
-    };
-    NamespaceMasks::exact(exact)
-}
-
-fn lookup_exact_visible<'a>(krate: &'a Crate, segments: &[String]) -> Vec<VisibleItem<'a>> {
+fn lookup_exact_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<ResolvedItem<'a>> {
     // Walk the module tree alongside `krate.paths` so external `pub use` re-exports
     // and glob re-exports (absent from `krate.paths` at `segments`) are included too.
     let mut local = walk_module_path_all(krate, segments);
@@ -601,34 +422,28 @@ fn lookup_exact_visible<'a>(krate: &'a Crate, segments: &[String]) -> Vec<Visibl
         if summary.path.as_slice() == segments
             && let Some(item) = krate.index.get(id)
         {
-            let entry = VisibleItem {
-                item,
-                masks: item_namespace_masks(krate, item, false),
-            };
             if summary.crate_id == LOCAL_CRATE_ID {
-                local.push(entry);
+                local.push(item);
             } else if local.is_empty() {
-                non_local.push(entry);
+                non_local.push(item);
             }
         }
     }
 
     let mut found = if !local.is_empty() { local } else { non_local };
-    found.sort_by_key(|entry| entry.item.id);
-    let mut merged: Vec<VisibleItem<'a>> = Vec::with_capacity(found.len());
-    for entry in found {
-        if let Some(last) = merged.last_mut()
-            && last.item.id == entry.item.id
-        {
-            last.masks = last.masks.union(entry.masks);
-        } else {
-            merged.push(entry);
-        }
-    }
-    merged
+    found.sort_by_key(|item| item.id);
+    found.dedup_by_key(|item| item.id);
+    let path = segments.join("::");
+    found
+        .into_iter()
+        .map(|item| ResolvedItem {
+            item,
+            path: path.clone(),
+        })
+        .collect()
 }
 
-fn walk_module_path_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<VisibleItem<'a>> {
+fn walk_module_path_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<&'a Item> {
     let Some(root_item) = krate.index.get(&krate.root) else {
         return Vec::new();
     };
@@ -642,26 +457,29 @@ fn walk_module_path_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<Visibl
         return Vec::new();
     }
     let Some((last, intermediate)) = rest.split_last() else {
-        return vec![VisibleItem {
-            item: root_item,
-            masks: item_namespace_masks(krate, root_item, false),
-        }];
+        return vec![root_item];
     };
     let ItemKind::Module(root_mod) = &root_item.inner else {
         return Vec::new();
     };
 
-    let mut current_modules = vec![(root_item.id, root_mod)];
+    let mut current_modules = vec![ModuleNode {
+        id: root_item.id,
+        module: root_mod,
+    }];
 
     for seg in intermediate {
         let mut next_modules = Vec::new();
         let mut seen_next = HashSet::new();
-        for &(mod_id, module) in &current_modules {
-            for child in find_module_children(krate, module, mod_id, seg) {
-                if let ItemKind::Module(child_mod) = &child.item.inner
-                    && seen_next.insert(child.item.id)
+        for node in &current_modules {
+            for child in find_module_children(krate, node.module, node.id, seg) {
+                if let ItemKind::Module(child_mod) = &child.inner
+                    && seen_next.insert(child.id)
                 {
-                    next_modules.push((child.item.id, child_mod));
+                    next_modules.push(ModuleNode {
+                        id: child.id,
+                        module: child_mod,
+                    });
                 }
             }
         }
@@ -673,45 +491,8 @@ fn walk_module_path_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<Visibl
 
     current_modules
         .into_iter()
-        .flat_map(|(mod_id, module)| find_module_children(krate, module, mod_id, last))
+        .flat_map(|node| find_module_children(krate, node.module, node.id, last))
         .collect()
-}
-
-fn should_visit_glob(
-    visited: &mut HashMap<ItemId, u8>,
-    target_id: ItemId,
-    shadowed_ns: u8,
-) -> bool {
-    match visited.get_mut(&target_id) {
-        Some(prev) => {
-            let reduced = *prev & shadowed_ns;
-            if reduced == *prev {
-                false
-            } else {
-                *prev = reduced;
-                true
-            }
-        }
-        None => {
-            visited.insert(target_id, shadowed_ns);
-            true
-        }
-    }
-}
-
-fn record_visible<'a>(
-    matches: &mut Vec<VisibleItem<'a>>,
-    match_index: &mut HashMap<ItemId, usize>,
-    dedup_id: ItemId,
-    item: &'a Item,
-    masks: NamespaceMasks,
-) {
-    if let Some(&idx) = match_index.get(&dedup_id) {
-        matches[idx].masks = matches[idx].masks.union(masks);
-    } else {
-        match_index.insert(dedup_id, matches.len());
-        matches.push(VisibleItem { item, masks });
-    }
 }
 
 fn find_module_children<'a>(
@@ -719,76 +500,55 @@ fn find_module_children<'a>(
     root_module: &'a Module,
     root_id: ItemId,
     seg: &str,
-) -> Vec<VisibleItem<'a>> {
+) -> Vec<&'a Item> {
     let mut matches = Vec::new();
-    let mut match_index = HashMap::new();
-    // Maps each visited module ID to the narrowest namespace shadow mask explored for it.
-    let mut visited_globs = HashMap::from([(root_id, 0u8)]);
-    let mut worklist = vec![(root_module, 0u8)];
+    let mut seen_matches = HashSet::new();
+    let mut visited_globs = HashSet::from([root_id]);
+    let mut worklist = vec![root_module];
     let mut cursor = 0;
 
     while cursor < worklist.len() {
-        let from_glob = cursor > 0;
-        let (module, shadowed_ns) = worklist[cursor];
+        let module = worklist[cursor];
         cursor += 1;
-        let mut local_ns = 0u8;
         let mut glob_targets = Vec::new();
 
         for child_id in &module.items {
             let Some(child) = krate.index.get(child_id) else {
                 continue;
             };
-            let (resolved, dedup_id, from_use) = if let ItemKind::Use(import) = &child.inner {
+            if let ItemKind::Use(import) = &child.inner {
                 if import.is_glob {
                     if let Some(target_id) = import.id {
                         glob_targets.push(target_id);
                     }
-                    continue;
                 } else if import.name == seg {
-                    let (target, key) = import
+                    let resolved = import
                         .id
-                        .and_then(|id| krate.index.get(&id).map(|target| (target, target.id)))
-                        .unwrap_or((child, import.id.unwrap_or(child.id)));
-                    (target, key, true)
-                } else {
-                    continue;
+                        .and_then(|id| krate.index.get(&id))
+                        .unwrap_or(child);
+                    let dedup_id = import.id.unwrap_or(child.id);
+                    if seen_matches.insert(dedup_id) {
+                        matches.push(resolved);
+                    }
                 }
-            } else if child.name.as_deref() == Some(seg) {
-                (child, child.id, false)
-            } else {
-                continue;
-            };
-            let masks = item_namespace_masks(krate, resolved, from_glob || from_use);
-            let visible = masks.unshadowed(shadowed_ns);
-            if visible.possible != 0 {
-                local_ns |= masks.definite;
-                record_visible(&mut matches, &mut match_index, dedup_id, resolved, visible);
+            } else if child.name.as_deref() == Some(seg) && seen_matches.insert(child.id) {
+                matches.push(child);
             }
         }
 
-        let next_shadowed = shadowed_ns | local_ns;
         for target_id in glob_targets {
+            if !visited_globs.insert(target_id) {
+                continue;
+            }
             let Some(target) = krate.index.get(&target_id) else {
                 continue;
             };
             match &target.inner {
-                ItemKind::Module(glob_mod) => {
-                    if should_visit_glob(&mut visited_globs, target_id, next_shadowed) {
-                        worklist.push((glob_mod, next_shadowed));
-                    }
-                }
+                ItemKind::Module(glob_mod) => worklist.push(glob_mod),
                 ItemKind::Enum(glob_enum) => {
                     for found in find_all_named(krate, &glob_enum.variants, seg) {
-                        let visible =
-                            item_namespace_masks(krate, found, true).unshadowed(next_shadowed);
-                        if visible.possible != 0 {
-                            record_visible(
-                                &mut matches,
-                                &mut match_index,
-                                found.id,
-                                found,
-                                visible,
-                            );
+                        if seen_matches.insert(found.id) {
+                            matches.push(found);
                         }
                     }
                 }
