@@ -34,6 +34,12 @@ const CACHE_SCHEMA_DIR: &str = "v1";
 /// Time-to-live for cached version resolutions (`latest` and semver ranges).
 pub(crate) const VERSION_RESOLUTION_TTL: Duration = Duration::from_secs(300);
 
+/// Interval between crates.io sparse-index checks for `latest` and semver ranges.
+pub const INDEX_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+const INDEX_FILE: &str = "index";
+const INDEX_OFFLINE_FILE: &str = "index-offline";
+
 /// Errors produced by cache operations.
 #[derive(Debug, Error)]
 pub enum CacheError {
@@ -731,6 +737,61 @@ impl DocsCache {
         })
         .await
         .map_err(CacheError::from)
+    }
+
+    /// Returns the fresh stored sparse-index body for `dir` if at least one entry parses.
+    pub(crate) async fn stored_index(&self, dir: &CrateName, interval: Duration) -> Option<String> {
+        let path = self.root.join("crates").join(dir.as_str()).join(INDEX_FILE);
+        tokio::task::spawn_blocking(move || {
+            marker_remaining_ttl(&path, interval)?;
+            let body = fs::read_to_string(&path).ok()?;
+            crate::docs_rs::has_valid_index_entry(&body).then_some(body)
+        })
+        .await
+        .ok()?
+    }
+
+    /// Atomically writes the sparse-index body under `crates/<dir>/index`.
+    pub(crate) async fn store_index(&self, dir: &CrateName, body: &str) {
+        let path = self.root.join("crates").join(dir.as_str()).join(INDEX_FILE);
+        let bytes = body.as_bytes().to_vec();
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || write_atomic(&path, &bytes)).await
+        {
+            tracing::debug!("store {INDEX_FILE} for {dir}: {err}");
+        }
+    }
+
+    /// Returns `true` when the cache-wide offline marker is still within `ttl`.
+    pub(crate) fn is_offline(&self, ttl: Duration) -> bool {
+        marker_remaining_ttl(&self.root.join(INDEX_OFFLINE_FILE), ttl).is_some()
+    }
+
+    /// Writes the cache-wide offline marker.
+    pub(crate) async fn mark_offline(&self) {
+        let path = self.root.join(INDEX_OFFLINE_FILE);
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || write_atomic(&path, &[])).await {
+            tracing::debug!("write {INDEX_OFFLINE_FILE}: {err}");
+        }
+    }
+}
+
+/// Returns the remaining lifetime of `path` within `ttl`, or `None` if missing or expired.
+pub(crate) fn marker_remaining_ttl(path: &Path, ttl: Duration) -> Option<Duration> {
+    let elapsed = fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()?;
+    ttl.checked_sub(elapsed).filter(|rem| !rem.is_zero())
+}
+
+/// Removes a registry crate directory (and its stored `index`) when no versions remain inside.
+pub(crate) fn remove_empty_crate_dir_sync(dir: &Path) {
+    let Ok(mut entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let only_index = entries.all(|e| {
+        e.is_ok_and(|e| e.file_name() == INDEX_FILE && e.file_type().is_ok_and(|ft| ft.is_file()))
+    });
+    if only_index {
+        let _ = fs::remove_file(dir.join(INDEX_FILE));
+        let _ = fs::remove_dir(dir);
     }
 }
 

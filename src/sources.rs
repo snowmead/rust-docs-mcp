@@ -4,7 +4,7 @@
 use crate::cache::{
     CacheError, CacheSlot, CachedDocs, DocsCache, io_err, short_sha256_hex, write_atomic,
 };
-use crate::docs_rs::{DocsRsClient, SourceError};
+use crate::docs_rs::{DocsRsClient, ResolvedCrate, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use core::mem::DropGuard;
 use flate2::read::GzDecoder;
@@ -613,6 +613,152 @@ fn emit_progress(progress: Option<&ProgressSender>, msg: String) {
     }
 }
 
+async fn warm_loaded(
+    cache: &DocsCache,
+    slot: &CacheSlot,
+    resolved: &ResolvedCrate,
+    options: &LoadOptions,
+) -> Result<Option<LoadedCrate>, SourceLoadError> {
+    let Some(e) = warm_entry(cache, slot, None, options, CacheFreshness::Immutable).await? else {
+        return Ok(None);
+    };
+    let meta = read_json::<CrateMetadata>(&cache.slot_dir(slot).join("source.json"));
+    let origin = meta
+        .as_ref()
+        .map_or(SourceOrigin::DocsRs, |m| m.origin.clone());
+    let (name, ver) = (&resolved.name, &resolved.version);
+    let src = meta.and_then(|m| m.source_path);
+    Ok(Some(loaded_crate(name, ver, origin, src, vec![e], true)))
+}
+
+async fn store_docs_rs(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    slot: &CacheSlot,
+    stored: &ResolvedCrate,
+    fetch_name: &CrateName,
+    options: &LoadOptions,
+    progress: Option<&ProgressSender>,
+) -> Result<LoadedCrate, SourceLoadError> {
+    let (name, ver) = (&stored.name, &stored.version);
+    emit_progress(
+        progress,
+        format!("Downloading docs.rs JSON for {fetch_name} {ver}"),
+    );
+    let raw = docs_rs.fetch_rustdoc_json(fetch_name, ver).await?;
+    emit_progress(progress, format!("Indexing docs.rs JSON for {name} {ver}"));
+    let entry = store_entry(
+        cache,
+        slot,
+        None,
+        options,
+        raw,
+        FeatureOptions::Auto,
+        None,
+        None,
+    )
+    .await?;
+    let src = find_cargo_registry_source(fetch_name, ver);
+    let origin = SourceOrigin::DocsRs;
+    write_meta(cache, slot, name, None, ver, &origin, src.as_deref())?;
+    Ok(loaded_crate(name, ver, origin, src, vec![entry], false))
+}
+
+async fn load_registry(
+    cache: &DocsCache,
+    docs_rs: &DocsRsClient,
+    name: &CrateName,
+    spec: &VersionSpec,
+    options: &LoadOptions,
+    progress: Option<&ProgressSender>,
+) -> Result<LoadedCrate, SourceLoadError> {
+    let resolved = if options.force {
+        docs_rs.resolve_crate(name, spec).await?
+    } else if options.features == FeatureOptions::Auto
+        && matches!(spec, VersionSpec::Latest | VersionSpec::Req(_))
+        && let Some(cached) = cache
+            .find_cached_crate(name, spec, CachedDocs::Automatic)
+            .await?
+    {
+        if let Some(target) = docs_rs.newer_than_cached(cache, &cached, spec).await {
+            let (name, version) = (cached.name.clone(), target.version.clone());
+            let stored = ResolvedCrate { name, version };
+            let slot = CacheSlot::registry(stored.name.clone(), stored.version.clone());
+            let _slot_lock = cache.lock_slot(&slot).await?;
+            if let Some(hit) = warm_loaded(cache, &slot, &stored, options).await? {
+                return Ok(hit);
+            }
+            let opt = docs_rs.optional();
+            match store_docs_rs(cache, &opt, &slot, &stored, &target.name, options, progress).await
+            {
+                Ok(loaded) => return Ok(loaded),
+                Err(SourceLoadError::DocsRs(err)) => {
+                    docs_rs.note_upgrade_failure(cache, &slot, &err).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        cached
+    } else {
+        cache
+            .resolve_crate(name, spec, || async {
+                docs_rs
+                    .resolve_crate_daily(cache, name, spec)
+                    .await
+                    .map_err(SourceLoadError::from)
+            })
+            .await?
+    };
+    let (name, ver) = (&resolved.name, &resolved.version);
+    let slot = CacheSlot::registry(name.clone(), ver.clone());
+    let _slot_lock = cache.lock_slot(&slot).await?;
+    if let Some(hit) = warm_loaded(cache, &slot, &resolved, options).await? {
+        return Ok(hit);
+    }
+    if options.features == FeatureOptions::Auto {
+        match store_docs_rs(cache, docs_rs, &slot, &resolved, name, options, progress).await {
+            Ok(loaded) => return Ok(loaded),
+            Err(SourceLoadError::DocsRs(SourceError::DocsRsUnavailable {
+                crate_name: _,
+                version: _,
+            })) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    emit_progress(progress, format!("Locating source for {name} {ver}"));
+    let (origin, persistent, build_dir, _tmp) = if let Some(reg) =
+        find_cargo_registry_source(name, ver)
+    {
+        let tmp = tempfile::tempdir().map_err(io_err(&env::temp_dir()))?;
+        copy_tree(&reg, tmp.path(), &[]).map_err(io_err(&reg))?;
+        let bp = tmp.path().to_path_buf();
+        (
+            SourceOrigin::CargoRegistry { path: reg.clone() },
+            reg,
+            bp,
+            Some(tmp),
+        )
+    } else {
+        let cached =
+            ensure_registry_source_locked(cache, docs_rs, &slot, name, ver, options.force).await?;
+        (SourceOrigin::CrateArchive, cached.clone(), cached, None)
+    };
+    let ws = inspect_manifest(&build_dir).await?;
+    build_workspace(
+        cache,
+        &slot,
+        name,
+        ver,
+        origin,
+        Some(persistent),
+        &ws,
+        options,
+        CacheFreshness::Immutable,
+        progress,
+    )
+    .await
+}
+
 /// Loads and caches rustdoc JSON from any [`Source`] (`Registry`, `Git`, or `Path`).
 ///
 /// # Errors
@@ -650,111 +796,7 @@ async fn load_inner(
         Source::Registry {
             name,
             version: spec,
-        } => {
-            let resolved = if options.force {
-                docs_rs.resolve_crate(name, spec).await?
-            } else {
-                cache
-                    .resolve_crate(name, spec, || async {
-                        docs_rs
-                            .resolve_crate(name, spec)
-                            .await
-                            .map_err(SourceLoadError::from)
-                    })
-                    .await?
-            };
-            let name = &resolved.name;
-            let ver = resolved.version;
-            let slot = CacheSlot::registry(name.clone(), ver.clone());
-            let _slot_lock = cache.lock_slot(&slot).await?;
-            if let Some(entry) =
-                warm_entry(cache, &slot, None, options, CacheFreshness::Immutable).await?
-            {
-                let meta = read_json::<CrateMetadata>(&cache.slot_dir(&slot).join("source.json"));
-                let origin = meta
-                    .as_ref()
-                    .map_or(SourceOrigin::DocsRs, |m| m.origin.clone());
-                return Ok(loaded_crate(
-                    name,
-                    &ver,
-                    origin,
-                    meta.and_then(|m| m.source_path),
-                    vec![entry],
-                    true,
-                ));
-            }
-            if options.features == FeatureOptions::Auto {
-                emit_progress(
-                    progress,
-                    format!("Downloading docs.rs JSON for {name} {ver}"),
-                );
-                match docs_rs.fetch_rustdoc_json(name, &ver).await {
-                    Ok(raw) => {
-                        emit_progress(progress, format!("Indexing docs.rs JSON for {name} {ver}"));
-                        let entry = store_entry(
-                            cache,
-                            &slot,
-                            None,
-                            options,
-                            raw,
-                            FeatureOptions::Auto,
-                            None,
-                            None,
-                        )
-                        .await?;
-                        let src = find_cargo_registry_source(name, &ver);
-                        let origin = SourceOrigin::DocsRs;
-                        write_meta(cache, &slot, name, None, &ver, &origin, src.as_deref())?;
-                        return Ok(loaded_crate(
-                            name,
-                            &ver,
-                            SourceOrigin::DocsRs,
-                            src,
-                            vec![entry],
-                            false,
-                        ));
-                    }
-                    Err(SourceError::DocsRsUnavailable {
-                        crate_name: _,
-                        version: _,
-                    }) => {}
-                    Err(err) => return Err(SourceLoadError::DocsRs(err)),
-                }
-            }
-            emit_progress(progress, format!("Locating source for {name} {ver}"));
-            let (origin, persistent, build_dir, _tmp) = if let Some(reg) =
-                find_cargo_registry_source(name, &ver)
-            {
-                let tmp = tempfile::tempdir().map_err(io_err(&env::temp_dir()))?;
-                copy_tree(&reg, tmp.path(), &[]).map_err(io_err(&reg))?;
-                let bp = tmp.path().to_path_buf();
-                (
-                    SourceOrigin::CargoRegistry { path: reg.clone() },
-                    reg,
-                    bp,
-                    Some(tmp),
-                )
-            } else {
-                let cached =
-                    ensure_registry_source_locked(cache, docs_rs, &slot, name, &ver, options.force)
-                        .await?;
-                (SourceOrigin::CrateArchive, cached.clone(), cached, None)
-            };
-            let ws = inspect_manifest(&build_dir).await?;
-            build_workspace(
-                cache,
-                &slot,
-                name,
-                &ver,
-                origin,
-                Some(persistent),
-                &ws,
-                options,
-                CacheFreshness::Immutable,
-                progress,
-            )
-            .await
-        }
+        } => load_registry(cache, docs_rs, name, spec, options, progress).await,
         Source::Git {
             url,
             reference,
