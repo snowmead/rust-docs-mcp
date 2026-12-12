@@ -1,12 +1,9 @@
 fmt:
-    cargo +nightly fmt --all
+    cargo fmt
 
+# The same checks as CI.
 check:
-    cargo clippy --all-targets --all-features -- -D warnings
-
-fix: fmt
-    git add ./
-    cargo clippy --fix --all-targets --all-features --allow-staged
-
-test:
-    cargo test --all-features
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+    cargo test
+    cargo deny check
