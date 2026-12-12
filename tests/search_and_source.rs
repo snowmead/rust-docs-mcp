@@ -1167,7 +1167,7 @@ async fn docs_rs_client_caps_rustdoc_and_index_response_bodies() {
         "got: {docs_err:?}"
     );
     let index_err = client
-        .resolve_version(&name, &VersionSpec::Latest)
+        .resolve_crate(&name, &VersionSpec::Latest)
         .await
         .unwrap_err();
     assert!(

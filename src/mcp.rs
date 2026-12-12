@@ -4,7 +4,7 @@ use crate::cache::{CacheError, CacheSlot, CachedDocs, Docs, DocsCache, ReadableD
 use crate::cache_tools::{
     self, CacheCrateParams, CacheStatusParams, RemoveCrateParams, SourceParam,
 };
-use crate::docs_rs::{DocsRsClient, SourceError};
+use crate::docs_rs::{DocsRsClient, ResolvedCrate, SourceError};
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::query::{self, IncludeSection, ItemSelector, QueryError};
 use crate::search::{self, DEFAULT_SEARCH_LIMIT, SearchError, SearchItemsParams, SearchQuery};
@@ -314,15 +314,15 @@ impl McpServer {
         &self.cache
     }
 
-    pub(crate) async fn resolve_version(
+    pub(crate) async fn resolve_crate(
         &self,
         crate_name: &CrateName,
         version: &VersionSpec,
-    ) -> Result<CrateVersion, ToolError> {
+    ) -> Result<ResolvedCrate, ToolError> {
         self.cache
-            .resolve_version(crate_name, version, || async {
+            .resolve_crate(crate_name, version, || async {
                 self.source
-                    .resolve_version(crate_name, version)
+                    .resolve_crate(crate_name, version)
                     .await
                     .map_err(ToolError::from)
             })
@@ -462,7 +462,8 @@ pub(crate) async fn resolve_target(
             | Source::Path { path: _, name: _ }),
         ) => {
             let (slot, resolved_member, version) =
-                sources::resolve_cached_source(cache, src, &name, member, variant.as_deref())?;
+                sources::resolve_cached_source(cache, src, &name, member, variant.as_deref())
+                    .await?;
             return Ok(CrateTarget {
                 name,
                 version,
@@ -478,7 +479,7 @@ pub(crate) async fn resolve_target(
             (name, spec)
         }
     };
-    let version = resolve_read_version(
+    let resolved = resolve_read_crate(
         cache,
         docs_rs,
         &reg_name,
@@ -487,10 +488,10 @@ pub(crate) async fn resolve_target(
         &features,
     )
     .await?;
-    let slot = CacheSlot::registry(reg_name.clone(), version.clone());
+    let slot = CacheSlot::registry(resolved.name.clone(), resolved.version.clone());
     Ok(CrateTarget {
-        name: reg_name,
-        version,
+        name: resolved.name,
+        version: resolved.version,
         slot,
         member: None,
         features,
@@ -498,19 +499,20 @@ pub(crate) async fn resolve_target(
     })
 }
 
-/// Resolves the registry version that a read tool loads, preferring cached docs.
-async fn resolve_read_version(
+/// Resolves the canonical registry crate name and version that a read tool loads, preferring
+/// cached docs.
+async fn resolve_read_crate(
     cache: &DocsCache,
     docs_rs: &DocsRsClient,
     name: &CrateName,
     spec: &VersionSpec,
     variant: Option<&str>,
     features: &FeatureOptions,
-) -> Result<CrateVersion, ToolError> {
+) -> Result<ResolvedCrate, ToolError> {
     if let Some(key) = variant {
         // Read tools never build a feature variant, so a crates.io version could not load.
         return cache
-            .find_cached_version(name, spec, CachedDocs::Variant(key.to_owned()))
+            .find_cached_crate(name, spec, CachedDocs::Variant(key.to_owned()))
             .await?
             .ok_or_else(|| variant_not_cached(name, features));
     }
@@ -518,14 +520,14 @@ async fn resolve_read_version(
     // version whose variants need a choice still beats crates.io, so the ambiguity error
     // appears offline. Only crates.io answers enter the resolution TTL.
     for docs in [CachedDocs::Readable, CachedDocs::Any] {
-        if let Some(version) = cache.find_cached_version(name, spec, docs).await? {
-            return Ok(version);
+        if let Some(resolved) = cache.find_cached_crate(name, spec, docs).await? {
+            return Ok(resolved);
         }
     }
     cache
-        .resolve_version_for(name, spec, CachedDocs::Readable, || async {
+        .resolve_crate_for(name, spec, CachedDocs::Readable, || async {
             docs_rs
-                .resolve_version(name, spec)
+                .resolve_crate(name, spec)
                 .await
                 .map_err(ToolError::from)
         })

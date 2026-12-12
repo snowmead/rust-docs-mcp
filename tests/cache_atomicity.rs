@@ -174,14 +174,14 @@ async fn resolve_version_prefers_highest_matching_cached_version_offline() {
     .unwrap();
 
     let latest = cache
-        .resolve_version::<CacheError, _, _>(&name, &VersionSpec::Latest, || async {
+        .resolve_crate::<CacheError, _, _>(&name, &VersionSpec::Latest, || async {
             panic!("should resolve latest from cache without network");
         })
         .await
         .unwrap();
-    assert_eq!(latest, v28);
+    assert_eq!(latest.version, v28);
     let exact = cache
-        .resolve_version::<CacheError, _, _>(
+        .resolve_crate::<CacheError, _, _>(
             &name,
             &VersionSpec::Exact(v29.as_semver().clone()),
             || async {
@@ -190,14 +190,14 @@ async fn resolve_version_prefers_highest_matching_cached_version_offline() {
         )
         .await
         .unwrap();
-    assert_eq!(exact, v29);
+    assert_eq!(exact.version, v29);
 
     let req: VersionSpec = "<1.0.28".parse().unwrap();
     let bounded = cache
-        .resolve_version::<CacheError, _, _>(&name, &req, || async {
+        .resolve_crate::<CacheError, _, _>(&name, &req, || async {
             panic!("should resolve semver req from cache without network");
         })
         .await
         .unwrap();
-    assert_eq!(bounded, v26);
+    assert_eq!(bounded.version, v26);
 }

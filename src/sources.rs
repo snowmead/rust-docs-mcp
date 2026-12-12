@@ -471,10 +471,22 @@ impl fmt::Display for SourceOrigin {
 pub(crate) struct CrateMetadata {
     #[serde(default)]
     pub crate_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lib_name: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     pub origin: SourceOrigin,
     pub source_path: Option<PathBuf>,
+}
+
+impl CrateMetadata {
+    /// Returns the Cargo package name built into a single-package slot, preferring
+    /// `package_name` (unaffected by `crate` overrides) over `crate_name`.
+    pub(crate) fn recorded_package_name(&self) -> Option<&str> {
+        self.package_name.as_deref().or(self.crate_name.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,6 +585,17 @@ pub enum SourceLoadError {
     /// Target crate has no library target.
     #[error("crate `{0}` has no library target (binary-only crates cannot produce rustdoc JSON)")]
     BinaryOnly(String),
+    /// Cached slot holds a different package than the requested crate name.
+    #[error(
+        "cached source holds package `{recorded}`, not `{requested}`; \
+         cache the workspace root or `{requested}` directly to read it"
+    )]
+    SlotPackageMismatch {
+        /// Package name recorded in the cached slot.
+        recorded: String,
+        /// Requested crate or member name.
+        requested: CrateName,
+    },
 }
 
 impl SourceLoadError {
@@ -628,18 +651,20 @@ async fn load_inner(
             name,
             version: spec,
         } => {
-            let ver = if options.force {
-                docs_rs.resolve_version(name, spec).await?
+            let resolved = if options.force {
+                docs_rs.resolve_crate(name, spec).await?
             } else {
                 cache
-                    .resolve_version(name, spec, || async {
+                    .resolve_crate(name, spec, || async {
                         docs_rs
-                            .resolve_version(name, spec)
+                            .resolve_crate(name, spec)
                             .await
                             .map_err(SourceLoadError::from)
                     })
                     .await?
             };
+            let name = &resolved.name;
+            let ver = resolved.version;
             let slot = CacheSlot::registry(name.clone(), ver.clone());
             let _slot_lock = cache.lock_slot(&slot).await?;
             if let Some(entry) =
@@ -678,14 +703,8 @@ async fn load_inner(
                         )
                         .await?;
                         let src = find_cargo_registry_source(name, &ver);
-                        write_meta(
-                            cache,
-                            &slot,
-                            name,
-                            &ver,
-                            &SourceOrigin::DocsRs,
-                            src.as_ref(),
-                        )?;
+                        let origin = SourceOrigin::DocsRs;
+                        write_meta(cache, &slot, name, None, &ver, &origin, src.as_deref())?;
                         return Ok(loaded_crate(
                             name,
                             &ver,
@@ -812,7 +831,15 @@ async fn load_inner(
             // Record the commit before building, so a retry after a failed, timed-out, or
             // cancelled build keeps the members it already built.
             if recorded.is_none() {
-                write_meta(cache, &slot, &name, &ver, &origin, Some(&src_dir))?;
+                write_meta(
+                    cache,
+                    &slot,
+                    &name,
+                    Some(&ws),
+                    &ver,
+                    &origin,
+                    Some(&src_dir),
+                )?;
             }
             let loaded = build_workspace(
                 cache,
@@ -1104,8 +1131,10 @@ async fn ensure_registry_source_locked(
     if !force && cached.join("Cargo.toml").is_file() {
         return Ok(cached);
     }
-    let expected_cksum = docs_rs.fetch_crate_checksum(name, version).await?;
-    let bytes = download_crate_archive(docs_rs, name, version).await?;
+    let index = docs_rs.fetch_sparse_index(name).await?;
+    let expected_cksum =
+        crate::docs_rs::parse_checksum_from_index(&index.body, &index.name, version)?;
+    let bytes = download_crate_archive(docs_rs, &index.name, version).await?;
     verify_sha256_hex(&bytes, &expected_cksum)?;
     let dest = cached.clone();
     tokio::task::spawn_blocking(move || extract_crate_tar_gz(&bytes, &dest, MAX_EXTRACTED_BYTES))
@@ -1520,8 +1549,12 @@ async fn build_workspace(
             .await?,
         );
     }
-    if !from_cache || !cache.slot_dir(slot).join("source.json").is_file() {
-        write_meta(cache, slot, name, ver, &origin, source_path.as_ref())?;
+    let source_json = cache.slot_dir(slot).join("source.json");
+    let missing_pkg =
+        !is_ws && read_json::<CrateMetadata>(&source_json).is_none_or(|m| m.package_name.is_none());
+    if !from_cache || !source_json.is_file() || missing_pkg {
+        let src = source_path.as_deref();
+        write_meta(cache, slot, name, Some(ws), ver, &origin, src)?;
     }
     Ok(loaded_crate(
         name,
@@ -1922,21 +1955,98 @@ fn with_build(mut ver: Version, meta: &str) -> Version {
     ver
 }
 
+/// Ensures `requested` matches the package, library target, or alias stored at a slot root.
+fn check_slot_package(meta: &CrateMetadata, requested: &CrateName) -> Result<(), SourceLoadError> {
+    let Some(recorded) = meta.recorded_package_name() else {
+        return Ok(());
+    };
+    let ok = [&meta.package_name, &meta.lib_name, &meta.crate_name]
+        .into_iter()
+        .flatten()
+        .any(|c| {
+            c.parse::<CrateName>()
+                .is_ok_and(|p| p.same_package(requested))
+        });
+    if ok {
+        return Ok(());
+    }
+    Err(SourceLoadError::SlotPackageMismatch {
+        recorded: recorded.to_owned(),
+        requested: requested.clone(),
+    })
+}
+
+fn set_slot_package(meta: &mut CrateMetadata, ws: &WorkspaceMeta) {
+    if let Some(pkg) = ws
+        .root_package
+        .as_ref()
+        .filter(|_| ws.targeted_member || ws.packages.len() == 1)
+    {
+        meta.package_name = Some(pkg.name.clone());
+        meta.lib_name = pkg
+            .lib_target()
+            .filter(|&lib| lib != pkg.name)
+            .map(str::to_owned);
+    }
+}
+
+async fn backfill_slot_package(cache: &DocsCache, slot: &CacheSlot, meta: &mut CrateMetadata) {
+    if meta.package_name.is_some() {
+        return;
+    }
+    let dir = match &meta.origin {
+        SourceOrigin::LocalPath { path } => Some(path.as_path()),
+        SourceOrigin::Git {
+            url: _,
+            reference: _,
+            commit: _,
+            full_commit: _,
+        } => meta.source_path.as_deref(),
+        SourceOrigin::DocsRs
+        | SourceOrigin::CargoRegistry { path: _ }
+        | SourceOrigin::CrateArchive => None,
+    };
+    if let Some(dir) = dir
+        && let Ok(ws) = inspect_manifest(dir).await
+    {
+        set_slot_package(meta, &ws);
+        if meta.package_name.is_some()
+            && let Ok(_lock) = cache.lock_slot(slot).await
+        {
+            let path = cache.slot_dir(slot).join("source.json");
+            if read_json::<CrateMetadata>(&path).is_some_and(|m| m.package_name.is_none())
+                && let Ok(bytes) = serde_json::to_vec_pretty(meta)
+            {
+                let _ = write_atomic(&path, &bytes);
+            }
+        }
+    }
+}
+
 fn write_meta(
     cache: &DocsCache,
     slot: &CacheSlot,
     name: &CrateName,
+    ws: Option<&WorkspaceMeta>,
     ver: &CrateVersion,
     origin: &SourceOrigin,
-    src: Option<&PathBuf>,
+    src: Option<&Path>,
 ) -> Result<(), SourceLoadError> {
-    let bytes = serde_json::to_vec_pretty(&CrateMetadata {
+    let mut meta = CrateMetadata {
         crate_name: Some(name.as_str().to_owned()),
+        package_name: ws.is_none().then(|| name.as_str().to_owned()),
+        lib_name: None,
         version: Some(ver.to_string()),
         origin: origin.clone(),
-        source_path: src.cloned(),
-    })?;
-    write_atomic(&cache.slot_dir(slot).join("source.json"), &bytes)?;
+        source_path: src.map(Path::to_path_buf),
+    };
+    if let Some(ws) = ws {
+        set_slot_package(&mut meta, ws);
+    }
+    write_atomic(
+        &cache.slot_dir(slot).join("source.json"),
+        &serde_json::to_vec_pretty(&meta)?,
+    )?;
     Ok(())
 }
 
@@ -1946,7 +2056,7 @@ fn write_meta(
 /// # Errors
 ///
 /// Returns [`SourceLoadError::Invalid`] if the source is not cached or cannot be matched.
-pub(crate) fn resolve_cached_source(
+pub(crate) async fn resolve_cached_source(
     cache: &DocsCache,
     source: &Source,
     crate_name: &CrateName,
@@ -2046,20 +2156,43 @@ pub(crate) fn resolve_cached_source(
         }
     };
     let slot_dir = cache.slot_dir(&slot);
+    let mut source_meta = read_json::<CrateMetadata>(&slot_dir.join("source.json"));
+    if CachedDocs::Any.is_cached_in(&slot_dir)
+        && let Some(meta) = source_meta.as_mut()
+    {
+        backfill_slot_package(cache, &slot, meta).await;
+    }
     let docs = variant.map_or(CachedDocs::Any, |key| CachedDocs::Variant(key.to_owned()));
     let resolved_member = if let Some(m) = member {
         crate::cache::validate_member_name(m)?;
-        Some(m.to_owned())
+        if let Some(matched) = find_cached_member(&slot_dir, m, &CachedDocs::Any) {
+            Some(matched)
+        } else {
+            if CachedDocs::Any.is_cached_in(&slot_dir)
+                && let Ok(member_crate) = m.parse::<CrateName>()
+                && let Some(meta) = source_meta.as_ref()
+            {
+                check_slot_package(meta, &member_crate)?;
+            }
+            return Err(SourceLoadError::Invalid(format!(
+                "cached docs not found for member `{m}` in the requested source; call `cache_crate` first"
+            )));
+        }
     } else if docs.is_cached_in(&slot_dir) {
         None
-    } else if docs.is_cached_in(&slot_dir.join("members").join(crate_name.as_str())) {
-        Some(crate_name.as_str().to_owned())
+    } else if let Some(matched) = find_cached_member(&slot_dir, crate_name.as_str(), &docs) {
+        Some(matched)
     } else {
         return Err(SourceLoadError::Invalid(format!(
             "cached docs not found for `{crate_name}` in the requested source; call `cache_crate` first"
         )));
     };
-    let ver = read_json::<CrateMetadata>(&slot_dir.join("source.json"))
+    if resolved_member.is_none()
+        && let Some(meta) = source_meta.as_ref()
+    {
+        check_slot_package(meta, crate_name)?;
+    }
+    let ver = source_meta
         .and_then(|m| m.version)
         .and_then(|raw| Version::parse(&raw).ok())
         .map_or_else(
@@ -2067,6 +2200,23 @@ pub(crate) fn resolve_cached_source(
             CrateVersion::new,
         );
     Ok((slot, resolved_member, ver))
+}
+
+/// Looks up a cached workspace member directory under `slot_dir/members/` matching `target`.
+fn find_cached_member(slot_dir: &Path, target: &str, docs: &CachedDocs) -> Option<String> {
+    let members_dir = slot_dir.join("members");
+    let want = target.parse::<CrateName>().ok();
+    fs::read_dir(&members_dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .find(|raw| {
+            let matches = raw == target
+                || want
+                    .as_ref()
+                    .is_some_and(|w| raw.parse::<CrateName>().is_ok_and(|c| c.same_package(w)));
+            matches && docs.is_cached_in(&members_dir.join(raw))
+        })
 }
 
 /// Picks the cached commit slot for a requested Git `rev`.
@@ -2664,8 +2814,8 @@ beta-aarch64-apple-darwin
         );
     }
 
-    #[test]
-    fn git_rev_matches_exact_unique_prefix_or_recorded_full_commit_only() {
+    #[tokio::test]
+    async fn git_rev_matches_exact_unique_prefix_or_recorded_full_commit_only() {
         let dir = tempfile::TempDir::new().unwrap();
         let cache = DocsCache::new(dir.path().to_path_buf(), crate::cache::DEFAULT_LRU_CAPACITY);
         let url = GitUrl::parse("https://github.com/example/demo.git").unwrap();
@@ -2690,6 +2840,8 @@ beta-aarch64-apple-darwin
             };
             let meta = CrateMetadata {
                 crate_name: Some("demo".to_owned()),
+                package_name: None,
+                lib_name: None,
                 version: Some("0.1.0".to_owned()),
                 origin,
                 source_path: None,
@@ -2707,15 +2859,21 @@ beta-aarch64-apple-darwin
                 reference: GitRef::Rev(rev.to_owned()),
                 name: None,
             };
-            resolve_cached_source(&cache, &src, &crate_name, None, None).map(|(slot, _, _)| slot)
+            let cache = &cache;
+            let crate_name = &crate_name;
+            async move {
+                resolve_cached_source(cache, &src, crate_name, None, None)
+                    .await
+                    .map(|(slot, _, _)| slot)
+            }
         };
         let slot = |commit: &str| CacheSlot::git(url.as_str(), commit.to_owned());
 
-        assert_eq!(resolve("deadbeef0002").unwrap(), slot("deadbeef0002"));
-        assert_eq!(resolve("cafebabe").unwrap(), slot("cafebabe0001"));
-        assert_eq!(resolve(full).unwrap(), slot("deadbeef0002"));
+        assert_eq!(resolve("deadbeef0002").await.unwrap(), slot("deadbeef0002"));
+        assert_eq!(resolve("cafebabe").await.unwrap(), slot("cafebabe0001"));
+        assert_eq!(resolve(full).await.unwrap(), slot("deadbeef0002"));
 
-        let Err(SourceLoadError::Invalid(ambiguous)) = resolve("deadbeef") else {
+        let Err(SourceLoadError::Invalid(ambiguous)) = resolve("deadbeef").await else {
             panic!("an ambiguous prefix must not pick a commit");
         };
         assert!(
@@ -2733,7 +2891,7 @@ beta-aarch64-apple-darwin
             "deadbeef00010123456789abcdef0123456789ab",
         ] {
             assert!(
-                matches!(resolve(rev), Err(SourceLoadError::Invalid(_))),
+                matches!(resolve(rev).await, Err(SourceLoadError::Invalid(_))),
                 "`{rev}` must not resolve"
             );
         }

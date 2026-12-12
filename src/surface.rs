@@ -424,13 +424,15 @@ pub(crate) async fn read_resource(
             version,
             file,
         } => {
-            let ver = server
-                .resolve_version(&crate_name, &version)
+            let resolved = server
+                .resolve_crate(&crate_name, &version)
                 .await
                 .map_err(tool_to_resource_err)?;
             let root = server.cache().root().to_path_buf();
-            let (src, mime) =
-                blocking(move || load_source_sync(&root, &crate_name, &ver, &file.path)).await??;
+            let (src, mime) = blocking(move || {
+                load_source_sync(&root, &resolved.name, &resolved.version, &file.path)
+            })
+            .await??;
             (src, mime, version_ttl(&version), CacheScope::Public)
         }
     };
@@ -457,13 +459,13 @@ pub(crate) async fn complete(
 
     let mut values: Vec<String> = match req.argument.name.as_str() {
         "crate" => {
-            let p = prefix.to_ascii_lowercase();
+            let p = prefix.to_ascii_lowercase().replace('_', "-");
             blocking(move || {
                 sorted_subdirs(&root.join("crates"))
                     .into_iter()
                     .filter(|(name, path)| {
-                        name.parse::<CrateName>().is_ok()
-                            && name.to_ascii_lowercase().starts_with(&p)
+                        name.parse::<CrateName>()
+                            .is_ok_and(|parsed| parsed.normalized_key().starts_with(&p))
                             && !cached_versions_in(path).is_empty()
                     })
                     .map(|(name, _)| name)
@@ -473,8 +475,12 @@ pub(crate) async fn complete(
         }
         "version" => match ctx("crate").and_then(|s| s.parse::<CrateName>().ok()) {
             Some(name) => {
-                let dir = root.join("crates").join(name.as_str());
-                let vers = blocking(move || cached_versions_in(&dir)).await?;
+                let vers = blocking(move || {
+                    crate::cache::find_package_cache_dir(&root, &name)
+                        .map(|dir| cached_versions_in(&root.join("crates").join(dir.as_str())))
+                        .unwrap_or_default()
+                })
+                .await?;
                 vers.into_iter()
                     .map(|v| v.to_string())
                     .filter(|v| v.starts_with(prefix))
@@ -508,13 +514,13 @@ async fn complete_item_paths(
         return Vec::new();
     };
     // Complete from the same version and docs that the item resource read loads.
-    let Ok(Some(ver)) = cache
-        .find_cached_version(&name, &spec, CachedDocs::Readable)
+    let Ok(Some(resolved)) = cache
+        .find_cached_crate(&name, &spec, CachedDocs::Readable)
         .await
     else {
         return Vec::new();
     };
-    let slot = CacheSlot::registry(name, ver);
+    let slot = CacheSlot::registry(resolved.name, resolved.version);
     let dir = cache.slot_dir(&slot);
     let variant = match blocking(move || ReadableDocs::in_dir(&dir)).await {
         Ok(ReadableDocs::Automatic) => None,
@@ -645,6 +651,13 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
+fn name_allowed(allowed: Option<&HashSet<String>>, name: &str) -> bool {
+    allowed.is_none_or(|set| {
+        name.parse::<CrateName>()
+            .is_ok_and(|parsed| set.contains(&parsed.normalized_key()))
+    })
+}
+
 pub(crate) fn scan_cache_sync(cache_root: &Path, allowed: Option<&HashSet<String>>) -> CacheStatus {
     let mut crates = Vec::new();
     let mut raw_entries: Vec<(String, String, PathBuf)> = Vec::new();
@@ -657,7 +670,7 @@ pub(crate) fn scan_cache_sync(cache_root: &Path, allowed: Option<&HashSet<String
             .into_iter()
             .map(|v| v.to_string())
             .collect();
-        if !versions.is_empty() && allowed.is_none_or(|set| set.contains(&name)) {
+        if !versions.is_empty() && name_allowed(allowed, &name) {
             crates.push(CachedCrate {
                 name: name.clone(),
                 versions,
@@ -686,7 +699,7 @@ pub(crate) fn scan_cache_sync(cache_root: &Path, allowed: Option<&HashSet<String
         push_slot(&mut raw_entries, "path", hash, slot_dir);
     }
 
-    raw_entries.retain(|(n, _, _)| allowed.is_none_or(|set| set.contains(n)));
+    raw_entries.retain(|(n, _, _)| name_allowed(allowed, n));
     raw_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut entries = Vec::new();

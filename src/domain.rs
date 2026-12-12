@@ -58,6 +58,29 @@ impl CrateName {
         self.value.replace('-', "_")
     }
 
+    /// Returns a lowercase key with `_` normalized to `-`, matching crates.io name equivalence.
+    pub(crate) fn normalized_key(&self) -> String {
+        self.value.to_ascii_lowercase().replace('_', "-")
+    }
+
+    /// Returns `true` if `self` and `other` name the same crates.io package
+    /// (ASCII case-insensitive, treating `-` and `_` as equivalent).
+    pub(crate) fn same_package(&self, other: &Self) -> bool {
+        self.normalized_key() == other.normalized_key()
+    }
+
+    /// Returns distinct (case-insensitive) sparse-index spellings: `self`, all `-`, all `_`.
+    pub(crate) fn index_spelling_candidates(&self) -> Vec<Self> {
+        let mut out = vec![self.clone()];
+        let lower = self.value.to_ascii_lowercase();
+        for value in [lower.replace('_', "-"), lower.replace('-', "_")] {
+            if !out.iter().any(|e| e.value.eq_ignore_ascii_case(&value)) {
+                out.push(Self { value });
+            }
+        }
+        out
+    }
+
     /// Returns the lowercase crates.io sparse index relative path for this crate.
     pub fn sparse_index_path(&self) -> String {
         let lower = self.value.to_ascii_lowercase();
