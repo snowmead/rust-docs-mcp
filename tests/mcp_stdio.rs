@@ -345,6 +345,198 @@ fn cli_call_get_item_works_offline_on_fixture() {
 }
 
 #[tokio::test]
+async fn get_item_suggests_at_most_three_near_names_from_same_module() {
+    use rust_docs_mcp::cache::write_atomic;
+
+    let cache_dir = TempDir::new().unwrap();
+    let json = br#"{
+      "root": 0,
+      "format_version": 61,
+      "index": {
+        "0": {"id": 0, "name": "demo", "inner": {"module": {"items": [1, 2, 3, 4, 5, 6, 7]}}},
+        "1": {"id": 1, "name": null, "inner": {"use": {"source": "crate::de::from_str", "name": "from_str", "id": 10, "is_glob": false}}},
+        "2": {"id": 2, "name": "item_a", "inner": {"function": {}}},
+        "3": {"id": 3, "name": "item_b", "inner": {"function": {}}},
+        "4": {"id": 4, "name": "item_c", "inner": {"function": {}}},
+        "5": {"id": 5, "name": "item_d", "inner": {"function": {}}},
+        "6": {"id": 6, "name": "item_e", "inner": {"function": {}}},
+        "7": {"id": 7, "name": "sub", "inner": {"module": {"items": [8]}}},
+        "8": {"id": 8, "name": "from_string", "inner": {"function": {}}},
+        "10": {"id": 10, "name": "from_str", "inner": {"function": {}}}
+      },
+      "paths": {}
+    }"#;
+    write_atomic(&cache_dir.path().join("crates/demo/1.0.0/docs.json"), json).unwrap();
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new().unwrap(),
+    );
+
+    // Near typo suggests same-module re-export `demo::from_str`, not `demo::sub::from_string`.
+    let mut typo = get_item_params("demo", "demo::from_string");
+    typo.version = Some("1.0.0".to_owned());
+    let err = server.lookup_item(typo).await.unwrap_err().to_string();
+    assert!(
+        err.contains(". Did you mean `demo::from_str`? Use `search_items` to find its path"),
+        "expected same-module suggestion with clean punctuation, got: {err}"
+    );
+    assert!(!err.contains("?;"), "got: {err}");
+    assert!(!err.contains("demo::sub::from_string"), "got: {err}");
+
+    // At most 3 suggestions when more than 3 near names exist in the same module.
+    let mut many = get_item_params("demo", "demo::item_z");
+    many.version = Some("1.0.0".to_owned());
+    let many_err = server.lookup_item(many).await.unwrap_err().to_string();
+    assert!(
+        many_err.contains(". Did you mean `demo::item_a`, `demo::item_b`, `demo::item_c`? Use "),
+        "expected capped top-3 suggestions, got: {many_err}"
+    );
+    assert!(!many_err.contains("demo::item_d"), "got: {many_err}");
+
+    // Unrelated missing name gets no "did you mean" clause.
+    let mut far = get_item_params("demo", "demo::completely_unrelated");
+    far.version = Some("1.0.0".to_owned());
+    let far_err = server.lookup_item(far).await.unwrap_err().to_string();
+    assert!(!far_err.contains("did you mean"), "got: {far_err}");
+
+    // Exact hit stays clean with no suggestion text.
+    let mut exact = get_item_params("demo", "demo::from_str");
+    exact.version = Some("1.0.0".to_owned());
+    let ok = server.lookup_item(exact).await.unwrap();
+    assert!(ok.contains("# demo::from_str"), "got: {ok}");
+    assert!(!ok.contains("did you mean"), "got: {ok}");
+}
+
+#[tokio::test]
+async fn get_item_distinguishes_yanked_version_from_missing_version() {
+    use common::mock_http::{MockHttp, response};
+    use rust_docs_mcp::docs_rs::Endpoints;
+
+    let http = MockHttp::start(|path| match path {
+        "/de/mo/demo" => response(
+            "200 OK",
+            b"{\"vers\":\"1.0.0\",\"yanked\":false}\n{\"vers\":\"1.0.1\",\"yanked\":true}\n",
+        ),
+        _ => response("404 Not Found", b""),
+    });
+    let cache_dir = TempDir::new().unwrap();
+    let client = DocsRsClient::with_endpoints(Endpoints {
+        index: http.url(),
+        docs: http.url(),
+        archive: http.url(),
+    })
+    .unwrap();
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        client,
+    );
+
+    let mut yanked = get_item_params("demo", "demo::Thing");
+    yanked.version = Some("1.0.1".to_owned());
+    let yank_err = server.lookup_item(yanked).await.unwrap_err().to_string();
+    assert!(
+        yank_err.contains("1.0.1") && yank_err.contains("is yanked"),
+        "expected yanked version message, got: {yank_err}"
+    );
+    assert!(
+        !yank_err.contains("non-yanked"),
+        "old 1.1.0 wording must be absent, got: {yank_err}"
+    );
+
+    let mut missing = get_item_params("demo", "demo::Thing");
+    missing.version = Some("9.9.9".to_owned());
+    let miss_err = server.lookup_item(missing).await.unwrap_err().to_string();
+    assert!(
+        miss_err.contains("9.9.9") && miss_err.contains("was not found"),
+        "expected missing version message, got: {miss_err}"
+    );
+    assert!(!miss_err.contains("yanked"), "got: {miss_err}");
+}
+
+#[tokio::test]
+async fn docs_rs_unavailable_error_shows_valid_nested_cache_crate_source_hint() {
+    use common::mock_http::{MockHttp, response};
+    use rust_docs_mcp::cache_tools::CacheCrateParams;
+    use rust_docs_mcp::docs_rs::Endpoints;
+
+    let http = MockHttp::start(|path| match path {
+        "/de/mo/demo" => response("200 OK", b"{\"vers\":\"1.0.0\",\"yanked\":false}\n"),
+        _ => response("404 Not Found", b""),
+    });
+    let cache_dir = TempDir::new().unwrap();
+    let client = DocsRsClient::with_endpoints(Endpoints {
+        index: http.url(),
+        docs: http.url(),
+        archive: http.url(),
+    })
+    .unwrap();
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        client,
+    );
+
+    let mut params = get_item_params("demo", "demo::Thing");
+    params.version = Some("1.0.0".to_owned());
+    let err = server.lookup_item(params).await.unwrap_err().to_string();
+    let expected_json = r#"{"source": {"type": "registry", "crate": "demo", "version": "1.0.0"}}"#;
+    assert!(
+        err.contains(expected_json),
+        "expected nested source hint `{expected_json}`, got: {err}"
+    );
+    serde_json::from_str::<CacheCrateParams>(expected_json)
+        .expect("hint JSON must deserialize into CacheCrateParams");
+}
+
+#[tokio::test]
+async fn cache_status_labels_read_tool_and_legacy_registry_entries_as_docs_rs() {
+    use common::mock_http::{MockHttp, response};
+    use rust_docs_mcp::cache_tools::{CacheStatusParams, cache_status};
+    use rust_docs_mcp::docs_rs::Endpoints;
+
+    const ITOA_V61: &[u8] = include_bytes!("fixtures/itoa-1.0.19-v61.json.zst");
+
+    let http = MockHttp::start(|path| match path {
+        "/it/oa/itoa" => response("200 OK", b"{\"vers\":\"1.0.19\",\"yanked\":false}\n"),
+        "/crate/itoa/1.0.19/json" => response("200 OK", ITOA_V61),
+        _ => response("404 Not Found", b""),
+    });
+    let cache_dir = TempDir::new().unwrap();
+    // Seed a legacy registry entry without `source.json`.
+    seed_semver(cache_dir.path(), "1.0.28");
+
+    let client = DocsRsClient::with_endpoints(Endpoints {
+        index: http.url(),
+        docs: http.url(),
+        archive: http.url(),
+    })
+    .unwrap();
+    let cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let server = McpServer::new(cache, client);
+
+    // Populate `itoa` via a read tool (`get_item`).
+    let md = server
+        .lookup_item(get_item_params("itoa", "itoa::Buffer"))
+        .await
+        .unwrap();
+    assert!(md.contains("# itoa::Buffer"), "got: {md}");
+
+    let status_cache = DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let status = cache_status(&status_cache, CacheStatusParams { crates: None })
+        .await
+        .unwrap();
+    let text = status.to_compact_text();
+    assert!(
+        text.contains("## itoa 1.0.19 [docs.rs]"),
+        "expected [docs.rs] for read-tool entry, got:\n{text}"
+    );
+    assert!(
+        text.contains("## semver 1.0.28 [docs.rs]"),
+        "expected [docs.rs] for legacy registry entry, got:\n{text}"
+    );
+    assert!(!text.contains("[cached]"), "got:\n{text}");
+}
+
+#[tokio::test]
 #[ignore = "requires network access to crates.io and docs.rs"]
 async fn live_docs_rs_get_item_serde_deserialize() {
     let cache_dir = TempDir::new().unwrap();

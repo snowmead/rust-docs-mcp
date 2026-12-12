@@ -36,6 +36,7 @@ pub enum OverviewSection {
 /// Wire parameters for the `crate_overview` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct CrateOverviewParams {
     /// Crate name (for example `"clap"` or `"serde"`).
     #[serde(rename = "crate")]
@@ -49,7 +50,7 @@ pub struct CrateOverviewParams {
     /// Optional module or item path to focus `structure` on (for example `"sync"` or `"tokio::sync"`).
     pub focus: Option<String>,
     /// Optional explicit source (`registry`, `git`, or `path`) to inspect cached Git or Path entries.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::cache_tools::deserialize_source")]
     pub source: Option<SourceParam>,
     /// Optional workspace member name when inspecting a multi-crate Git or Path workspace.
     #[serde(default)]

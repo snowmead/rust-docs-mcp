@@ -17,6 +17,11 @@ use std::fmt::{self, Write as _};
 use std::str::FromStr;
 use thiserror::Error;
 
+/// Near-name suggestion bounds for missing-item errors (`len / 3`, clamped, top 3).
+const MAX_SUGGESTIONS: usize = 3;
+const MAX_SUGGESTION_DISTANCE: usize = 4;
+const SUGGESTION_LEN_DIVISOR: usize = 3;
+
 /// Sections that [`render_item`] and `get_item` can include in Markdown output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -99,13 +104,19 @@ pub enum QueryError {
     },
 }
 
-/// Paths in other crates that a failed lookup may have run into through a re-export.
+/// Paths in other crates and near same-module names for a failed lookup.
 ///
 /// Rustdoc JSON does not inline another crate's items, so a failed path lookup names the
-/// re-exports that may hold the item, and it always points at `search_items`.
+/// re-exports that may hold the item, near names in the same module, and `search_items`.
 #[derive(Debug, Default)]
 pub struct Reexports {
-    pub(crate) hops: Vec<ReexportHop>,
+    details: Option<Box<MissDetails>>,
+}
+
+#[derive(Debug, Default)]
+struct MissDetails {
+    hops: Vec<ReexportHop>,
+    suggestions: Vec<String>,
 }
 
 /// One external re-export hop discovered during path lookup.
@@ -131,72 +142,90 @@ pub(crate) fn external_use_hop(krate: &Crate, item: &Item, rem: &[String]) -> Op
 }
 
 impl Reexports {
-    /// Collects the re-exports of other crates at the point where `segments` stops resolving.
-    fn nearest(krate: &Crate, segments: &[String]) -> Self {
-        let Some(mut current) = krate.index.get(&krate.root) else {
-            return Self::default();
+    pub(crate) fn hops(&self) -> &[ReexportHop] {
+        self.details.as_deref().map_or(&[], |d| &d.hops)
+    }
+
+    fn for_miss(krate: &Crate, segments: &[String]) -> Self {
+        let hops = nearest_reexports(krate, segments);
+        let suggestions = suggest_same_module_names(krate, segments);
+        let details = (!hops.is_empty() || !suggestions.is_empty())
+            .then(|| Box::new(MissDetails { hops, suggestions }));
+        Self { details }
+    }
+}
+
+/// Collects the re-exports of other crates at the point where `segments` stops resolving.
+fn nearest_reexports(krate: &Crate, segments: &[String]) -> Vec<ReexportHop> {
+    let Some(mut current) = krate.index.get(&krate.root) else {
+        return Vec::new();
+    };
+    for (idx, seg) in segments.iter().enumerate().skip(1) {
+        let ItemKind::Module(module) = &current.inner else {
+            break;
         };
-        for (idx, seg) in segments.iter().enumerate().skip(1) {
-            let ItemKind::Module(module) = &current.inner else {
-                break;
-            };
-            let children = find_module_children(krate, module, current.id, seg);
-            if let Some(submod) = children
-                .iter()
-                .find(|i| matches!(i.inner, ItemKind::Module(_)))
-            {
-                current = submod;
-                continue;
-            }
-            use ItemKind as K;
-            let leaf = |k: &ItemKind| {
-                matches!(
-                    k,
-                    K::Use(_) | K::Function(_) | K::Constant(_) | K::Static(_)
-                ) || matches!(k, K::Macro(_) | K::ProcMacro(_))
-            };
-            if children.iter().any(|item| !leaf(&item.inner)) {
-                return Self::default();
-            }
-            let mut has_use = false;
-            let mut hops = Vec::new();
-            for item in children {
-                if matches!(item.inner, ItemKind::Use(_)) {
-                    has_use = true;
-                    if let Some(hop) = external_use_hop(krate, item, &segments[idx + 1..])
-                        && !hops.contains(&hop)
-                    {
-                        hops.push(hop);
-                    }
+        let children = find_module_children(krate, module, current.id, seg);
+        if let Some(submod) = children
+            .iter()
+            .find(|i| matches!(i.inner, ItemKind::Module(_)))
+        {
+            current = submod;
+            continue;
+        }
+        use ItemKind as K;
+        let leaf = |k: &ItemKind| {
+            matches!(
+                k,
+                K::Use(_) | K::Function(_) | K::Constant(_) | K::Static(_)
+            ) || matches!(k, K::Macro(_) | K::ProcMacro(_))
+        };
+        if children.iter().any(|item| !leaf(&item.inner)) {
+            return Vec::new();
+        }
+        let mut has_use = false;
+        let mut hops = Vec::new();
+        for item in children {
+            if matches!(item.inner, ItemKind::Use(_)) {
+                has_use = true;
+                if let Some(hop) = external_use_hop(krate, item, &segments[idx + 1..])
+                    && !hops.contains(&hop)
+                {
+                    hops.push(hop);
                 }
             }
-            if has_use {
-                return Self { hops };
-            }
-            return Self {
-                hops: module
-                    .items
-                    .iter()
-                    .filter_map(|id| krate.index.get(id))
-                    .filter(|item| matches!(&item.inner, ItemKind::Use(imp) if imp.is_glob))
-                    .filter_map(|item| external_use_hop(krate, item, &segments[idx..]))
-                    .collect(),
-            };
         }
-        Self::default()
+        if has_use {
+            return hops;
+        }
+        return module
+            .items
+            .iter()
+            .filter_map(|id| krate.index.get(id))
+            .filter(|item| matches!(&item.inner, ItemKind::Use(imp) if imp.is_glob))
+            .filter_map(|item| external_use_hop(krate, item, &segments[idx..]))
+            .collect();
     }
+    Vec::new()
 }
 
 impl fmt::Display for Reexports {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (mut use_lead, mut this_lead) = ("; use", "; this");
+        if let Some(d) = self.details.as_deref()
+            && !d.suggestions.is_empty()
+        {
+            let list: Vec<_> = d.suggestions.iter().map(|s| format!("`{s}`")).collect();
+            write!(f, ". Did you mean {}?", list.join(", "))?;
+            (use_lead, this_lead) = (" Use", " This");
+        }
         let mut sources: Vec<&str> = Vec::new();
-        for hop in &self.hops {
+        for hop in self.hops() {
             if !sources.contains(&hop.prefix.as_str()) {
                 sources.push(&hop.prefix);
             }
         }
         if sources.is_empty() {
-            return f.write_str("; use `search_items` to find its path");
+            return write!(f, "{use_lead} `search_items` to find its path");
         }
         let globs: Vec<_> = sources.iter().map(|s| format!("`{s}::*`")).collect();
         let globs = globs.join(", ");
@@ -206,13 +235,13 @@ impl fmt::Display for Reexports {
         if std_only {
             return write!(
                 f,
-                "; this path re-exports {globs} from the standard library, \
+                "{this_lead} path re-exports {globs} from the standard library, \
                  which this server does not serve"
             );
         }
         write!(
             f,
-            "; this path re-exports {globs} from another crate, where the item may be \
+            "{this_lead} path re-exports {globs} from another crate, where the item may be \
              documented; otherwise use `search_items` to find its path"
         )
     }
@@ -308,7 +337,7 @@ pub fn resolve_item_all<'a>(
         crate_name: crate_name.clone(),
         version: version.clone(),
         selector: ItemSelector::Path(item_path.clone()),
-        reexports: Reexports::nearest(krate, &candidate),
+        reexports: Reexports::for_miss(krate, &candidate),
     })
 }
 
@@ -514,11 +543,24 @@ fn find_module_children<'a>(
     seg: &str,
 ) -> Vec<&'a Item> {
     let mut matches = Vec::new();
-    let mut seen_matches = HashSet::new();
+    let mut seen = HashSet::new();
+    visit_module_items(krate, root_module, root_id, |name, item, dedup_id| {
+        if name == seg && seen.insert(dedup_id) {
+            matches.push(item);
+        }
+    });
+    matches
+}
+
+fn visit_module_items<'a>(
+    krate: &'a Crate,
+    root_module: &'a Module,
+    root_id: ItemId,
+    mut emit: impl FnMut(&'a str, &'a Item, ItemId),
+) {
     let mut visited_globs = HashSet::from([root_id]);
     let mut worklist = vec![root_module];
     let mut cursor = 0;
-
     while cursor < worklist.len() {
         let module = worklist[cursor];
         cursor += 1;
@@ -533,18 +575,15 @@ fn find_module_children<'a>(
                     if let Some(target_id) = import.id {
                         glob_targets.push(target_id);
                     }
-                } else if import.name == seg {
+                } else {
                     let resolved = import
                         .id
                         .and_then(|id| krate.index.get(&id))
                         .unwrap_or(child);
-                    let dedup_id = import.id.unwrap_or(child.id);
-                    if seen_matches.insert(dedup_id) {
-                        matches.push(resolved);
-                    }
+                    emit(&import.name, resolved, import.id.unwrap_or(child.id));
                 }
-            } else if child.name.as_deref() == Some(seg) && seen_matches.insert(child.id) {
-                matches.push(child);
+            } else if let Some(name) = child.name.as_deref() {
+                emit(name, child, child.id);
             }
         }
 
@@ -558,9 +597,11 @@ fn find_module_children<'a>(
             match &target.inner {
                 ItemKind::Module(glob_mod) => worklist.push(glob_mod),
                 ItemKind::Enum(glob_enum) => {
-                    for found in find_all_named(krate, &glob_enum.variants, seg) {
-                        if seen_matches.insert(found.id) {
-                            matches.push(found);
+                    for vid in &glob_enum.variants {
+                        if let Some(v) = krate.index.get(vid)
+                            && let Some(name) = v.name.as_deref()
+                        {
+                            emit(name, v, v.id);
                         }
                     }
                 }
@@ -587,8 +628,6 @@ fn find_module_children<'a>(
             }
         }
     }
-
-    matches
 }
 
 fn find_all_named<'a, 'b>(
@@ -599,6 +638,52 @@ fn find_all_named<'a, 'b>(
     ids.iter()
         .filter_map(|id| krate.index.get(id))
         .filter(move |item| item.name.as_deref() == Some(name))
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct NearName<'a> {
+    distance: usize,
+    exact_distance: usize,
+    name: &'a str,
+}
+
+fn suggest_same_module_names(krate: &Crate, candidate: &[String]) -> Vec<String> {
+    let Some((target, parent)) = candidate.split_last().filter(|(_, p)| !p.is_empty()) else {
+        return Vec::new();
+    };
+    let mut names = HashSet::new();
+    for item in walk_module_path_all(krate, parent) {
+        if let ItemKind::Module(module) = &item.inner {
+            visit_module_items(krate, module, item.id, |name, _, _| {
+                names.insert(name);
+            });
+        }
+    }
+    let target_lower = target.to_ascii_lowercase();
+    let target_len = target_lower.chars().count();
+    let max_dist = (target_len / SUGGESTION_LEN_DIVISOR).clamp(1, MAX_SUGGESTION_DISTANCE);
+    let mut ranked: Vec<NearName<'_>> = names
+        .into_iter()
+        .filter_map(|name| {
+            let cand_len = name.chars().count();
+            if name == target || cand_len.abs_diff(target_len) > max_dist {
+                return None;
+            }
+            let distance = strsim::damerau_levenshtein(&target_lower, &name.to_ascii_lowercase());
+            (distance <= max_dist && distance < target_len.max(cand_len)).then(|| NearName {
+                distance,
+                exact_distance: strsim::damerau_levenshtein(target, name),
+                name,
+            })
+        })
+        .collect();
+    ranked.sort();
+    let prefix = parent.join("::");
+    ranked
+        .into_iter()
+        .take(MAX_SUGGESTIONS)
+        .map(|entry| format!("{prefix}::{}", entry.name))
+        .collect()
 }
 
 fn canonical_path_for_id(

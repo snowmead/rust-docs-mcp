@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0
+
+Small fixes from the 1.0 smoke test (#82). One of them changes what the tools
+accept, so this is a minor release.
+
+- A tool call with an unknown parameter is now an error that names it and the
+  tool's valid parameters (a nested one as `source.<field>`). Before, it was
+  ignored: a misspelled `ver` in `remove_crate` removed every version, and a
+  misspelled `force` skipped the refresh. The input schemas now say
+  `additionalProperties: false`.
+- A missing item suggests up to three near names from the same module
+  (`serde_json::from_string` suggests `from_str`).
+- A yanked version and a version that never existed get different messages.
+- The docs.rs hint shows the nested `source` form for `cache_crate`.
+- `cache_status` labels every crates.io entry `[docs.rs]`.
+
+Library: `SourceError` has a new variant, `VersionYanked`.
+
 ## 1.1.0
 
 `get_item` follows a re-export into the crate that defines the item (#78).
