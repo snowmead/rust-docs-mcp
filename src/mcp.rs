@@ -268,12 +268,11 @@ impl McpServer {
             no_default_features: params.no_default_features,
             all_features: params.all_features,
         };
-        let (c, v, m) = (
-            &params.crate_name,
-            params.version.as_deref(),
-            params.member.as_deref(),
-        );
-        let loaded = self.load_crate(c, v, params.source, m, flags).await?;
+        let v = params.version.as_deref();
+        let m = params.member.as_deref();
+        let loaded = self
+            .load_crate(&params.crate_name, v, params.source, m, flags)
+            .await?;
         tokio::task::spawn_blocking(move || {
             let index = loaded.krate.search_index(&loaded.target.name);
             let results = index.search(&SearchQuery {
@@ -283,18 +282,9 @@ impl McpServer {
                 path_filter: params.path.as_deref(),
                 limit: params.limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
             })?;
-            let text = search::format_results(
-                &loaded.target.name,
-                &loaded.target.version,
-                params.query.as_deref(),
-                &results,
-            );
-            let data = search::SearchOutput::from_results(
-                &loaded.target.name,
-                &loaded.target.version,
-                params.query.as_deref(),
-                &results,
-            );
+            let (t, q) = (&loaded.target, params.query.as_deref());
+            let text = search::format_results(&t.name, &t.version, q, &results);
+            let data = search::SearchOutput::from_results(&t.name, &t.version, q, &results);
             Ok((text, data))
         })
         .await?
@@ -346,9 +336,9 @@ impl McpServer {
             (None, None | Some(_)) => return bad("specify `path` or a non-empty `items` list"),
         };
         let is_batch = raw_targets.len() > 1;
-        let mut parsed_targets: Vec<Result<ItemSelector, DomainError>> = raw_targets
+        let mut parsed_targets: Vec<_> = raw_targets
             .iter()
-            .map(|raw| raw.parse::<ItemSelector>())
+            .map(|r| r.parse::<ItemSelector>())
             .collect();
         if !is_batch && parsed_targets[0].is_err() {
             return Err(parsed_targets.remove(0).unwrap_err().into());
@@ -359,20 +349,17 @@ impl McpServer {
             no_default_features: params.no_default_features,
             all_features: params.all_features,
         };
-        let (c, v, m) = (
-            &params.crate_name,
-            params.version.as_deref(),
-            params.member.as_deref(),
-        );
-        let loaded = self.load_crate(c, v, params.source, m, flags).await?;
+        let v = params.version.as_deref();
+        let m = params.member.as_deref();
+        let loaded = self
+            .load_crate(&params.crate_name, v, params.source, m, flags)
+            .await?;
 
         let sections = params
             .include
             .unwrap_or_else(|| IncludeSection::default_set().to_vec());
-        let ctx_lines = params
-            .context_lines
-            .unwrap_or(DEFAULT_CONTEXT_LINES)
-            .min(MAX_CONTEXT_LINES);
+        let ctx_lines = params.context_lines.unwrap_or(DEFAULT_CONTEXT_LINES);
+        let ctx_lines = ctx_lines.min(MAX_CONTEXT_LINES);
         let mut source_errs: HashMap<CacheSlot, Option<String>> = HashMap::new();
         let mut pending = Vec::with_capacity(raw_targets.len());
         let want_source = sections.contains(&IncludeSection::Source);
@@ -387,16 +374,14 @@ impl McpServer {
                 Err(err) => Err(err.into()),
             };
             if want_source && let Ok(items) = &result {
-                let cache = &self.cache;
-                let src = &self.source;
+                let (c, s) = (&self.cache, &self.source);
                 for item in items {
                     let slot = &item.loaded.target.slot;
                     if let CacheSlot::Registry { name, version } = slot
                         && !source_errs.contains_key(slot)
                     {
                         let r =
-                            sources::fetch_registry_source_if_missing(cache, src, name, version)
-                                .await;
+                            sources::fetch_registry_source_if_missing(c, s, name, version).await;
                         let err = r.err().map(|e| format!("failed to fetch source archive ({e}); run `cache_crate` when online or build locally with Cargo"));
                         source_errs.insert(slot.clone(), err);
                     }
@@ -419,7 +404,8 @@ impl McpServer {
         depth: usize,
         attempts: &mut usize,
     ) -> Result<Vec<ResolvedTarget>, ToolError> {
-        let can_hop = matches!(selector, ItemSelector::Path(_)) && loaded.target.slot.is_registry();
+        let is_path = matches!(selector, ItemSelector::Path(_));
+        let can_hop = is_path && loaded.target.slot.is_registry();
         let parent = ResolvedCrate {
             name: loaded.target.name.clone(),
             version: loaded.target.version.clone(),
@@ -431,11 +417,8 @@ impl McpServer {
             ItemSelector::Id(_) => String::new(),
         });
         let res = tokio::task::spawn_blocking(move || {
-            let t = &loaded.target;
-            let k = &loaded.krate;
-            let id_paths =
-                matches!(selector, ItemSelector::Id(_)).then(|| k.search_index(&t.name).id_paths());
-            let is_path = matches!(selector, ItemSelector::Path(_));
+            let (t, k) = (&loaded.target, &loaded.krate);
+            let id_paths = (!is_path).then(|| k.search_index(&t.name).id_paths());
             query::resolve_selector_all(k, &t.name, &t.version, &selector, id_paths).map(|found| {
                 found
                     .into_iter()
@@ -456,15 +439,12 @@ impl McpServer {
             Ok(items) if !can_hop => Ok(items),
             Ok(items) if depth > 0 && items.iter().all(|r| r.ext_hop.is_some()) => {
                 let hops = items.into_iter().filter_map(|r| r.ext_hop).collect();
-                let err = || {
-                    QueryError::InvalidTarget {
-                        reason: "re-export hop unresolved",
-                    }
-                    .into()
+                let err = QueryError::InvalidTarget {
+                    reason: "re-export hop unresolved",
                 };
                 self.try_hops(&parent, hops, &via, depth + 1, attempts)
                     .await
-                    .ok_or_else(err)
+                    .ok_or_else(|| err.into())
             }
             Ok(items) => {
                 let mut out: Vec<ResolvedTarget> = Vec::with_capacity(items.len());
@@ -514,18 +494,17 @@ impl McpServer {
         if next_depth > MAX_REEXPORT_HOPS {
             return None;
         }
-        let s = &self.source;
-        let c = &self.cache;
+        let (s, c) = (&self.source, &self.cache);
         for hop in hops {
+            if *attempts == 0 {
+                break;
+            }
             let Some(target) = hop.target.segments().first() else {
                 continue;
             };
             let Some(dep) = s.resolve_dep(c, parent, target, attempts).await else {
                 continue;
             };
-            if s.is_dep_failed(&dep) {
-                continue;
-            }
             if *attempts == 0 {
                 break;
             }
@@ -537,13 +516,18 @@ impl McpServer {
                 Ok(loaded) => loaded,
                 Err(err) => {
                     tracing::debug!("re-export load {pkg} {ver} failed: {err}");
-                    self.source.mark_dep_failed(dep);
+                    let src = if let ToolError::Source(e) = &err {
+                        Some(e)
+                    } else {
+                        None
+                    };
+                    s.record_dep_failure(c, dep, src, attempts).await;
                     continue;
                 }
             };
             let sel = ItemSelector::Path(hop.target);
-            let ask = Some(via.to_owned());
-            let fut = self.resolve_at_depth(dep_loaded, sel, ask, next_depth, attempts);
+            let fut =
+                self.resolve_at_depth(dep_loaded, sel, Some(via.to_owned()), next_depth, attempts);
             match Box::pin(fut).await {
                 Ok(found) => return Some(found),
                 Err(err) => tracing::debug!("re-export hop via `{via}` missed: {err}"),
@@ -774,15 +758,13 @@ fn render_pending(
     let mut first_err: Option<ToolError> = None;
     let mut any_ok = false;
     for target in pending {
-        let prev_blocks = blocks.len();
-        let prev_links = links.len();
+        let (prev_blocks, prev_links) = (blocks.len(), links.len());
         let target_res = target.result.and_then(|items| {
             for r in items {
-                let t = &r.loaded.target;
-                let Some(item) = r.loaded.krate.index.get(&r.item_id) else {
+                let (t, k) = (&r.loaded.target, &r.loaded.krate);
+                let Some(item) = k.index.get(&r.item_id) else {
                     continue;
                 };
-                let k = &r.loaded.krate;
                 let via = r.reexported_as.as_deref();
                 let res = ResolvedItem { item, path: r.path };
                 let mut md =

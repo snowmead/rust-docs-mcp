@@ -15,7 +15,9 @@ use rust_docs_mcp::mcp::McpServer;
 use rust_docs_mcp::query::IncludeSection;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tempfile::TempDir;
 
 struct MockRegistry {
@@ -1120,4 +1122,234 @@ async fn hop_failures_stdlib_and_path_sources_fall_back_cleanly() {
         .to_string();
     assert!(path_err.contains("`dep_builder::*`"), "got:\n{path_err}");
     assert_eq!(reg.requests().len(), req_before_path);
+}
+
+#[tokio::test]
+async fn transport_failure_ends_walk_on_first_dep() {
+    let facade_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "facade", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1, 2, 3, 4] } } },
+            "1": { "id": 1, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_a", "name": "dep_a", "id": 91, "is_glob": true } } },
+            "2": { "id": 2, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_b", "name": "dep_b", "id": 92, "is_glob": true } } },
+            "3": { "id": 3, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_c", "name": "dep_c", "id": 93, "is_glob": true } } },
+            "4": { "id": 4, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_d", "name": "dep_d", "id": 94, "is_glob": true } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["facade"], "kind": "module" },
+            "91": { "crate_id": 1, "path": ["dep_a"], "kind": "module" },
+            "92": { "crate_id": 2, "path": ["dep_b"], "kind": "module" },
+            "93": { "crate_id": 3, "path": ["dep_c"], "kind": "module" },
+            "94": { "crate_id": 4, "path": ["dep_d"], "kind": "module" }
+        }
+    }"#;
+    let deps_json = index_line(
+        "facade",
+        "1.0.0",
+        false,
+        r#"
+            {"name":"dep_a","req":"^1.0","kind":"normal"},
+            {"name":"dep_b","req":"^1.0","kind":"normal"},
+            {"name":"dep_c","req":"^1.0","kind":"normal"},
+            {"name":"dep_d","req":"^1.0","kind":"normal"}
+        "#,
+        None,
+    );
+
+    // Every request gets an abrupt connection close -> transport error (`SourceError::HttpRequest`).
+    let reqs = Arc::new(Mutex::new(Vec::new()));
+    let reqs_c = Arc::clone(&reqs);
+    let http = MockHttp::start(move |path| {
+        reqs_c.lock().unwrap().push(path.to_owned());
+        Vec::new()
+    });
+
+    let dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let name: CrateName = "facade".parse().unwrap();
+    let ver = CrateVersion::new("1.0.0".parse().unwrap());
+    let json_path = cache.crate_json_path(&name, &ver);
+    write_atomic(&json_path, facade_json.as_bytes()).unwrap();
+    write_atomic(&json_path.with_file_name("deps.json"), deps_json.as_bytes()).unwrap();
+
+    let endpoints = Endpoints {
+        index: http.url(),
+        docs: http.url(),
+        archive: http.url(),
+    };
+    let server = McpServer::new(cache, DocsRsClient::with_endpoints(endpoints).unwrap());
+    let mut params = get_item_params("facade", "facade::DoesNotExist");
+    params.version = Some("1.0.0".to_owned());
+    let err = server.lookup_item(params).await.unwrap_err().to_string();
+    assert!(err.contains("`dep_a::*`"), "got:\n{err}");
+    // Walk must stop on the first dependency's transport failure (never touching dep_b..dep_d).
+    assert_eq!(
+        reqs.lock().unwrap().len(),
+        1,
+        "expected exactly 1 request, got {:?}",
+        reqs.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn no_docs_dep_remembered_on_disk_across_processes_and_recovers() {
+    let facade_json = glob_reexport_crate_json("facade", "lazy_dep");
+    let facade_deps = r#"{"name":"lazy_dep","req":"^0.55","kind":"normal"}"#;
+    let dep_json = struct_crate_json("lazy_dep", "LazyFrame", "Lazy frame.", None);
+    let docs_ready = Arc::new(AtomicBool::new(false));
+    let docs_ready_c = Arc::clone(&docs_ready);
+    let reqs = Arc::new(Mutex::new(Vec::new()));
+    let reqs_c = Arc::clone(&reqs);
+
+    let f_idx = index_line("facade", "0.55.2", false, facade_deps, None);
+    let d_idx = index_line("lazy_dep", "0.55.2", false, "", None);
+    let http = MockHttp::start(move |path| {
+        reqs_c.lock().unwrap().push(path.to_owned());
+        if path == index_route("facade") {
+            response("200 OK", f_idx.as_bytes())
+        } else if path == docs_route("facade", "0.55.2") {
+            response("200 OK", facade_json.as_bytes())
+        } else if path == index_route("lazy_dep") {
+            response("200 OK", d_idx.as_bytes())
+        } else if path == docs_route("lazy_dep", "0.55.2") {
+            if docs_ready_c.load(Ordering::SeqCst) {
+                response("200 OK", dep_json.as_bytes())
+            } else {
+                response("404 Not Found", b"")
+            }
+        } else {
+            response("404 Not Found", b"")
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let make_server = |ttl: Duration| {
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+        let endpoints = Endpoints {
+            index: http.url(),
+            docs: http.url(),
+            archive: http.url(),
+        };
+        let client = DocsRsClient::with_endpoints(endpoints)
+            .unwrap()
+            .with_failure_ttl(ttl);
+        McpServer::new(cache, client)
+    };
+
+    // Process 1: `lazy_dep` has no docs on docs.rs -> falls back and writes `no-docs` on disk.
+    let s1 = make_server(Duration::from_millis(80));
+    let err1 = s1
+        .lookup_item(get_item_params("facade", "facade::DoesNotExist"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err1.contains("`lazy_dep::*`"), "got:\n{err1}");
+    assert!(dir.path().join("crates/lazy_dep/0.55.2/no-docs").is_file());
+
+    // Process 2 (fresh McpServer, same cache dir, within TTL): 0 index + 0 docs.rs requests!
+    let before_p2 = reqs.lock().unwrap().len();
+    let s2 = make_server(Duration::from_secs(300));
+    let err2 = s2
+        .lookup_item(get_item_params("facade", "facade::DoesNotExist"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err2.contains("`lazy_dep::*`"), "got:\n{err2}");
+    assert_eq!(
+        reqs.lock().unwrap().len(),
+        before_p2,
+        "warm new process must make 0 requests while no-docs marker is fresh"
+    );
+
+    // Once TTL expires and docs appear on docs.rs, a new process resolves it cleanly.
+    docs_ready.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s3 = make_server(Duration::from_millis(80));
+    let ok = s3
+        .lookup_item(get_item_params("facade", "facade::LazyFrame"))
+        .await
+        .unwrap();
+    assert!(
+        ok.starts_with("# facade::LazyFrame\n\n*struct re-exported from lazy_dep 0.55.2*"),
+        "got:\n{ok}"
+    );
+}
+
+#[tokio::test]
+async fn remembered_index_and_dep_failures_recover_after_ttl_in_one_process() {
+    let clap_json = glob_reexport_crate_json("clap", "clap_builder");
+    let clap_idx = index_line(
+        "clap",
+        "4.6.10",
+        false,
+        r#"{"name":"clap_builder","req":"=4.6.10","kind":"normal"}"#,
+        None,
+    );
+    let builder_idx = index_line("clap_builder", "4.6.10", false, "", None);
+    let builder_json = struct_crate_json("clap_builder", "Command", "CLI builder.", None);
+
+    let online = Arc::new(AtomicBool::new(false));
+    let online_c = Arc::clone(&online);
+    let reqs = Arc::new(Mutex::new(Vec::new()));
+    let reqs_c = Arc::clone(&reqs);
+
+    let http = MockHttp::start(move |path| {
+        reqs_c.lock().unwrap().push(path.to_owned());
+        if !online_c.load(Ordering::SeqCst) {
+            return response("503 Service Unavailable", b"");
+        }
+        if path == index_route("clap") {
+            response("200 OK", clap_idx.as_bytes())
+        } else if path == index_route("clap_builder") {
+            response("200 OK", builder_idx.as_bytes())
+        } else if path == docs_route("clap_builder", "4.6.10") {
+            response("200 OK", builder_json.as_bytes())
+        } else {
+            response("404 Not Found", b"")
+        }
+    });
+
+    // Warm `clap` docs.json (no deps.json) while network returns 503.
+    let dir = TempDir::new().unwrap();
+    let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+    let name: CrateName = "clap".parse().unwrap();
+    let ver = CrateVersion::new("4.6.10".parse().unwrap());
+    write_atomic(&cache.crate_json_path(&name, &ver), clap_json.as_bytes()).unwrap();
+
+    let endpoints = Endpoints {
+        index: http.url(),
+        docs: http.url(),
+        archive: http.url(),
+    };
+    let client = DocsRsClient::with_endpoints(endpoints)
+        .unwrap()
+        .with_failure_ttl(Duration::from_millis(60));
+    let server = McpServer::new(cache, client);
+
+    let mut params = get_item_params("clap", "clap::Command");
+    params.version = Some("4.6.10".to_owned());
+
+    // 1. Offline: fails index once, remembers Unavailable within TTL.
+    let err = server
+        .lookup_item(params.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("`clap_builder::*`"), "got:\n{err}");
+    let after_first = reqs.lock().unwrap().len();
+    assert_eq!(after_first, 1);
+
+    // 2. Immediate retry within TTL: 0 requests.
+    assert!(server.lookup_item(params.clone()).await.is_err());
+    assert_eq!(reqs.lock().unwrap().len(), after_first);
+
+    // 3. Network recovers + TTL expires: SAME server process resolves `clap::Command`!
+    online.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let md = server.lookup_item(params).await.unwrap();
+    assert!(
+        md.starts_with("# clap::Command\n\n*struct re-exported from clap_builder 4.6.10*"),
+        "got:\n{md}"
+    );
 }

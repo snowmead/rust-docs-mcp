@@ -1,13 +1,16 @@
 //! crates.io version resolution and docs.rs prebuilt rustdoc JSON fetching.
 
-use crate::cache::{CacheSlot, DocsCache, write_atomic};
+use crate::cache::{
+    CacheSlot, CachedDocs, DocsCache, VERSION_RESOLUTION_TTL, find_package_cache_dir, write_atomic,
+};
 use crate::domain::{CrateName, CrateVersion, VersionSpec};
 use reqwest::StatusCode;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const INDEX_BASE_URL: &str = "https://index.crates.io";
@@ -19,6 +22,7 @@ const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_DEP_CACHE_ENTRIES: usize = 256;
 const DEPS_FILE_NAME: &str = "deps.json";
+const NO_DOCS_FILE_NAME: &str = "no-docs";
 
 /// A crates.io package resolved to its canonical package name and concrete version.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -36,17 +40,22 @@ pub(crate) struct ResolvedDep {
     pub(crate) req: VersionReq,
 }
 
+enum SlotFile {
+    Deps(Vec<u8>),
+    NoDocs,
+}
+
 #[derive(Clone)]
 enum CachedDeps {
     Pending(String),
     Cached(Vec<ResolvedDep>),
-    Unavailable,
+    Unavailable(Instant),
 }
 
 #[derive(Default)]
 struct HopCache {
     deps: HashMap<ResolvedCrate, CachedDeps>,
-    failed: HashSet<ResolvedDep>,
+    failed: HashMap<ResolvedDep, Instant>,
 }
 
 /// Fetched sparse index body paired with its canonical package name.
@@ -121,6 +130,7 @@ pub struct DocsRsClient {
     client: reqwest::Client,
     endpoints: Endpoints,
     hops: Arc<StdMutex<HopCache>>,
+    failure_ttl: Duration,
 }
 
 /// Base URLs that a [`DocsRsClient`] fetches from, without trailing slashes.
@@ -166,12 +176,19 @@ impl DocsRsClient {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(SourceError::HttpClientInit)?;
-        let hops = Arc::default();
         Ok(Self {
             client,
             endpoints,
-            hops,
+            hops: Arc::default(),
+            failure_ttl: VERSION_RESOLUTION_TTL,
         })
+    }
+
+    /// Overrides how long failed re-export index/docs lookups are remembered (default 300s).
+    #[must_use]
+    pub fn with_failure_ttl(mut self, ttl: Duration) -> Self {
+        self.failure_ttl = ttl;
+        self
     }
 
     /// Returns the `.crate` archive download URL for `(name, version)`.
@@ -211,75 +228,124 @@ impl DocsRsClient {
         &self,
         cache: &DocsCache,
         parent: &ResolvedCrate,
-        target_ident: &str,
+        ident: &str,
         attempts: &mut usize,
     ) -> Option<ResolvedDep> {
-        let want: CrateName =
-            (!is_stdlib_crate(target_ident)).then(|| target_ident.parse().ok())??;
-        let pick = |d: Vec<ResolvedDep>| d.into_iter().find(|x| x.package.same_package(&want));
+        let want: CrateName = (!is_stdlib_crate(ident)).then(|| ident.parse().ok())??;
         let slot = CacheSlot::registry(parent.name.clone(), parent.version.clone());
         let path = cache.slot_dir(&slot).join(DEPS_FILE_NAME);
         let cached = self.hop_cache().deps.get(parent).cloned();
-        let raw_line = match cached {
-            Some(CachedDeps::Cached(deps)) => return pick(deps),
-            Some(CachedDeps::Unavailable) => return None,
-            Some(CachedDeps::Pending(raw)) => Some(raw),
-            None => {
-                let rp = path.clone();
-                if let Ok(Ok(raw)) =
-                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&rp)).await
-                    && let Some(deps) = parse_deps_line(&raw)
-                {
-                    self.put_deps(parent.clone(), CachedDeps::Cached(deps.clone()));
-                    return pick(deps);
+        let deps = 'deps: {
+            let raw_line = match cached {
+                Some(CachedDeps::Cached(deps)) => break 'deps deps,
+                Some(CachedDeps::Unavailable(until)) if Instant::now() < until => return None,
+                Some(CachedDeps::Pending(raw)) => Some(raw),
+                Some(CachedDeps::Unavailable(_)) | None => {
+                    if let Ok(Ok(raw)) =
+                        tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await
+                        && let Some(deps) = parse_deps_line(&raw)
+                    {
+                        self.put_deps(parent.clone(), CachedDeps::Cached(deps.clone()));
+                        break 'deps deps;
+                    }
+                    if *attempts == 0 {
+                        return None;
+                    }
+                    *attempts -= 1;
+                    let (n, v) = (&parent.name, &parent.version);
+                    match self.fetch_sparse_index(n).await {
+                        Ok(i) => find_index_line(&i.body, v).map(str::to_owned),
+                        Err(e) => {
+                            tracing::debug!("index {n} {v}: {e}");
+                            if matches!(e, SourceError::HttpRequest { url: _, source: _ }) {
+                                *attempts = 0;
+                            }
+                            None
+                        }
+                    }
                 }
-                if *attempts == 0 {
-                    return None;
-                }
-                *attempts -= 1;
-                let n = &parent.name;
-                let v = &parent.version;
-                self.fetch_sparse_index(n)
-                    .await
-                    .inspect_err(|e| tracing::debug!("index {n} {v}: {e}"))
-                    .ok()
-                    .and_then(|i| find_index_line(&i.body, v).map(str::to_owned))
+            };
+            if let Some(raw) = raw_line
+                && let Some(deps) = parse_deps_line(&raw)
+            {
+                write_slot_file(cache, &slot, SlotFile::Deps(raw.into_bytes())).await;
+                self.put_deps(parent.clone(), CachedDeps::Cached(deps.clone()));
+                break 'deps deps;
             }
+            self.put_deps(
+                parent.clone(),
+                CachedDeps::Unavailable(Instant::now() + self.failure_ttl),
+            );
+            return None;
         };
-        if let Some(raw) = raw_line
-            && let Some(deps) = parse_deps_line(&raw)
+        let dep = deps.into_iter().find(|x| x.package.same_package(&want))?;
+        (!self.is_dep_failed(cache, &dep).await).then_some(dep)
+    }
+
+    async fn is_dep_failed(&self, cache: &DocsCache, dep: &ResolvedDep) -> bool {
         {
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = write_atomic(&path, raw.as_bytes()) {
-                    tracing::debug!("write {}: {e}", path.display());
+            let c = &mut self.hop_cache().failed;
+            c.retain(|_, u| *u > Instant::now());
+            if c.contains_key(dep) {
+                return true;
+            }
+        }
+        let root = cache.root().to_path_buf();
+        let pkg = dep.package.clone();
+        let req = dep.req.clone();
+        let ttl = self.failure_ttl;
+        if let Ok(Some(rem)) = tokio::task::spawn_blocking(move || {
+            let dir = root
+                .join("crates")
+                .join(find_package_cache_dir(&root, &pkg)?.as_str());
+            let mut newest: Option<Version> = None;
+            for e in std::fs::read_dir(&dir).ok()?.flatten() {
+                if let Some(v) = e.file_name().to_str().and_then(|s| Version::parse(s).ok())
+                    && req.matches(&v)
+                {
+                    if CachedDocs::Any.is_cached_in(&e.path()) {
+                        return None;
+                    }
+                    newest = newest.max(Some(v));
                 }
-            })
-            .await;
-            self.put_deps(parent.clone(), CachedDeps::Cached(deps.clone()));
-            return pick(deps);
+            }
+            let p = dir.join(newest?.to_string()).join(NO_DOCS_FILE_NAME);
+            ttl.checked_sub(std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok()?)
+        })
+        .await
+        {
+            self.put_failed(dep.clone(), Instant::now() + rem);
+            return true;
         }
-        self.put_deps(parent.clone(), CachedDeps::Unavailable);
-        None
+        false
     }
 
-    pub(crate) fn is_dep_failed(&self, dep: &ResolvedDep) -> bool {
-        self.hop_cache().failed.contains(dep)
-    }
-
-    pub(crate) fn mark_dep_failed(&self, dep: ResolvedDep) {
-        let mut c = self.hop_cache();
-        if c.failed.len() >= MAX_DEP_CACHE_ENTRIES {
-            c.failed.clear();
+    pub(crate) async fn record_dep_failure(
+        &self,
+        cache: &DocsCache,
+        dep: ResolvedDep,
+        err: Option<&SourceError>,
+        attempts: &mut usize,
+    ) {
+        self.put_failed(dep, Instant::now() + self.failure_ttl);
+        if let Some(SourceError::HttpRequest { url: _, source: _ }) = err {
+            *attempts = 0;
+        } else if let Some(SourceError::DocsRsUnavailable {
+            crate_name: n,
+            version: v,
+        }) = err
+        {
+            let slot = CacheSlot::registry(n.clone(), v.clone());
+            write_slot_file(cache, &slot, SlotFile::NoDocs).await;
         }
-        c.failed.insert(dep);
     }
 
     fn put_deps(&self, key: ResolvedCrate, val: CachedDeps) {
-        let mut c = self.hop_cache();
-        if c.deps.len() >= MAX_DEP_CACHE_ENTRIES {
-            c.deps.clear();
-        }
-        c.deps.insert(key, val);
+        put_bounded(&mut self.hop_cache().deps, key, val);
+    }
+
+    fn put_failed(&self, key: ResolvedDep, until: Instant) {
+        put_bounded(&mut self.hop_cache().failed, key, until);
     }
 
     fn hop_cache(&self) -> std::sync::MutexGuard<'_, HopCache> {
@@ -384,13 +450,10 @@ impl DocsRsClient {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum DepKind {
-    #[default]
     Normal,
-    Dev,
-    Build,
     #[serde(other)]
     Other,
 }
@@ -488,6 +551,33 @@ fn parse_deps_line(line: &str) -> Option<Vec<ResolvedDep>> {
         }
     }
     Some(deps)
+}
+
+fn put_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, val: V) {
+    if map.len() >= MAX_DEP_CACHE_ENTRIES {
+        map.clear();
+    }
+    map.insert(key, val);
+}
+
+async fn write_slot_file(cache: &DocsCache, slot: &CacheSlot, file: SlotFile) {
+    let dir = cache.slot_dir(slot);
+    match cache.lock_slot(slot).await {
+        Err(e) => tracing::debug!("lock {}: {e}", dir.display()),
+        Ok(_lock) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let (name, bytes, ok) = match file {
+                    SlotFile::Deps(b) => (DEPS_FILE_NAME, b, dir.is_dir()),
+                    SlotFile::NoDocs => (NO_DOCS_FILE_NAME, Vec::new(), true),
+                };
+                let p = dir.join(name);
+                if ok && let Err(e) = write_atomic(&p, &bytes) {
+                    tracing::debug!("write {}: {e}", p.display());
+                }
+            })
+            .await;
+        }
+    }
 }
 
 fn is_stdlib_crate(raw: &str) -> bool {

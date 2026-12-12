@@ -32,7 +32,7 @@ pub const DEFAULT_LRU_CAPACITY: NonZeroUsize =
 const CACHE_SCHEMA_DIR: &str = "v1";
 
 /// Time-to-live for cached version resolutions (`latest` and semver ranges).
-const VERSION_RESOLUTION_TTL: Duration = Duration::from_secs(300);
+pub(crate) const VERSION_RESOLUTION_TTL: Duration = Duration::from_secs(300);
 
 /// Errors produced by cache operations.
 #[derive(Debug, Error)]

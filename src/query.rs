@@ -116,11 +116,7 @@ pub(crate) struct ReexportHop {
 }
 
 /// Extracts an external [`ReexportHop`] from a `use` item whose target lives in another crate.
-pub(crate) fn external_use_hop(
-    krate: &Crate,
-    item: &Item,
-    remaining: &[String],
-) -> Option<ReexportHop> {
+pub(crate) fn external_use_hop(krate: &Crate, item: &Item, rem: &[String]) -> Option<ReexportHop> {
     let ItemKind::Use(import) = &item.inner else {
         return None;
     };
@@ -129,7 +125,7 @@ pub(crate) fn external_use_hop(
         return None;
     }
     let mut full = summary.path.clone();
-    full.extend_from_slice(remaining);
+    full.extend_from_slice(rem);
     Some(ReexportHop {
         prefix: summary.path.join("::"),
         target: full.join("::").parse().ok()?,
@@ -139,66 +135,60 @@ pub(crate) fn external_use_hop(
 impl Reexports {
     /// Collects the re-exports of other crates at the point where `segments` stops resolving.
     fn nearest(krate: &Crate, segments: &[String]) -> Self {
-        Self {
-            hops: nearest_hops(krate, segments),
-        }
-    }
-}
-
-fn nearest_hops(krate: &Crate, segments: &[String]) -> Vec<ReexportHop> {
-    let Some(mut current) = krate.index.get(&krate.root) else {
-        return Vec::new();
-    };
-    for (idx, seg) in segments.iter().enumerate().skip(1) {
-        let ItemKind::Module(module) = &current.inner else {
-            break;
+        let Some(mut current) = krate.index.get(&krate.root) else {
+            return Self::default();
         };
-        let children = find_module_children(krate, module, current.id, seg);
-        if let Some(submod) = children
-            .iter()
-            .copied()
-            .find(|i| matches!(i.inner, ItemKind::Module(_)))
-        {
-            current = submod;
-            continue;
-        }
-        if children.iter().any(|item| {
-            !matches!(
-                item.inner,
-                ItemKind::Use(_)
-                    | ItemKind::Function(_)
-                    | ItemKind::Constant(_)
-                    | ItemKind::Static(_)
-                    | ItemKind::Macro(_)
-                    | ItemKind::ProcMacro(_)
-            )
-        }) {
-            return Vec::new();
-        }
-        let mut has_use = false;
-        let mut hops = Vec::new();
-        for item in children {
-            if matches!(item.inner, ItemKind::Use(_)) {
-                has_use = true;
-                if let Some(hop) = external_use_hop(krate, item, &segments[idx + 1..])
-                    && !hops.contains(&hop)
-                {
-                    hops.push(hop);
+        for (idx, seg) in segments.iter().enumerate().skip(1) {
+            let ItemKind::Module(module) = &current.inner else {
+                break;
+            };
+            let children = find_module_children(krate, module, current.id, seg);
+            if let Some(submod) = children
+                .iter()
+                .find(|i| matches!(i.inner, ItemKind::Module(_)))
+            {
+                current = submod;
+                continue;
+            }
+            if children.iter().any(|item| {
+                !matches!(
+                    item.inner,
+                    ItemKind::Use(_)
+                        | ItemKind::Function(_)
+                        | ItemKind::Constant(_)
+                        | ItemKind::Static(_)
+                        | ItemKind::Macro(_)
+                        | ItemKind::ProcMacro(_)
+                )
+            }) {
+                return Self::default();
+            }
+            let mut has_use = false;
+            let mut hops = Vec::new();
+            for item in children {
+                if matches!(item.inner, ItemKind::Use(_)) {
+                    has_use = true;
+                    if let Some(hop) = external_use_hop(krate, item, &segments[idx + 1..])
+                        && !hops.contains(&hop)
+                    {
+                        hops.push(hop);
+                    }
                 }
             }
+            if has_use {
+                return Self { hops };
+            }
+            let hops = module
+                .items
+                .iter()
+                .filter_map(|id| krate.index.get(id))
+                .filter(|item| matches!(&item.inner, ItemKind::Use(imp) if imp.is_glob))
+                .filter_map(|item| external_use_hop(krate, item, &segments[idx..]))
+                .collect();
+            return Self { hops };
         }
-        if has_use {
-            return hops;
-        }
-        return module
-            .items
-            .iter()
-            .filter_map(|id| krate.index.get(id))
-            .filter(|item| matches!(&item.inner, ItemKind::Use(imp) if imp.is_glob))
-            .filter_map(|item| external_use_hop(krate, item, &segments[idx..]))
-            .collect();
+        Self::default()
     }
-    Vec::new()
 }
 
 impl fmt::Display for Reexports {
