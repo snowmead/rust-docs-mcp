@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.0
+
+`latest` and version ranges now check crates.io at most once a day (#77).
+
+- A read with `version` omitted, `"latest"` or a range asks the crates.io
+  index at most once a day per crate, and moves to a newer release when
+  docs.rs serves its docs. Before, it stayed on the first cached version until
+  `cache_crate` with `force: true`.
+- Offline, or when docs.rs has no docs for the new release, it answers from the
+  cache as before. A stalled network costs one 3-second wait, then 5 minutes
+  of answers from the cache.
+- Exact versions, git and local sources, and `force: true` work as before.
+- Each crate cached before 1.3.0 asks crates.io once on its first read.
+
 ## 1.2.2
 
 Published on crates.io: `cargo install --locked rust-docs-mcp`. Each final
