@@ -10,7 +10,7 @@ use etcetera::base_strategy::{BaseStrategy as _, choose_native_strategy};
 use semver::Version;
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::hash::Hash;
 use std::io::Write as _;
@@ -32,7 +32,7 @@ pub const DEFAULT_LRU_CAPACITY: NonZeroUsize =
 const CACHE_SCHEMA_DIR: &str = "v1";
 
 /// Time-to-live for cached version resolutions (`latest` and semver ranges).
-const VERSION_RESOLUTION_TTL: Duration = Duration::from_secs(300);
+pub(crate) const VERSION_RESOLUTION_TTL: Duration = Duration::from_secs(300);
 
 /// Errors produced by cache operations.
 #[derive(Debug, Error)]
@@ -352,23 +352,32 @@ impl<K: Eq + Hash> Drop for KeyedGuard<K> {
     }
 }
 
+fn slot_mutex<K: Eq + Hash + Clone>(locks: &KeyedLocks<K>, key: &K) -> Arc<Mutex<()>> {
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    map.get(key).and_then(Weak::upgrade).unwrap_or_else(|| {
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(key.clone(), Arc::downgrade(&lock));
+        lock
+    })
+}
+
 async fn keyed_lock<K: Eq + Hash + Clone>(locks: &KeyedLocks<K>, key: K) -> KeyedGuard<K> {
-    let mutex = {
-        let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, weak| weak.strong_count() > 0);
-        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-            existing
-        } else {
-            let lock = Arc::new(Mutex::new(()));
-            map.insert(key.clone(), Arc::downgrade(&lock));
-            lock
-        }
-    };
+    let guard = Some(slot_mutex(locks, &key).lock_owned().await);
     KeyedGuard {
-        guard: Some(mutex.lock_owned().await),
+        guard,
         key,
         locks: Arc::clone(locks),
     }
+}
+
+fn try_keyed_lock<K: Eq + Hash + Clone>(locks: &KeyedLocks<K>, key: K) -> Option<KeyedGuard<K>> {
+    let guard = Some(slot_mutex(locks, &key).try_lock_owned().ok()?);
+    Some(KeyedGuard {
+        guard,
+        key,
+        locks: Arc::clone(locks),
+    })
 }
 
 /// Exclusive in-process and cross-process file lock for a [`CacheSlot`].
@@ -636,12 +645,30 @@ impl DocsCache {
     ///
     /// Used to serialize source staging, local builds, and cache removals for a slot.
     pub(crate) async fn lock_slot(&self, slot: &CacheSlot) -> Result<SlotLock, CacheError> {
-        let guard = keyed_lock(&self.slot_locks, slot.clone()).await;
-        let file = acquire_file_lock(self.lock_file("slot-", &slot.lock_tag())).await?;
-        Ok(SlotLock {
-            _file: file,
-            _guard: guard,
+        let _guard = keyed_lock(&self.slot_locks, slot.clone()).await;
+        let _file = acquire_file_lock(self.lock_file("slot-", &slot.lock_tag())).await?;
+        Ok(SlotLock { _file, _guard })
+    }
+
+    /// Tries to acquire the exclusive lock for `slot` without waiting; returns `Ok(None)` if busy.
+    pub(crate) async fn try_lock_slot(
+        &self,
+        s: &CacheSlot,
+    ) -> Result<Option<SlotLock>, CacheError> {
+        let Some(_guard) = try_keyed_lock(&self.slot_locks, s.clone()) else {
+            return Ok(None);
+        };
+        let path = self.lock_file("slot-", &s.lock_tag());
+        let file = tokio::task::spawn_blocking(move || {
+            let file = open_lock_file(&path)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(file)),
+                Err(TryLockError::WouldBlock) => Ok(None),
+                Err(TryLockError::Error(err)) => Err(io_err(&path)(err)),
+            }
         })
+        .await??;
+        Ok(file.map(|_file| SlotLock { _file, _guard }))
     }
 
     fn lock_file(&self, prefix: &str, tag: &str) -> PathBuf {
@@ -815,18 +842,18 @@ async fn read_cached_crate(path: PathBuf) -> Result<Option<Crate>, CacheError> {
     .await?
 }
 
+fn open_lock_file(path: &Path) -> Result<File, CacheError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io_err(parent))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    opts.open(path).map_err(io_err(path))
+}
+
 async fn acquire_file_lock(path: PathBuf) -> Result<File, CacheError> {
     tokio::task::spawn_blocking(move || {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(io_err(parent))?;
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(io_err(&path))?;
+        let file = open_lock_file(&path)?;
         file.lock().map_err(io_err(&path))?;
         Ok(file)
     })

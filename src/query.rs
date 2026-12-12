@@ -7,7 +7,7 @@ use crate::rustdoc::{
     Abi, AssocItemConstraint, AssocItemConstraintKind, Crate, FnParam, Function, FunctionHeader,
     FunctionSignature, GenericArg, GenericArgs, GenericBound, GenericParam, GenericParamKind,
     Generics, Item, ItemId, ItemKind, LOCAL_CRATE_ID, Lenient, MacroKind, Module, Path,
-    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, Use, VariantKind, Visibility,
+    PreciseCapturingArg, StructKind, Term, TraitBoundModifier, Type, VariantKind, Visibility,
     WherePredicate,
 };
 use rmcp::schemars;
@@ -105,88 +105,83 @@ pub enum QueryError {
 /// re-exports that may hold the item, and it always points at `search_items`.
 #[derive(Debug, Default)]
 pub struct Reexports {
-    sources: Vec<String>,
+    pub(crate) hops: Vec<ReexportHop>,
+}
+
+/// One external re-export hop discovered during path lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReexportHop {
+    prefix: String,
+    pub(crate) target: ItemPath,
+}
+
+/// Extracts an external [`ReexportHop`] from a `use` item whose target lives in another crate.
+pub(crate) fn external_use_hop(krate: &Crate, item: &Item, rem: &[String]) -> Option<ReexportHop> {
+    let ItemKind::Use(import) = &item.inner else {
+        return None;
+    };
+    let summary = import.id.and_then(|id| krate.paths.get(&id))?;
+    if summary.crate_id == LOCAL_CRATE_ID || summary.path.is_empty() {
+        return None;
+    }
+    let mut full = summary.path.clone();
+    full.extend_from_slice(rem);
+    let (prefix, target) = (summary.path.join("::"), full.join("::").parse().ok()?);
+    Some(ReexportHop { prefix, target })
 }
 
 impl Reexports {
-    /// Collects the re-exports of other crates at the point where `segments` stops resolving:
-    /// re-exported items on the path (`pub use other::stream`), or the glob re-exports
-    /// (`pub use other::*`) of the last module reached.
-    ///
-    /// A path that stops inside a local type gets none (its members are local). Local
-    /// functions, constants, statics, and macros are skipped because they cannot own
-    /// `::child` paths.
+    /// Collects the re-exports of other crates at the point where `segments` stops resolving.
     fn nearest(krate: &Crate, segments: &[String]) -> Self {
         let Some(mut current) = krate.index.get(&krate.root) else {
             return Self::default();
         };
-        // Rustdoc lists another crate's item in `paths` under that crate's id, with the path
-        // that names the crate (`use self::field::Value` does not). A target in neither
-        // `index` nor `paths` is a stripped local item, not another crate.
-        let external = |import: &Use| {
-            import
-                .id
-                .and_then(|id| krate.paths.get(&id))
-                .filter(|summary| summary.crate_id != LOCAL_CRATE_ID && !summary.path.is_empty())
-                .map(|summary| summary.path.join("::"))
-        };
-        for seg in segments.iter().skip(1) {
+        for (idx, seg) in segments.iter().enumerate().skip(1) {
             let ItemKind::Module(module) = &current.inner else {
                 break;
             };
             let children = find_module_children(krate, module, current.id, seg);
             if let Some(submod) = children
                 .iter()
-                .copied()
-                .find(|item| matches!(item.inner, ItemKind::Module(_)))
+                .find(|i| matches!(i.inner, ItemKind::Module(_)))
             {
                 current = submod;
                 continue;
             }
-            let has_local_owner = children.iter().any(|item| {
-                !matches!(
-                    item.inner,
-                    ItemKind::Use(_)
-                        | ItemKind::Function(_)
-                        | ItemKind::Constant(_)
-                        | ItemKind::Static(_)
-                        | ItemKind::Macro(_)
-                        | ItemKind::ProcMacro(_)
-                )
-            });
-            if has_local_owner {
+            use ItemKind as K;
+            let leaf = |k: &ItemKind| {
+                matches!(
+                    k,
+                    K::Use(_) | K::Function(_) | K::Constant(_) | K::Static(_)
+                ) || matches!(k, K::Macro(_) | K::ProcMacro(_))
+            };
+            if children.iter().any(|item| !leaf(&item.inner)) {
                 return Self::default();
             }
             let mut has_use = false;
-            let mut sources = Vec::new();
+            let mut hops = Vec::new();
             for item in children {
-                if let ItemKind::Use(import) = &item.inner {
+                if matches!(item.inner, ItemKind::Use(_)) {
                     has_use = true;
-                    if let Some(src) = external(import)
-                        && !sources.contains(&src)
+                    if let Some(hop) = external_use_hop(krate, item, &segments[idx + 1..])
+                        && !hops.contains(&hop)
                     {
-                        sources.push(src);
+                        hops.push(hop);
                     }
                 }
             }
             if has_use {
-                return Self { sources };
+                return Self { hops };
             }
-            let sources = module
-                .items
-                .iter()
-                .filter_map(|id| krate.index.get(id))
-                .filter_map(|item| {
-                    if let ItemKind::Use(import) = &item.inner
-                        && import.is_glob
-                    {
-                        external(import)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            return Self { sources };
+            return Self {
+                hops: module
+                    .items
+                    .iter()
+                    .filter_map(|id| krate.index.get(id))
+                    .filter(|item| matches!(&item.inner, ItemKind::Use(imp) if imp.is_glob))
+                    .filter_map(|item| external_use_hop(krate, item, &segments[idx..]))
+                    .collect(),
+            };
         }
         Self::default()
     }
@@ -194,13 +189,18 @@ impl Reexports {
 
 impl fmt::Display for Reexports {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.sources.is_empty() {
+        let mut sources: Vec<&str> = Vec::new();
+        for hop in &self.hops {
+            if !sources.contains(&hop.prefix.as_str()) {
+                sources.push(&hop.prefix);
+            }
+        }
+        if sources.is_empty() {
             return f.write_str("; use `search_items` to find its path");
         }
-        let globs: Vec<String> = self.sources.iter().map(|s| format!("`{s}::*`")).collect();
+        let globs: Vec<_> = sources.iter().map(|s| format!("`{s}::*`")).collect();
         let globs = globs.join(", ");
-        let std_only = self
-            .sources
+        let std_only = sources
             .iter()
             .all(|s| matches!(s.split("::").next(), Some("std" | "core" | "alloc")));
         if std_only {
@@ -277,14 +277,7 @@ pub fn resolve_item_all<'a>(
     version: &CrateVersion,
     item_path: &ItemPath,
 ) -> Result<Vec<ResolvedItem<'a>>, QueryError> {
-    let root_ident = krate
-        .index
-        .get(&krate.root)
-        .and_then(|item| item.name.as_deref())
-        .map(str::to_owned)
-        .unwrap_or_else(|| crate_name.lib_ident());
-
-    let candidate = normalize_path(&root_ident, crate_name, item_path);
+    let candidate = normalize_path(krate, crate_name, item_path);
     let exact = lookup_exact_all(krate, &candidate);
     if !exact.is_empty() {
         return Ok(exact);
@@ -360,13 +353,23 @@ pub fn render_item(
     resolved: &ResolvedItem<'_>,
     include: &[IncludeSection],
 ) -> String {
+    render_item_as(krate, crate_name, version, resolved, include, None)
+}
+
+/// Renders a resolved item, optionally noting the re-export path it was reached through.
+pub(crate) fn render_item_as(
+    krate: &Crate,
+    crate_name: &CrateName,
+    version: &CrateVersion,
+    resolved: &ResolvedItem<'_>,
+    include: &[IncludeSection],
+    reexported_as: Option<&str>,
+) -> String {
     let mut out = String::new();
     let kind = resolved.item.kind_tag();
-    let _ = writeln!(
-        out,
-        "# {}\n\n*{kind} in {crate_name} {version}*",
-        resolved.path
-    );
+    let title = reexported_as.unwrap_or(&resolved.path);
+    let rel = reexported_as.map_or("in", |_| "re-exported from");
+    let _ = writeln!(out, "# {title}\n\n*{kind} {rel} {crate_name} {version}*");
 
     if include.contains(&IncludeSection::Signature) {
         let sig = render_signature(krate, resolved.item);
@@ -391,14 +394,23 @@ pub fn render_item(
     out.trim_end().to_owned()
 }
 
-fn normalize_path(root_ident: &str, crate_name: &CrateName, item_path: &ItemPath) -> Vec<String> {
+pub(crate) fn normalize_path(
+    krate: &Crate,
+    crate_name: &CrateName,
+    item_path: &ItemPath,
+) -> Vec<String> {
+    let root_ident = krate
+        .index
+        .get(&krate.root)
+        .and_then(|i| i.name.as_deref())
+        .map_or_else(|| crate_name.lib_ident(), str::to_owned);
     let raw = item_path.segments();
     let lib_ident = crate_name.lib_ident();
     let mut normalized = Vec::with_capacity(raw.len() + 1);
-    normalized.push(root_ident.to_owned());
+    normalized.push(root_ident.clone());
     match raw.split_first() {
         Some((first, rest))
-            if first == root_ident || first == crate_name.as_str() || *first == lib_ident =>
+            if *first == root_ident || first == crate_name.as_str() || *first == lib_ident =>
         {
             normalized.extend_from_slice(rest);
         }

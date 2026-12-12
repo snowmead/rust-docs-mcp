@@ -508,6 +508,11 @@ async fn get_item_returns_every_item_sharing_a_path_and_keeps_id_and_single_unch
     let version = CrateVersion::new("0.1.0".parse().unwrap());
     let json_path = cache.crate_json_path(&name, &version);
     write_atomic(&json_path, json).unwrap();
+    write_atomic(
+        &json_path.with_file_name("deps.json"),
+        br#"{"vers":"0.1.0","deps":[]}"#,
+    )
+    .unwrap();
 
     let server = McpServer::new(cache, DocsRsClient::new().unwrap());
     let lookup = |path: &str| {
