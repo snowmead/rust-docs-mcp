@@ -1568,3 +1568,154 @@ async fn remembered_index_and_dep_failures_recover_after_ttl_in_one_process() {
         "got:\n{md}"
     );
 }
+
+#[tokio::test]
+async fn reexport_facade_rewrites_and_merges_suggestions_from_hops() {
+    let facade_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "facade", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1, 2, 3] } } },
+            "1": { "id": 1, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_builder", "name": "dep_builder", "id": 90, "is_glob": true } } },
+            "2": { "id": 2, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_derive", "name": "dep_derive", "id": 91, "is_glob": true } } },
+            "3": { "id": 3, "crate_id": 0, "name": null, "visibility": "public", "inner": { "use": { "source": "dep_util::stream", "name": "stream", "id": 92, "is_glob": false } } }
+        },
+        "paths": {
+            "0": { "crate_id": 0, "path": ["facade"], "kind": "module" },
+            "90": { "crate_id": 1, "path": ["dep_builder"], "kind": "module" },
+            "91": { "crate_id": 2, "path": ["dep_derive"], "kind": "module" },
+            "92": { "crate_id": 3, "path": ["dep_util", "stream"], "kind": "module" }
+        }
+    }"#;
+    let dep_builder_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "dep_builder", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1, 2, 3, 4] } } },
+            "1": { "id": 1, "crate_id": 0, "name": "Command", "visibility": "public", "inner": { "struct": { "kind": { "unit": null }, "generics": {}, "impls": [10] } } },
+            "2": { "id": 2, "crate_id": 0, "name": "command", "visibility": "public", "inner": { "macro": "macro_rules! command {}" } },
+            "3": { "id": 3, "crate_id": 0, "name": "Parser", "visibility": "public", "inner": { "trait": { "items": [] } } },
+            "4": { "id": 4, "crate_id": 0, "name": "builder", "visibility": "public", "inner": { "module": { "items": [5] } } },
+            "5": { "id": 5, "crate_id": 0, "name": "Arg", "visibility": "public", "inner": { "struct": { "kind": { "unit": null }, "generics": {}, "impls": [] } } },
+            "10": { "id": 10, "crate_id": 0, "name": null, "inner": { "impl": { "items": [11] } } },
+            "11": { "id": 11, "crate_id": 0, "name": "new", "visibility": "public", "inner": { "function": {} } }
+        },
+        "paths": {}
+    }"#;
+    let dep_derive_json = struct_crate_json("dep_derive", "Parser", "Derive Parser.", None);
+    let dep_util_json = r#"{
+        "root": 0,
+        "format_version": 53,
+        "index": {
+            "0": { "id": 0, "crate_id": 0, "name": "dep_util", "visibility": "public", "inner": { "module": { "is_crate": true, "items": [1] } } },
+            "1": { "id": 1, "crate_id": 0, "name": "stream", "visibility": "public", "inner": { "module": { "items": [2] } } },
+            "2": { "id": 2, "crate_id": 0, "name": "StreamExt", "visibility": "public", "inner": { "trait": { "items": [] } } }
+        },
+        "paths": {}
+    }"#;
+
+    let facade_deps = r#"
+        {"name":"dep_builder","req":"^1.0","kind":"normal"},
+        {"name":"dep_derive","req":"^1.0","kind":"normal"},
+        {"name":"dep_util","req":"^1.0","kind":"normal"}
+    "#;
+    let routes = HashMap::from([
+        (
+            index_route("facade"),
+            response(
+                "200 OK",
+                index_line("facade", "1.0.0", false, facade_deps, None).as_bytes(),
+            ),
+        ),
+        (
+            docs_route("facade", "1.0.0"),
+            response("200 OK", facade_json.as_bytes()),
+        ),
+        (
+            index_route("dep_builder"),
+            response(
+                "200 OK",
+                index_line("dep_builder", "1.0.0", false, "", None).as_bytes(),
+            ),
+        ),
+        (
+            docs_route("dep_builder", "1.0.0"),
+            response("200 OK", dep_builder_json.as_bytes()),
+        ),
+        (
+            index_route("dep_derive"),
+            response(
+                "200 OK",
+                index_line("dep_derive", "1.0.0", false, "", None).as_bytes(),
+            ),
+        ),
+        (
+            docs_route("dep_derive", "1.0.0"),
+            response("200 OK", dep_derive_json.as_bytes()),
+        ),
+        (
+            index_route("dep_util"),
+            response(
+                "200 OK",
+                index_line("dep_util", "1.0.0", false, "", None).as_bytes(),
+            ),
+        ),
+        (
+            docs_route("dep_util", "1.0.0"),
+            response("200 OK", dep_util_json.as_bytes()),
+        ),
+    ]);
+    let registry = MockRegistry::start(routes);
+    let (_dir, server) = registry.server();
+    let miss = |path: &str| {
+        let p = get_item_params("facade", path);
+        async { server.lookup_item(p).await.unwrap_err().to_string() }
+    };
+
+    // Glob hop rewrites target suggestions back to facade namespace and preserves re-export hint.
+    let cmd = miss("facade::Comand").await;
+    assert!(
+        cmd.contains(
+            ". Did you mean `facade::Command`, `facade::command`? This path re-exports `dep_builder::*`"
+        ),
+        "got: {cmd}"
+    );
+    assert!(!cmd.contains("`dep_builder::Command`"), "got: {cmd}");
+
+    // Multi-glob crates both exporting `Parser` deduplicate to one `facade::Parser`.
+    let parser = miss("facade::Parsr").await;
+    assert!(
+        parser.contains(". Did you mean `facade::Parser`? This path re-exports"),
+        "got: {parser}"
+    );
+    assert_eq!(
+        parser.matches("`facade::Parser`").count(),
+        1,
+        "got: {parser}"
+    );
+
+    // Associated-item and middle-segment typos work across re-export hops.
+    let assoc = miss("facade::Command::ne").await;
+    assert!(
+        assoc.contains(". Did you mean `facade::Command::new`?"),
+        "got: {assoc}"
+    );
+    let mid = miss("facade::buider::Arg").await;
+    assert!(
+        mid.contains(". Did you mean `facade::builder::Arg`?"),
+        "got: {mid}"
+    );
+
+    // Named module re-export rewrites target suggestions into `facade::stream::*`.
+    let named = miss("facade::stream::StreamEx").await;
+    assert!(
+        named.contains(
+            ". Did you mean `facade::stream::StreamExt`? This path re-exports `dep_util::stream::*`"
+        ),
+        "got: {named}"
+    );
+
+    // Unrelated miss stays suggestion-free.
+    let far = miss("facade::completely_unrelated").await;
+    assert!(!far.contains("Did you mean"), "got: {far}");
+}

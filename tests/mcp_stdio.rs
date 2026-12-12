@@ -408,6 +408,143 @@ async fn get_item_suggests_at_most_three_near_names_from_same_module() {
 }
 
 #[tokio::test]
+async fn get_item_suggests_middle_segment_and_associated_item_typos() {
+    use rust_docs_mcp::cache::write_atomic;
+
+    let cache_dir = TempDir::new().unwrap();
+    let json = br#"{
+      "root": 0,
+      "format_version": 61,
+      "index": {
+        "0": {"id": 0, "name": "demo", "inner": {"module": {"items": [1]}}},
+        "1": {"id": 1, "name": "sync", "inner": {"module": {"items": [2, 6, 9]}}},
+        "2": {"id": 2, "name": "Mutex", "inner": {"struct": {"kind": {"plain": {"fields": [11]}}, "impls": [3, 4]}}},
+        "3": {"id": 3, "name": null, "inner": {"impl": {"items": [5]}}},
+        "4": {"id": 4, "name": null, "inner": {"impl": {"trait": {"path": "Debug"}, "items": [12]}}},
+        "5": {"id": 5, "name": "lock", "inner": {"function": {}}},
+        "6": {"id": 6, "name": "Mode", "inner": {"enum": {"variants": [7], "impls": []}}},
+        "7": {"id": 7, "name": "Variant", "inner": {"variant": {"kind": "plain"}}},
+        "9": {"id": 9, "name": "Lockable", "inner": {"trait": {"items": [10]}}},
+        "10": {"id": 10, "name": "acquire", "inner": {"function": {}}},
+        "11": {"id": 11, "name": "inner", "inner": {"struct_field": {"primitive": "u32"}}},
+        "12": {"id": 12, "name": "fmt", "inner": {"function": {}}}
+      },
+      "paths": {}
+    }"#;
+    write_atomic(&cache_dir.path().join("crates/demo/1.0.0/docs.json"), json).unwrap();
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new().unwrap(),
+    );
+    let lookup_err = |path: &str| {
+        let mut p = get_item_params("demo", path);
+        p.version = Some("1.0.0".to_owned());
+        let srv = &server;
+        async move { srv.lookup_item(p).await.unwrap_err().to_string() }
+    };
+
+    // Middle-segment typo recovers full resolving path.
+    let mid = lookup_err("demo::snyc::Mutex").await;
+    assert!(
+        mid.contains(". Did you mean `demo::sync::Mutex`? Use `search_items`"),
+        "got: {mid}"
+    );
+    // Middle-segment typo does not suggest a non-existent tail.
+    let bad_tail = lookup_err("demo::snyc::NoSuchType").await;
+    assert!(!bad_tail.contains("Did you mean"), "got: {bad_tail}");
+
+    // Type-name typo before a valid associated item recovers full path.
+    let mid_type = lookup_err("demo::sync::Mutx::lock").await;
+    assert!(
+        mid_type.contains(". Did you mean `demo::sync::Mutex::lock`?"),
+        "got: {mid_type}"
+    );
+
+    // Associated-item typos: inherent method, struct field, enum variant, trait item.
+    for (query, expected) in [
+        ("demo::sync::Mutex::lok", "`demo::sync::Mutex::lock`"),
+        ("demo::sync::Mutex::iner", "`demo::sync::Mutex::inner`"),
+        ("demo::sync::Mode::Varian", "`demo::sync::Mode::Variant`"),
+        (
+            "demo::sync::Lockable::acquir",
+            "`demo::sync::Lockable::acquire`",
+        ),
+    ] {
+        let err = lookup_err(query).await;
+        assert!(
+            err.contains(&format!(". Did you mean {expected}?")),
+            "for {query} expected {expected}, got: {err}"
+        );
+    }
+
+    // Distant associated-item miss stays suggestion-free.
+    let far = lookup_err("demo::sync::Mutex::completely_unrelated").await;
+    assert!(!far.contains("Did you mean"), "got: {far}");
+}
+
+#[tokio::test]
+async fn get_item_caps_suggestion_candidates_on_large_modules() {
+    use rust_docs_mcp::cache::write_atomic;
+    use std::fmt::Write as _;
+
+    // Place `near_early` inside the 512-candidate bound and `near_late` past it.
+    let mut ids = Vec::with_capacity(600);
+    let mut entries = String::new();
+    ids.push(1usize);
+    let _ = write!(
+        entries,
+        r#""1": {{"id": 1, "name": "near_early", "inner": {{"function": {{}}}}}}"#
+    );
+    for id in 2..=560usize {
+        ids.push(id);
+        let _ = write!(
+            entries,
+            r#", "{id}": {{"id": {id}, "name": "pad_{id:04}", "inner": {{"function": {{}}}}}}"#
+        );
+    }
+    ids.push(561);
+    let _ = write!(
+        entries,
+        r#", "561": {{"id": 561, "name": "near_late", "inner": {{"function": {{}}}}}}"#
+    );
+    let id_list = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let json = format!(
+        r#"{{"root": 0, "format_version": 61, "index": {{"0": {{"id": 0, "name": "big", "inner": {{"module": {{"items": [{id_list}]}}}}}}, {entries}}}, "paths": {{}}}}"#
+    );
+
+    let cache_dir = TempDir::new().unwrap();
+    write_atomic(
+        &cache_dir.path().join("crates/big/1.0.0/docs.json"),
+        json.as_bytes(),
+    )
+    .unwrap();
+    let server = McpServer::new(
+        DocsCache::new(cache_dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY),
+        DocsRsClient::new().unwrap(),
+    );
+
+    let mut early = get_item_params("big", "big::near_earl");
+    early.version = Some("1.0.0".to_owned());
+    let early_err = server.lookup_item(early).await.unwrap_err().to_string();
+    assert!(
+        early_err.contains(". Did you mean `big::near_early`?"),
+        "got: {early_err}"
+    );
+
+    let mut late = get_item_params("big", "big::near_lat");
+    late.version = Some("1.0.0".to_owned());
+    let late_err = server.lookup_item(late).await.unwrap_err().to_string();
+    assert!(
+        !late_err.contains("near_late"),
+        "candidate past cap must not be suggested, got: {late_err}"
+    );
+}
+
+#[tokio::test]
 async fn get_item_distinguishes_yanked_version_from_missing_version() {
     use common::mock_http::{MockHttp, response};
     use rust_docs_mcp::docs_rs::Endpoints;

@@ -14,6 +14,7 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
+use std::ops::ControlFlow;
 use std::str::FromStr;
 use thiserror::Error;
 
@@ -21,6 +22,10 @@ use thiserror::Error;
 const MAX_SUGGESTIONS: usize = 3;
 const MAX_SUGGESTION_DISTANCE: usize = 4;
 const SUGGESTION_LEN_DIVISOR: usize = 3;
+/// Upper bound on candidate names inspected per missing-item lookup.
+const MAX_SUGGESTION_CANDIDATES: usize = 512;
+/// Upper bound on near middle-segment candidates probed for a resolving tail.
+const MAX_MIDDLE_PROBES: usize = 8;
 
 /// Sections that [`render_item`] and `get_item` can include in Markdown output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -116,18 +121,31 @@ pub struct Reexports {
 #[derive(Debug, Default)]
 struct MissDetails {
     hops: Vec<ReexportHop>,
-    suggestions: Vec<String>,
+    suggestions: Vec<Suggestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Suggestion {
+    dist: usize,
+    exact: usize,
+    path: String,
 }
 
 /// One external re-export hop discovered during path lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReexportHop {
     prefix: String,
+    via: String,
     pub(crate) target: ItemPath,
 }
 
 /// Extracts an external [`ReexportHop`] from a `use` item whose target lives in another crate.
-pub(crate) fn external_use_hop(krate: &Crate, item: &Item, rem: &[String]) -> Option<ReexportHop> {
+pub(crate) fn external_use_hop(
+    krate: &Crate,
+    item: &Item,
+    via: &str,
+    rem: &[String],
+) -> Option<ReexportHop> {
     let ItemKind::Use(import) = &item.inner else {
         return None;
     };
@@ -137,8 +155,13 @@ pub(crate) fn external_use_hop(krate: &Crate, item: &Item, rem: &[String]) -> Op
     }
     let mut full = summary.path.clone();
     full.extend_from_slice(rem);
-    let (prefix, target) = (summary.path.join("::"), full.join("::").parse().ok()?);
-    Some(ReexportHop { prefix, target })
+    let (prefix, via) = (summary.path.join("::"), via.to_owned());
+    let target = full.join("::").parse().ok()?;
+    Some(ReexportHop {
+        prefix,
+        via,
+        target,
+    })
 }
 
 impl Reexports {
@@ -146,9 +169,29 @@ impl Reexports {
         self.details.as_deref().map_or(&[], |d| &d.hops)
     }
 
-    fn for_miss(krate: &Crate, segments: &[String]) -> Self {
+    /// Rewrites suggestions from a failed re-export hop into the facade path namespace.
+    pub(crate) fn merge_from_hop(&mut self, hop: &ReexportHop, src: &Self) {
+        let Some(src) = src.details.as_deref().filter(|d| !d.suggestions.is_empty()) else {
+            return;
+        };
+        let dst = &mut self.details.get_or_insert_with(Box::default).suggestions;
+        for s in &src.suggestions {
+            if let Some(rest) = s.path.strip_prefix(&hop.prefix)
+                && (rest.is_empty() || rest.starts_with("::"))
+            {
+                let (dist, exact, path) = (s.dist, s.exact, format!("{}{rest}", hop.via));
+                dst.push(Suggestion { dist, exact, path });
+            }
+        }
+        dst.sort();
+        let mut seen = HashSet::new();
+        dst.retain(|s| seen.insert(s.path.clone()));
+        dst.truncate(MAX_SUGGESTIONS);
+    }
+
+    fn for_miss(krate: &Crate, segments: &[String], parents: &[ResolvedItem<'_>]) -> Self {
         let hops = nearest_reexports(krate, segments);
-        let suggestions = suggest_same_module_names(krate, segments);
+        let suggestions = suggest_names(krate, segments, parents);
         let details = (!hops.is_empty() || !suggestions.is_empty())
             .then(|| Box::new(MissDetails { hops, suggestions }));
         Self { details }
@@ -164,7 +207,7 @@ fn nearest_reexports(krate: &Crate, segments: &[String]) -> Vec<ReexportHop> {
         let ItemKind::Module(module) = &current.inner else {
             break;
         };
-        let children = find_module_children(krate, module, current.id, seg);
+        let children = step_children(krate, &[current], seg);
         if let Some(submod) = children
             .iter()
             .find(|i| matches!(i.inner, ItemKind::Module(_)))
@@ -182,27 +225,29 @@ fn nearest_reexports(krate: &Crate, segments: &[String]) -> Vec<ReexportHop> {
         if children.iter().any(|item| !leaf(&item.inner)) {
             return Vec::new();
         }
-        let mut has_use = false;
-        let mut hops = Vec::new();
-        for item in children {
-            if matches!(item.inner, ItemKind::Use(_)) {
-                has_use = true;
-                if let Some(hop) = external_use_hop(krate, item, &segments[idx + 1..])
+        let uses: Vec<_> = children
+            .into_iter()
+            .filter(|item| matches!(item.inner, ItemKind::Use(_)))
+            .collect();
+        if !uses.is_empty() {
+            let via = segments[..=idx].join("::");
+            let mut hops = Vec::new();
+            for item in uses {
+                if let Some(hop) = external_use_hop(krate, item, &via, &segments[idx + 1..])
                     && !hops.contains(&hop)
                 {
                     hops.push(hop);
                 }
             }
-        }
-        if has_use {
             return hops;
         }
+        let glob_via = segments[..idx].join("::");
         return module
             .items
             .iter()
             .filter_map(|id| krate.index.get(id))
             .filter(|item| matches!(&item.inner, ItemKind::Use(imp) if imp.is_glob))
-            .filter_map(|item| external_use_hop(krate, item, &segments[idx..]))
+            .filter_map(|item| external_use_hop(krate, item, &glob_via, &segments[idx..]))
             .collect();
     }
     Vec::new()
@@ -214,7 +259,8 @@ impl fmt::Display for Reexports {
         if let Some(d) = self.details.as_deref()
             && !d.suggestions.is_empty()
         {
-            let list: Vec<_> = d.suggestions.iter().map(|s| format!("`{s}`")).collect();
+            let fmt = |s: &Suggestion| format!("`{}`", s.path);
+            let list: Vec<_> = d.suggestions.iter().map(fmt).collect();
             write!(f, ". Did you mean {}?", list.join(", "))?;
             (use_lead, this_lead) = (" Use", " This");
         }
@@ -312,21 +358,21 @@ pub fn resolve_item_all<'a>(
         return Ok(exact);
     }
 
+    let mut parents = Vec::new();
     if let Some((assoc_name, parent_segments)) = candidate.split_last()
         && !parent_segments.is_empty()
     {
-        let parents = lookup_exact_all(krate, parent_segments);
+        parents = lookup_exact_all(krate, parent_segments);
         let mut members = Vec::new();
         let mut seen = HashSet::new();
-        for parent in parents {
-            for item in find_associated_items(krate, parent.item, assoc_name) {
-                if seen.insert(item.id) {
-                    members.push(ResolvedItem {
-                        item,
-                        path: format!("{}::{assoc_name}", parent.path),
-                    });
+        for parent in &parents {
+            let _ = visit_associated_items(krate, parent.item, |name, item| {
+                if name == assoc_name && seen.insert(item.id) {
+                    let path = format!("{}::{assoc_name}", parent.path);
+                    members.push(ResolvedItem { item, path });
                 }
-            }
+                ControlFlow::Continue(())
+            });
         }
         if !members.is_empty() {
             return Ok(members);
@@ -337,7 +383,7 @@ pub fn resolve_item_all<'a>(
         crate_name: crate_name.clone(),
         version: version.clone(),
         selector: ItemSelector::Path(item_path.clone()),
-        reexports: Reexports::for_miss(krate, &candidate),
+        reexports: Reexports::for_miss(krate, &candidate, &parents),
     })
 }
 
@@ -448,11 +494,6 @@ pub(crate) fn normalize_path(
     normalized
 }
 
-struct ModuleNode<'a> {
-    id: ItemId,
-    module: &'a Module,
-}
-
 fn lookup_exact_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<ResolvedItem<'a>> {
     // Walk the module tree alongside `krate.paths` so external `pub use` re-exports
     // and glob re-exports (absent from `krate.paths` at `segments`) are included too.
@@ -485,79 +526,48 @@ fn lookup_exact_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<ResolvedIt
 }
 
 fn walk_module_path_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<&'a Item> {
-    let Some(root_item) = krate.index.get(&krate.root) else {
-        return Vec::new();
-    };
-    let Some(root_name) = root_item.name.as_deref() else {
-        return Vec::new();
-    };
     let Some((first, rest)) = segments.split_first() else {
         return Vec::new();
     };
-    if first != root_name {
-        return Vec::new();
+    match krate.index.get(&krate.root) {
+        Some(root) if root.name.as_deref() == Some(first.as_str()) => walk_from(krate, root, rest),
+        Some(_) | None => Vec::new(),
     }
-    let Some((last, intermediate)) = rest.split_last() else {
-        return vec![root_item];
-    };
-    let ItemKind::Module(root_mod) = &root_item.inner else {
-        return Vec::new();
-    };
-
-    let mut current_modules = vec![ModuleNode {
-        id: root_item.id,
-        module: root_mod,
-    }];
-
-    for seg in intermediate {
-        let mut next_modules = Vec::new();
-        let mut seen_next = HashSet::new();
-        for node in &current_modules {
-            for child in find_module_children(krate, node.module, node.id, seg) {
-                if let ItemKind::Module(child_mod) = &child.inner
-                    && seen_next.insert(child.id)
-                {
-                    next_modules.push(ModuleNode {
-                        id: child.id,
-                        module: child_mod,
-                    });
-                }
-            }
-        }
-        if next_modules.is_empty() {
-            return Vec::new();
-        }
-        current_modules = next_modules;
-    }
-
-    current_modules
-        .into_iter()
-        .flat_map(|node| find_module_children(krate, node.module, node.id, last))
-        .collect()
 }
 
-fn find_module_children<'a>(
-    krate: &'a Crate,
-    root_module: &'a Module,
-    root_id: ItemId,
-    seg: &str,
-) -> Vec<&'a Item> {
-    let mut matches = Vec::new();
-    let mut seen = HashSet::new();
-    visit_module_items(krate, root_module, root_id, |name, item, dedup_id| {
-        if name == seg && seen.insert(dedup_id) {
-            matches.push(item);
+fn walk_from<'a>(krate: &'a Crate, start: &'a Item, segs: &[String]) -> Vec<&'a Item> {
+    let mut current = vec![start];
+    for seg in segs {
+        current = step_children(krate, &current, seg);
+        if current.is_empty() {
+            break;
         }
-    });
-    matches
+    }
+    current
+}
+
+fn step_children<'a>(krate: &'a Crate, holders: &[&'a Item], seg: &str) -> Vec<&'a Item> {
+    let mut next = Vec::new();
+    let mut seen = HashSet::new();
+    for item in holders {
+        if let ItemKind::Module(module) = &item.inner {
+            let _ = visit_module_items(krate, module, item.id, |name, child, dedup_id| {
+                if name == seg && seen.insert(dedup_id) {
+                    next.push(child);
+                }
+                ControlFlow::Continue(())
+            });
+        }
+    }
+    next
 }
 
 fn visit_module_items<'a>(
     krate: &'a Crate,
     root_module: &'a Module,
     root_id: ItemId,
-    mut emit: impl FnMut(&'a str, &'a Item, ItemId),
-) {
+    mut emit: impl FnMut(&'a str, &'a Item, ItemId) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let mut visited_globs = HashSet::from([root_id]);
     let mut worklist = vec![root_module];
     let mut cursor = 0;
@@ -580,10 +590,10 @@ fn visit_module_items<'a>(
                         .id
                         .and_then(|id| krate.index.get(&id))
                         .unwrap_or(child);
-                    emit(&import.name, resolved, import.id.unwrap_or(child.id));
+                    emit(&import.name, resolved, import.id.unwrap_or(child.id))?;
                 }
             } else if let Some(name) = child.name.as_deref() {
-                emit(name, child, child.id);
+                emit(name, child, child.id)?;
             }
         }
 
@@ -601,7 +611,7 @@ fn visit_module_items<'a>(
                         if let Some(v) = krate.index.get(vid)
                             && let Some(name) = v.name.as_deref()
                         {
-                            emit(name, v, v.id);
+                            emit(name, v, v.id)?;
                         }
                     }
                 }
@@ -628,62 +638,112 @@ fn visit_module_items<'a>(
             }
         }
     }
+    ControlFlow::Continue(())
 }
 
-fn find_all_named<'a, 'b>(
+struct NearCandidate<'a> {
+    suggestion: Suggestion,
+    item: &'a Item,
+}
+
+fn suggest_names<'a>(
     krate: &'a Crate,
-    ids: &'b [ItemId],
-    name: &'b str,
-) -> impl Iterator<Item = &'a Item> + use<'a, 'b> {
-    ids.iter()
-        .filter_map(|id| krate.index.get(id))
-        .filter(move |item| item.name.as_deref() == Some(name))
-}
-
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
-struct NearName<'a> {
-    distance: usize,
-    exact_distance: usize,
-    name: &'a str,
-}
-
-fn suggest_same_module_names(krate: &Crate, candidate: &[String]) -> Vec<String> {
-    let Some((target, parent)) = candidate.split_last().filter(|(_, p)| !p.is_empty()) else {
+    candidate: &[String],
+    parents: &[ResolvedItem<'a>],
+) -> Vec<Suggestion> {
+    if candidate.len() < 2 {
         return Vec::new();
-    };
-    let mut names = HashSet::new();
-    for item in walk_module_path_all(krate, parent) {
-        if let ItemKind::Module(module) = &item.inner {
-            visit_module_items(krate, module, item.id, |name, _, _| {
-                names.insert(name);
-            });
+    }
+    let mut idx = candidate.len() - 1;
+    let mut holders: Vec<&'a Item> = parents.iter().map(|r| r.item).collect();
+    if holders.is_empty() {
+        match krate.index.get(&krate.root) {
+            Some(root) if root.name.as_deref() == candidate.first().map(String::as_str) => {
+                holders.push(root);
+            }
+            Some(_) | None => return Vec::new(),
+        }
+        idx = 1;
+        while idx + 1 < candidate.len() {
+            let next = step_children(krate, &holders, &candidate[idx]);
+            if next.is_empty() {
+                break;
+            }
+            holders = next;
+            idx += 1;
         }
     }
+    let (target, tail) = (&candidate[idx], &candidate[idx + 1..]);
     let target_lower = target.to_ascii_lowercase();
     let target_len = target_lower.chars().count();
     let max_dist = (target_len / SUGGESTION_LEN_DIVISOR).clamp(1, MAX_SUGGESTION_DISTANCE);
-    let mut ranked: Vec<NearName<'_>> = names
-        .into_iter()
-        .filter_map(|name| {
-            let cand_len = name.chars().count();
-            if name == target || cand_len.abs_diff(target_len) > max_dist {
-                return None;
+    let prefix = candidate[..idx].join("::");
+    let (mut remaining, mut matches) = (MAX_SUGGESTION_CANDIDATES, Vec::new());
+    let mut consider = |name: &str, item: &'a Item| -> ControlFlow<()> {
+        let Some(left) = remaining.checked_sub(1) else {
+            return ControlFlow::Break(());
+        };
+        remaining = left;
+        let ok = tail.is_empty()
+            || matches!(item.inner, ItemKind::Module(_))
+            || (tail.len() == 1
+                && (!item.inner.impls().is_empty() || !item.inner.child_items().is_empty()));
+        let cand_len = name.chars().count();
+        if !ok || name == target || cand_len.abs_diff(target_len) > max_dist {
+            return ControlFlow::Continue(());
+        }
+        let dist = strsim::damerau_levenshtein(&target_lower, &name.to_ascii_lowercase());
+        if dist <= max_dist && dist < target_len.max(cand_len) {
+            let exact = strsim::damerau_levenshtein(target, name);
+            let mut path = format!("{prefix}::{name}");
+            for seg in tail {
+                let _ = write!(path, "::{seg}");
             }
-            let distance = strsim::damerau_levenshtein(&target_lower, &name.to_ascii_lowercase());
-            (distance <= max_dist && distance < target_len.max(cand_len)).then(|| NearName {
-                distance,
-                exact_distance: strsim::damerau_levenshtein(target, name),
-                name,
-            })
-        })
-        .collect();
-    ranked.sort();
-    let prefix = parent.join("::");
-    ranked
+            let suggestion = Suggestion { dist, exact, path };
+            matches.push(NearCandidate { suggestion, item });
+        }
+        ControlFlow::Continue(())
+    };
+    let _ = holders.into_iter().try_for_each(|holder| {
+        if let ItemKind::Module(module) = &holder.inner {
+            visit_module_items(krate, module, holder.id, |n, i, _| consider(n, i))?;
+        }
+        if tail.is_empty() {
+            visit_associated_items(krate, holder, &mut consider)?;
+        }
+        ControlFlow::Continue(())
+    });
+    matches.sort_by(|a, b| a.suggestion.cmp(&b.suggestion));
+    if !tail.is_empty() {
+        matches.truncate(MAX_MIDDLE_PROBES);
+    }
+    let mut seen = HashSet::new();
+    matches
         .into_iter()
+        .filter(|e| tail.is_empty() || tail_resolves_from(krate, e.item, tail))
+        .filter(|e| seen.insert(e.suggestion.path.clone()))
         .take(MAX_SUGGESTIONS)
-        .map(|entry| format!("{prefix}::{}", entry.name))
+        .map(|e| e.suggestion)
         .collect()
+}
+
+fn tail_resolves_from(krate: &Crate, start: &Item, tail: &[String]) -> bool {
+    let Some((last, mid)) = tail.split_last() else {
+        return false;
+    };
+    let holders = walk_from(krate, start, mid);
+    use ControlFlow as CF;
+    let check = |n: &str, _: &Item| {
+        if n == last {
+            CF::Break(())
+        } else {
+            CF::Continue(())
+        }
+    };
+    !step_children(krate, &holders, last).is_empty()
+        || holders
+            .into_iter()
+            .any(|h| visit_associated_items(krate, h, check).is_break())
 }
 
 fn canonical_path_for_id(
@@ -755,35 +815,33 @@ fn canonical_path_for_id(
     format!("#{}", item.id)
 }
 
-fn find_associated_items<'a>(krate: &'a Crate, parent: &'a Item, name: &str) -> Vec<&'a Item> {
-    let mut matches = Vec::new();
-    let mut seen = HashSet::new();
-    for inherent_only in [true, false] {
-        for impl_id in parent.inner.impls() {
-            let Some(impl_item) = krate.index.get(impl_id) else {
-                continue;
-            };
-            let ItemKind::Impl(imp) = &impl_item.inner else {
-                continue;
-            };
-            if (inherent_only && imp.trait_path.is_some())
-                || (!inherent_only && imp.trait_path.is_none())
-            {
-                continue;
+fn visit_associated_items<'a>(
+    krate: &'a Crate,
+    parent: &'a Item,
+    mut emit: impl FnMut(&'a str, &'a Item) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut emit_ids = |ids: &[ItemId]| -> ControlFlow<()> {
+        for item in ids.iter().filter_map(|id| krate.index.get(id)) {
+            if let Some(name) = item.name.as_deref() {
+                emit(name, item)?;
             }
-            for found in find_all_named(krate, &imp.items, name) {
-                if seen.insert(found.id) {
-                    matches.push(found);
-                }
+        }
+        ControlFlow::Continue(())
+    };
+    let mut trait_impls = Vec::new();
+    for id in parent.inner.impls() {
+        if let Some(ItemKind::Impl(imp)) = krate.index.get(id).map(|i| &i.inner) {
+            if imp.trait_path.is_none() {
+                emit_ids(&imp.items)?;
+            } else {
+                trait_impls.push(&imp.items);
             }
         }
     }
-    for found in find_all_named(krate, parent.inner.child_items(), name) {
-        if seen.insert(found.id) {
-            matches.push(found);
-        }
+    for items in trait_impls {
+        emit_ids(items)?;
     }
-    matches
+    emit_ids(parent.inner.child_items())
 }
 
 fn render_methods_section(krate: &Crate, item: &Item, out: &mut String) {
