@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0
+
+`get_item` follows a re-export into the crate that defines the item (#78).
+
+- `clap::Command`, `futures::StreamExt`, `reqwest::header::HeaderMap` and
+  `tokio::main` now answer with the item itself. The title is the path you
+  asked for; the line under it names the defining crate and its version.
+- It works for crates.io crates, up to 3 crates deep. The dependency is the
+  newest version that the crate's requirements allow, unless a matching
+  version is already in the cache.
+- What a hop needs is stored in the cache, so a lookup that resolved once
+  resolves again offline. A hop that fails falls back to the 1.0 answer.
+- Not followed: path and git sources, `search_items`, `crate_overview`, and
+  re-exports that a crate hides from its docs (`bevy::prelude`).
+
 ## 1.0.1
 
 Three fixes.
