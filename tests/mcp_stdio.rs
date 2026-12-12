@@ -377,9 +377,10 @@ async fn get_item_suggests_at_most_three_near_names_from_same_module() {
     typo.version = Some("1.0.0".to_owned());
     let err = server.lookup_item(typo).await.unwrap_err().to_string();
     assert!(
-        err.contains("did you mean `demo::from_str`?"),
-        "expected same-module suggestion, got: {err}"
+        err.contains(". Did you mean `demo::from_str`? Use `search_items` to find its path"),
+        "expected same-module suggestion with clean punctuation, got: {err}"
     );
+    assert!(!err.contains("?;"), "got: {err}");
     assert!(!err.contains("demo::sub::from_string"), "got: {err}");
 
     // At most 3 suggestions when more than 3 near names exist in the same module.
@@ -387,7 +388,7 @@ async fn get_item_suggests_at_most_three_near_names_from_same_module() {
     many.version = Some("1.0.0".to_owned());
     let many_err = server.lookup_item(many).await.unwrap_err().to_string();
     assert!(
-        many_err.contains("did you mean `demo::item_a`, `demo::item_b`, `demo::item_c`?"),
+        many_err.contains(". Did you mean `demo::item_a`, `demo::item_b`, `demo::item_c`? Use "),
         "expected capped top-3 suggestions, got: {many_err}"
     );
     assert!(!many_err.contains("demo::item_d"), "got: {many_err}");
@@ -434,15 +435,19 @@ async fn get_item_distinguishes_yanked_version_from_missing_version() {
     yanked.version = Some("1.0.1".to_owned());
     let yank_err = server.lookup_item(yanked).await.unwrap_err().to_string();
     assert!(
-        yank_err.contains("1.0.1") && yank_err.contains("yanked"),
+        yank_err.contains("1.0.1") && yank_err.contains("is yanked"),
         "expected yanked version message, got: {yank_err}"
+    );
+    assert!(
+        !yank_err.contains("non-yanked"),
+        "old 1.1.0 wording must be absent, got: {yank_err}"
     );
 
     let mut missing = get_item_params("demo", "demo::Thing");
     missing.version = Some("9.9.9".to_owned());
     let miss_err = server.lookup_item(missing).await.unwrap_err().to_string();
     assert!(
-        miss_err.contains("9.9.9") && miss_err.contains("not found"),
+        miss_err.contains("9.9.9") && miss_err.contains("was not found"),
         "expected missing version message, got: {miss_err}"
     );
     assert!(!miss_err.contains("yanked"), "got: {miss_err}");

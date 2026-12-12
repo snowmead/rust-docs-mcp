@@ -67,6 +67,7 @@ pub enum SourceParam {
 #[serde(deny_unknown_fields)]
 pub struct CacheCrateParams {
     /// Source to load from (`registry`, `git`, or `path`).
+    #[serde(deserialize_with = "deserialize_source")]
     pub source: SourceParam,
     /// Workspace members to cache (package names or relative paths; omit for all library members).
     pub members: Option<Vec<String>>,
@@ -100,6 +101,17 @@ pub struct RemoveCrateParams {
 pub struct CacheStatusParams {
     /// Optional crate name filter.
     pub crates: Option<Vec<String>>,
+}
+
+pub(crate) fn deserialize_source<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    T::deserialize(d).map_err(
+        |err| match err.to_string().strip_prefix("unknown field `") {
+            Some(rest) => serde::de::Error::custom(format!("unknown field `source.{rest}")),
+            None => err,
+        },
+    )
 }
 
 /// Validates and parses a wire [`SourceParam`] into a domain [`Source`].

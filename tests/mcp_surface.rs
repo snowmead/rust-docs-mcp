@@ -688,9 +688,15 @@ fn unknown_tool_parameters_are_rejected_with_valid_field_names() {
         ),
         (
             "cache_crate",
-            json!({ "source": { "type": "registry", "crat": "semver" } }),
-            "crat",
-            "crate",
+            json!({ "source": { "type": "registry", "crate": "semver", "versoin": "1.0.28" } }),
+            "source.versoin",
+            "version",
+        ),
+        (
+            "get_item",
+            json!({ "crate": "semver", "path": "semver::Version", "source": { "type": "registry", "crate": "semver", "versoin": "1.0.28" } }),
+            "source.versoin",
+            "version",
         ),
         (
             "cache_status",
@@ -719,7 +725,7 @@ fn unknown_tool_parameters_are_rejected_with_valid_field_names() {
             resp["error"]["message"].as_str().unwrap()
         };
         assert!(
-            msg.contains(bad_field) && msg.contains(valid_field),
+            msg.contains(&format!("unknown field `{bad_field}`")) && msg.contains(valid_field),
             "{name} error must name unknown field `{bad_field}` and valid field `{valid_field}`, got: {msg}"
         );
     }

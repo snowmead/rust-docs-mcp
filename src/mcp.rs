@@ -99,7 +99,7 @@ pub struct GetItemParams {
     /// Extra context lines before and after the item when `"source"` is included (default: `3`, max: `50`).
     pub context_lines: Option<usize>,
     /// Optional explicit source (`registry`, `git`, or `path`) to address cached Git or Path entries.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "cache_tools::deserialize_source")]
     pub source: Option<SourceParam>,
     /// Optional workspace member name when reading a multi-crate Git or Path workspace.
     #[serde(default)]

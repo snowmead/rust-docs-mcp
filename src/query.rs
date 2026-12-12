@@ -210,11 +210,13 @@ fn nearest_reexports(krate: &Crate, segments: &[String]) -> Vec<ReexportHop> {
 
 impl fmt::Display for Reexports {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (mut use_lead, mut this_lead) = ("; use", "; this");
         if let Some(d) = self.details.as_deref()
             && !d.suggestions.is_empty()
         {
             let list: Vec<_> = d.suggestions.iter().map(|s| format!("`{s}`")).collect();
-            write!(f, "; did you mean {}?", list.join(", "))?;
+            write!(f, ". Did you mean {}?", list.join(", "))?;
+            (use_lead, this_lead) = (" Use", " This");
         }
         let mut sources: Vec<&str> = Vec::new();
         for hop in self.hops() {
@@ -223,7 +225,7 @@ impl fmt::Display for Reexports {
             }
         }
         if sources.is_empty() {
-            return f.write_str("; use `search_items` to find its path");
+            return write!(f, "{use_lead} `search_items` to find its path");
         }
         let globs: Vec<_> = sources.iter().map(|s| format!("`{s}::*`")).collect();
         let globs = globs.join(", ");
@@ -233,13 +235,13 @@ impl fmt::Display for Reexports {
         if std_only {
             return write!(
                 f,
-                "; this path re-exports {globs} from the standard library, \
+                "{this_lead} path re-exports {globs} from the standard library, \
                  which this server does not serve"
             );
         }
         write!(
             f,
-            "; this path re-exports {globs} from another crate, where the item may be \
+            "{this_lead} path re-exports {globs} from another crate, where the item may be \
              documented; otherwise use `search_items` to find its path"
         )
     }
