@@ -110,10 +110,12 @@ pub struct Reexports {
 
 impl Reexports {
     /// Collects the re-exports of other crates at the point where `segments` stops resolving:
-    /// a re-exported module on the path (`pub use other::stream`), or the glob re-exports
+    /// re-exported items on the path (`pub use other::stream`), or the glob re-exports
     /// (`pub use other::*`) of the last module reached.
     ///
-    /// A path that stops inside a type or other local item gets none: its members are local.
+    /// A path that stops inside a local type gets none (its members are local). Local
+    /// functions, constants, statics, and macros are skipped because they cannot own
+    /// `::child` paths.
     fn nearest(krate: &Crate, segments: &[String]) -> Self {
         let Some(mut current) = krate.index.get(&krate.root) else {
             return Self::default();
@@ -129,19 +131,46 @@ impl Reexports {
                 .map(|summary| summary.path.join("::"))
         };
         for seg in segments.iter().skip(1) {
-            // `find_module_child` yields a `use` item when its target is not in `index`.
-            if let ItemKind::Use(import) = &current.inner {
-                return Self {
-                    sources: external(import).into_iter().collect(),
-                };
-            }
             let ItemKind::Module(module) = &current.inner else {
                 break;
             };
-            let mut visited = HashSet::from([current.id]);
-            if let Some(child) = find_module_child(krate, module, seg, &mut visited) {
-                current = child;
+            let children = find_module_children(krate, module, current.id, seg);
+            if let Some(submod) = children
+                .iter()
+                .copied()
+                .find(|item| matches!(item.inner, ItemKind::Module(_)))
+            {
+                current = submod;
                 continue;
+            }
+            let has_local_owner = children.iter().any(|item| {
+                !matches!(
+                    item.inner,
+                    ItemKind::Use(_)
+                        | ItemKind::Function(_)
+                        | ItemKind::Constant(_)
+                        | ItemKind::Static(_)
+                        | ItemKind::Macro(_)
+                        | ItemKind::ProcMacro(_)
+                )
+            });
+            if has_local_owner {
+                return Self::default();
+            }
+            let mut has_use = false;
+            let mut sources = Vec::new();
+            for item in children {
+                if let ItemKind::Use(import) = &item.inner {
+                    has_use = true;
+                    if let Some(src) = external(import)
+                        && !sources.contains(&src)
+                    {
+                        sources.push(src);
+                    }
+                }
+            }
+            if has_use {
+                return Self { sources };
             }
             let sources = module
                 .items
@@ -198,7 +227,8 @@ pub struct ResolvedItem<'a> {
 }
 
 /// Resolves either a Rust [`ItemPath`] or a numeric [`ItemId`] inside `krate`,
-/// returning all matching items (for example, both a method and a same-named field).
+/// returning all matching items (for example, a module and a same-named macro or
+/// function, or both a method and a same-named field).
 ///
 /// When `id_paths` is supplied (typically from [`crate::search::SearchIndex::id_paths`]),
 /// numeric ID lookups reuse its O(1) public path mapping instead of falling back to
@@ -234,8 +264,9 @@ pub fn resolve_selector_all<'a>(
     }
 }
 
-/// Resolves `item_path` inside `krate`, returning all matching items when a type
-/// exposes both an associated method and a field under the same name.
+/// Resolves `item_path` inside `krate`, returning every item sharing that path
+/// (for example a module, function, macro, or re-export in different namespaces,
+/// or a type's same-named method and field).
 ///
 /// # Errors
 ///
@@ -254,24 +285,29 @@ pub fn resolve_item_all<'a>(
         .unwrap_or_else(|| crate_name.lib_ident());
 
     let candidate = normalize_path(&root_ident, crate_name, item_path);
-    if let Some(found) = lookup_exact(krate, &candidate) {
-        return Ok(vec![found]);
+    let exact = lookup_exact_all(krate, &candidate);
+    if !exact.is_empty() {
+        return Ok(exact);
     }
 
     if let Some((assoc_name, parent_segments)) = candidate.split_last()
         && !parent_segments.is_empty()
-        && let Some(parent) = lookup_exact(krate, parent_segments)
     {
-        let members = find_associated_items(krate, parent.item, assoc_name);
+        let parents = lookup_exact_all(krate, parent_segments);
+        let mut members = Vec::new();
+        let mut seen = HashSet::new();
+        for parent in parents {
+            for item in find_associated_items(krate, parent.item, assoc_name) {
+                if seen.insert(item.id) {
+                    members.push(ResolvedItem {
+                        item,
+                        path: format!("{}::{assoc_name}", parent.path),
+                    });
+                }
+            }
+        }
         if !members.is_empty() {
-            let path = format!("{}::{assoc_name}", parent.path);
-            return Ok(members
-                .into_iter()
-                .map(|item| ResolvedItem {
-                    item,
-                    path: path.clone(),
-                })
-                .collect());
+            return Ok(members);
         }
     }
 
@@ -286,6 +322,9 @@ pub fn resolve_item_all<'a>(
 /// Resolves `item_path` inside `krate`, supporting canonical paths, re-exports,
 /// crate-root-omitted paths, and associated items (`Type::method`, `Enum::Variant`).
 ///
+/// When multiple items share a path, prefers a module so tree-focused callers
+/// such as `crate_overview` descend into the module.
+///
 /// # Errors
 ///
 /// Returns [`QueryError::ItemNotFound`] if no item matches the path.
@@ -295,7 +334,22 @@ pub fn resolve_item<'a>(
     version: &CrateVersion,
     item_path: &ItemPath,
 ) -> Result<ResolvedItem<'a>, QueryError> {
-    resolve_item_all(krate, crate_name, version, item_path).map(|mut items| items.remove(0))
+    let mut items = resolve_item_all(krate, crate_name, version, item_path)?;
+    if let Some(idx) = items
+        .iter()
+        .position(|resolved| matches!(resolved.item.inner, ItemKind::Module(_)))
+    {
+        return Ok(items.swap_remove(idx));
+    }
+    items
+        .into_iter()
+        .next()
+        .ok_or_else(|| QueryError::ItemNotFound {
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            selector: ItemSelector::Path(item_path.clone()),
+            reexports: Reexports::default(),
+        })
 }
 
 /// Renders a resolved item into compact Markdown according to `include`.
@@ -353,149 +407,176 @@ fn normalize_path(root_ident: &str, crate_name: &CrateName, item_path: &ItemPath
     normalized
 }
 
-fn lookup_exact<'a>(krate: &'a Crate, segments: &[String]) -> Option<ResolvedItem<'a>> {
-    let mut best: Option<(bool, ItemId, ResolvedItem<'a>)> = None;
+struct ModuleNode<'a> {
+    id: ItemId,
+    module: &'a Module,
+}
+
+fn lookup_exact_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<ResolvedItem<'a>> {
+    // Walk the module tree alongside `krate.paths` so external `pub use` re-exports
+    // and glob re-exports (absent from `krate.paths` at `segments`) are included too.
+    let mut local = walk_module_path_all(krate, segments);
+    let mut non_local = Vec::new();
+
     for (id, summary) in &krate.paths {
         if summary.path.as_slice() == segments
             && let Some(item) = krate.index.get(id)
         {
-            let is_non_local = summary.crate_id != LOCAL_CRATE_ID;
-            let replace = match &best {
-                None => true,
-                Some((best_non_local, best_id, _)) => {
-                    (is_non_local, *id) < (*best_non_local, *best_id)
-                }
-            };
-            if replace {
-                best = Some((
-                    is_non_local,
-                    *id,
-                    ResolvedItem {
-                        item,
-                        path: summary.path.join("::"),
-                    },
-                ));
+            if summary.crate_id == LOCAL_CRATE_ID {
+                local.push(item);
+            } else if local.is_empty() {
+                non_local.push(item);
             }
         }
     }
-    best.map(|(_, _, found)| found)
-        .or_else(|| walk_module_path(krate, segments))
+
+    let mut found = if !local.is_empty() { local } else { non_local };
+    found.sort_by_key(|item| item.id);
+    found.dedup_by_key(|item| item.id);
+    let path = segments.join("::");
+    found
+        .into_iter()
+        .map(|item| ResolvedItem {
+            item,
+            path: path.clone(),
+        })
+        .collect()
 }
 
-fn walk_module_path<'a>(krate: &'a Crate, segments: &[String]) -> Option<ResolvedItem<'a>> {
-    let root_item = krate.index.get(&krate.root)?;
-    let root_name = root_item.name.as_deref()?;
-    let (first, rest) = segments.split_first()?;
+fn walk_module_path_all<'a>(krate: &'a Crate, segments: &[String]) -> Vec<&'a Item> {
+    let Some(root_item) = krate.index.get(&krate.root) else {
+        return Vec::new();
+    };
+    let Some(root_name) = root_item.name.as_deref() else {
+        return Vec::new();
+    };
+    let Some((first, rest)) = segments.split_first() else {
+        return Vec::new();
+    };
     if first != root_name {
-        return None;
+        return Vec::new();
     }
-    if rest.is_empty() {
-        return Some(ResolvedItem {
-            item: root_item,
-            path: root_name.to_owned(),
-        });
-    }
+    let Some((last, intermediate)) = rest.split_last() else {
+        return vec![root_item];
+    };
+    let ItemKind::Module(root_mod) = &root_item.inner else {
+        return Vec::new();
+    };
 
-    let mut current = root_item;
-    let mut visited = HashSet::from([current.id]);
+    let mut current_modules = vec![ModuleNode {
+        id: root_item.id,
+        module: root_mod,
+    }];
 
-    for (idx, seg) in rest.iter().enumerate() {
-        let ItemKind::Module(module) = &current.inner else {
-            return None;
-        };
-        let mut visited_globs = HashSet::from([current.id]);
-        let chosen = find_module_child(krate, module, seg, &mut visited_globs)?;
-        if idx + 1 == rest.len() {
-            return Some(ResolvedItem {
-                item: chosen,
-                path: segments.join("::"),
-            });
-        }
-        if !visited.insert(chosen.id) {
-            return None;
-        }
-        current = chosen;
-    }
-    None
-}
-
-fn find_module_child<'a>(
-    krate: &'a Crate,
-    module: &'a Module,
-    seg: &str,
-    visited_globs: &mut HashSet<ItemId>,
-) -> Option<&'a Item> {
-    let mut glob_targets = Vec::new();
-    let mut fallback_use: Option<&'a Item> = None;
-
-    for child_id in &module.items {
-        let Some(child) = krate.index.get(child_id) else {
-            continue;
-        };
-        if let ItemKind::Use(import) = &child.inner {
-            if import.is_glob {
-                if let Some(target_id) = import.id {
-                    glob_targets.push(target_id);
-                }
-            } else if import.name == seg {
-                if let Some(target_id) = import.id
-                    && let Some(target) = krate.index.get(&target_id)
+    for seg in intermediate {
+        let mut next_modules = Vec::new();
+        let mut seen_next = HashSet::new();
+        for node in &current_modules {
+            for child in find_module_children(krate, node.module, node.id, seg) {
+                if let ItemKind::Module(child_mod) = &child.inner
+                    && seen_next.insert(child.id)
                 {
-                    return Some(target);
+                    next_modules.push(ModuleNode {
+                        id: child.id,
+                        module: child_mod,
+                    });
                 }
-                fallback_use = Some(child);
             }
-        } else if child.name.as_deref() == Some(seg) {
-            return Some(child);
         }
+        if next_modules.is_empty() {
+            return Vec::new();
+        }
+        current_modules = next_modules;
     }
 
-    for target_id in glob_targets {
-        if !visited_globs.insert(target_id) {
-            continue;
-        }
-        let Some(target) = krate.index.get(&target_id) else {
-            continue;
-        };
-        match &target.inner {
-            ItemKind::Module(glob_mod) => {
-                if let Some(found) = find_module_child(krate, glob_mod, seg, visited_globs) {
-                    return Some(found);
-                }
-            }
-            ItemKind::Enum(glob_enum) => {
-                if let Some(found) = find_named(krate, &glob_enum.variants, seg) {
-                    return Some(found);
-                }
-            }
-            ItemKind::Use(_)
-            | ItemKind::Struct(_)
-            | ItemKind::StructField(_)
-            | ItemKind::Variant(_)
-            | ItemKind::Union(_)
-            | ItemKind::Function(_)
-            | ItemKind::Trait(_)
-            | ItemKind::TraitAlias(_)
-            | ItemKind::Impl(_)
-            | ItemKind::TypeAlias(_)
-            | ItemKind::Constant(_)
-            | ItemKind::Static(_)
-            | ItemKind::Macro(_)
-            | ItemKind::ProcMacro(_)
-            | ItemKind::AssocConst(_)
-            | ItemKind::AssocType(_)
-            | ItemKind::ExternCrate(_)
-            | ItemKind::ExternType
-            | ItemKind::Primitive(_)
-            | ItemKind::Unknown { tag: _ } => {}
-        }
-    }
-
-    fallback_use
+    current_modules
+        .into_iter()
+        .flat_map(|node| find_module_children(krate, node.module, node.id, last))
+        .collect()
 }
 
-fn find_named<'a>(krate: &'a Crate, ids: &[ItemId], name: &str) -> Option<&'a Item> {
-    find_all_named(krate, ids, name).next()
+fn find_module_children<'a>(
+    krate: &'a Crate,
+    root_module: &'a Module,
+    root_id: ItemId,
+    seg: &str,
+) -> Vec<&'a Item> {
+    let mut matches = Vec::new();
+    let mut seen_matches = HashSet::new();
+    let mut visited_globs = HashSet::from([root_id]);
+    let mut worklist = vec![root_module];
+    let mut cursor = 0;
+
+    while cursor < worklist.len() {
+        let module = worklist[cursor];
+        cursor += 1;
+        let mut glob_targets = Vec::new();
+
+        for child_id in &module.items {
+            let Some(child) = krate.index.get(child_id) else {
+                continue;
+            };
+            if let ItemKind::Use(import) = &child.inner {
+                if import.is_glob {
+                    if let Some(target_id) = import.id {
+                        glob_targets.push(target_id);
+                    }
+                } else if import.name == seg {
+                    let resolved = import
+                        .id
+                        .and_then(|id| krate.index.get(&id))
+                        .unwrap_or(child);
+                    let dedup_id = import.id.unwrap_or(child.id);
+                    if seen_matches.insert(dedup_id) {
+                        matches.push(resolved);
+                    }
+                }
+            } else if child.name.as_deref() == Some(seg) && seen_matches.insert(child.id) {
+                matches.push(child);
+            }
+        }
+
+        for target_id in glob_targets {
+            if !visited_globs.insert(target_id) {
+                continue;
+            }
+            let Some(target) = krate.index.get(&target_id) else {
+                continue;
+            };
+            match &target.inner {
+                ItemKind::Module(glob_mod) => worklist.push(glob_mod),
+                ItemKind::Enum(glob_enum) => {
+                    for found in find_all_named(krate, &glob_enum.variants, seg) {
+                        if seen_matches.insert(found.id) {
+                            matches.push(found);
+                        }
+                    }
+                }
+                ItemKind::Use(_)
+                | ItemKind::Struct(_)
+                | ItemKind::StructField(_)
+                | ItemKind::Variant(_)
+                | ItemKind::Union(_)
+                | ItemKind::Function(_)
+                | ItemKind::Trait(_)
+                | ItemKind::TraitAlias(_)
+                | ItemKind::Impl(_)
+                | ItemKind::TypeAlias(_)
+                | ItemKind::Constant(_)
+                | ItemKind::Static(_)
+                | ItemKind::Macro(_)
+                | ItemKind::ProcMacro(_)
+                | ItemKind::AssocConst(_)
+                | ItemKind::AssocType(_)
+                | ItemKind::ExternCrate(_)
+                | ItemKind::ExternType
+                | ItemKind::Primitive(_)
+                | ItemKind::Unknown { tag: _ } => {}
+            }
+        }
+    }
+
+    matches
 }
 
 fn find_all_named<'a, 'b>(

@@ -15,6 +15,21 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// A crates.io package resolved to its canonical package name and concrete version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCrate {
+    /// Canonical package name from the crates.io sparse index.
+    pub name: CrateName,
+    /// Concrete resolved crate version.
+    pub version: CrateVersion,
+}
+
+/// Fetched sparse index body paired with its canonical package name.
+pub(crate) struct ResolvedIndex {
+    pub(crate) name: CrateName,
+    pub(crate) body: String,
+}
+
 /// Errors produced while resolving crate versions or fetching rustdoc JSON.
 #[derive(Debug, Error)]
 pub enum SourceError {
@@ -138,48 +153,49 @@ impl DocsRsClient {
         &self.client
     }
 
-    /// Resolves a [`VersionSpec`] into a concrete [`CrateVersion`].
+    /// Resolves `(name, spec)` into a canonical [`ResolvedCrate`], probing all `-` and `_` on 404.
     ///
     /// # Errors
     ///
     /// Returns [`SourceError`] if the sparse-index request fails or no version matches.
-    pub async fn resolve_version(
+    pub async fn resolve_crate(
         &self,
         name: &CrateName,
         spec: &VersionSpec,
-    ) -> Result<CrateVersion, SourceError> {
-        resolve_from_index_lines(&self.sparse_index(name).await?, spec, name)
+    ) -> Result<ResolvedCrate, SourceError> {
+        let index = self.fetch_sparse_index(name).await?;
+        let version = resolve_from_index_lines(&index.body, spec, &index.name)?;
+        Ok(ResolvedCrate {
+            name: index.name,
+            version,
+        })
     }
 
-    /// Fetches the SHA-256 hex checksum for `(name, version)` from the crates.io sparse index.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SourceError`] if the sparse-index request fails or the version is missing.
-    pub(crate) async fn fetch_crate_checksum(
+    /// Fetches the sparse index file for `name`, probing as given, all `-`, then all `_` on 404.
+    pub(crate) async fn fetch_sparse_index(
         &self,
         name: &CrateName,
-        version: &CrateVersion,
-    ) -> Result<String, SourceError> {
-        parse_checksum_from_index(&self.sparse_index(name).await?, name, version)
-    }
-
-    /// Fetches the newline-delimited crates.io sparse index file for `name`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SourceError::CrateNotFound`] on HTTP 404, or another [`SourceError`] if the
-    /// request fails or the body exceeds the index byte cap.
-    pub(crate) async fn sparse_index(&self, name: &CrateName) -> Result<String, SourceError> {
-        let url = format!("{}/{}", self.endpoints.index, name.sparse_index_path());
-        let bytes = self
-            .get_bytes(url, MAX_INDEX_BYTES, |status| {
+    ) -> Result<ResolvedIndex, SourceError> {
+        for candidate in name.index_spelling_candidates() {
+            let url = format!("{}/{}", self.endpoints.index, candidate.sparse_index_path());
+            let on_status = |status| {
                 (status == StatusCode::NOT_FOUND).then(|| SourceError::CrateNotFound {
-                    crate_name: name.clone(),
+                    crate_name: candidate.clone(),
                 })
-            })
-            .await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+            };
+            match self.get_bytes(url, MAX_INDEX_BYTES, on_status).await {
+                Ok(bytes) => {
+                    let body = String::from_utf8_lossy(&bytes).into_owned();
+                    let name = canonical_name_from_index(&body, &candidate);
+                    return Ok(ResolvedIndex { name, body });
+                }
+                Err(SourceError::CrateNotFound { crate_name: _ }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(SourceError::CrateNotFound {
+            crate_name: name.clone(),
+        })
     }
 
     /// Downloads raw (possibly zstd-compressed) rustdoc JSON bytes for `(name, version)`.
@@ -255,11 +271,26 @@ impl DocsRsClient {
 
 #[derive(Deserialize)]
 struct SparseIndexEntry {
+    #[serde(default)]
+    name: Option<String>,
     vers: String,
     #[serde(default)]
     yanked: bool,
     #[serde(default)]
     cksum: Option<String>,
+}
+
+/// Extracts the canonical package name from sparse index lines, falling back to `matched`
+/// if no valid matching `name` field is present.
+fn canonical_name_from_index(body: &str, matched: &CrateName) -> CrateName {
+    body.lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<SparseIndexEntry>(line).ok())
+        .filter_map(|entry| entry.name)
+        .filter_map(|raw| raw.parse::<CrateName>().ok())
+        .find(|parsed| parsed.same_package(matched))
+        .unwrap_or_else(|| matched.clone())
 }
 
 pub(crate) fn parse_checksum_from_index(
@@ -302,22 +333,18 @@ pub(crate) fn resolve_from_index_lines(
 }
 
 /// Says where to look next for a crate name that the sparse index does not know.
-fn not_found_hint(name: &CrateName) -> String {
-    let name = name.as_str();
-    if matches!(name, "std" | "core" | "alloc" | "proc_macro" | "test") {
-        return "; the standard library is not on crates.io, and this server does not serve it"
-            .to_owned();
+fn not_found_hint(name: &CrateName) -> &'static str {
+    let raw = name.as_str();
+    if matches!(raw, "std" | "core" | "alloc" | "proc_macro" | "test") {
+        return "; the standard library is not on crates.io, and this server does not serve it";
     }
-    // A Rust path spells a package's `-` as `_`, but the index knows only the package name.
-    let respelled = if name.contains('_') {
-        name.replace('_', "-")
-    } else {
-        name.replace('-', "_")
-    };
-    if respelled == name {
-        String::new()
-    } else {
-        format!("; crate names on crates.io use `-` or `_`: try `{respelled}`")
+    match raw.bytes().filter(|&b| b == b'-' || b == b'_').count() {
+        0 => "",
+        1 => "; checked `-` and `_` spellings",
+        _ => {
+            "; checked `-` and `_` spellings; \
+             pass the exact package name from Cargo.toml if it mixes `-` and `_`"
+        }
     }
 }
 
@@ -332,28 +359,31 @@ mod tests {
 "#;
 
     #[test]
-    fn missing_crate_suggests_the_other_spelling_and_explains_std() {
+    fn missing_crate_reports_checked_spellings_and_explains_std() {
         let message = |name: &str| {
             SourceError::CrateNotFound {
                 crate_name: name.parse().unwrap(),
             }
             .to_string()
         };
-        assert_eq!(
-            message("tower_http"),
-            "crate `tower_http` was not found on crates.io; \
-             crate names on crates.io use `-` or `_`: try `tower-http`"
+        for (name, other) in [("tower_http", "tower-http"), ("serde-json", "serde_json")] {
+            let msg = message(name);
+            assert!(msg.contains(name) && msg.contains("not found"), "{msg}");
+            assert!(
+                msg.contains("checked") && msg.contains("`-`") && msg.contains("`_`"),
+                "{msg}"
+            );
+            assert!(!msg.contains(&format!("try `{other}`")), "{msg}");
+            assert!(!msg.contains("Cargo.toml"), "{msg}");
+        }
+        let mixed_hint = message("ra_ap_rustc_lexer");
+        assert!(
+            mixed_hint.contains("ra_ap_rustc_lexer") && mixed_hint.contains("Cargo.toml"),
+            "{mixed_hint}"
         );
-        assert_eq!(
-            message("serde-json"),
-            "crate `serde-json` was not found on crates.io; \
-             crate names on crates.io use `-` or `_`: try `serde_json`"
-        );
-        assert_eq!(
-            message("std"),
-            "crate `std` was not found on crates.io; \
-             the standard library is not on crates.io, and this server does not serve it"
-        );
+        let std_msg = message("std");
+        assert!(std_msg.contains("standard library"), "{std_msg}");
+        assert_eq!(message("gone"), "crate `gone` was not found on crates.io");
     }
 
     #[test]

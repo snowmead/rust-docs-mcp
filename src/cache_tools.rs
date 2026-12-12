@@ -1,6 +1,6 @@
 //! MCP cache tools: `cache_crate`, `remove_crate`, and `cache_status`.
 
-use crate::cache::{CacheError, CacheSlot, DocsCache, io_err};
+use crate::cache::{CacheError, CacheSlot, DocsCache, find_package_cache_dir, io_err};
 use crate::docs_rs::DocsRsClient;
 use crate::domain::{CrateName, CrateVersion, DomainError, VersionSpec};
 use crate::sources::{
@@ -299,53 +299,72 @@ pub async fn remove_crate(
         .transpose()?;
     let root = cache.root().to_path_buf();
 
+    enum CrateRoot {
+        Symlink(PathBuf),
+        Dir(PathBuf),
+    }
+    struct SlotRemoval {
+        slot: CacheSlot,
+        target: PathBuf,
+    }
+    struct RemovePlan {
+        slots: Vec<SlotRemoval>,
+        crate_root: Option<CrateRoot>,
+    }
+
     // Discover matching slots, then lock each slot with the same single-flight lock used by builds.
-    let (slots_to_remove, crate_root_is_symlink) = {
-        let (root_c, name_c, ver_c) = (root.clone(), name.clone(), version.clone());
+    let plan = {
+        let name_c = name.clone();
+        let ver_c = version.clone();
         tokio::task::spawn_blocking(move || {
             let mut slots = Vec::new();
-            let crate_root = root_c.join("crates").join(name_c.as_str());
-            let symlink_root =
-                fs::symlink_metadata(&crate_root).is_ok_and(|m| m.file_type().is_symlink());
-            if !symlink_root {
-                if let Some(ver) = &ver_c {
-                    let target = crate_root.join(ver.to_string());
-                    if fs::symlink_metadata(&target).is_ok() {
-                        slots.push((CacheSlot::registry(name_c.clone(), ver.clone()), target));
-                    }
-                } else if let Ok(rd) = fs::read_dir(&crate_root) {
-                    for e in rd.flatten() {
-                        if let Ok(raw) = e.file_name().into_string()
-                            && let Ok(v) = Version::parse(&raw)
-                        {
-                            slots.push((
-                                CacheSlot::registry(name_c.clone(), CrateVersion::new(v)),
-                                e.path(),
-                            ));
+            let mut push = |slot, target| slots.push(SlotRemoval { slot, target });
+            let mut crate_root = None;
+            if let Some(reg_name) = find_package_cache_dir(&root, &name_c) {
+                let dir = root.join("crates").join(reg_name.as_str());
+                if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                    crate_root = Some(CrateRoot::Symlink(dir));
+                } else {
+                    if let Some(ver) = &ver_c {
+                        let target = dir.join(ver.to_string());
+                        if fs::symlink_metadata(&target).is_ok() {
+                            push(CacheSlot::registry(reg_name, ver.clone()), target);
+                        }
+                    } else if let Ok(rd) = fs::read_dir(&dir) {
+                        for e in rd.flatten() {
+                            if let Ok(raw) = e.file_name().into_string()
+                                && let Ok(v) = Version::parse(&raw)
+                            {
+                                push(
+                                    CacheSlot::registry(reg_name.clone(), CrateVersion::new(v)),
+                                    e.path(),
+                                );
+                            }
                         }
                     }
+                    crate_root = Some(CrateRoot::Dir(dir));
                 }
             }
             let ver_filter = ver_c.as_ref().map(ToString::to_string);
-            for (url_hash, url_dir) in surface::sorted_subdirs(&root_c.join("git")) {
-                for (commit, slot_dir) in surface::sorted_subdirs(&url_dir) {
-                    if slot_matches(&slot_dir, name_c.as_str(), ver_filter.as_deref()) {
-                        slots.push((
+            for (url_hash, url_dir) in surface::sorted_subdirs(&root.join("git")) {
+                for (commit, target) in surface::sorted_subdirs(&url_dir) {
+                    if slot_matches(&target, &name_c, ver_filter.as_deref()) {
+                        push(
                             CacheSlot::Git {
                                 url_hash: url_hash.clone(),
                                 commit,
                             },
-                            slot_dir,
-                        ));
+                            target,
+                        );
                     }
                 }
             }
-            for (path_hash, slot_dir) in surface::sorted_subdirs(&root_c.join("path")) {
-                if slot_matches(&slot_dir, name_c.as_str(), ver_filter.as_deref()) {
-                    slots.push((CacheSlot::Path { path_hash }, slot_dir));
+            for (path_hash, target) in surface::sorted_subdirs(&root.join("path")) {
+                if slot_matches(&target, &name_c, ver_filter.as_deref()) {
+                    push(CacheSlot::Path { path_hash }, target);
                 }
             }
-            (slots, symlink_root)
+            RemovePlan { slots, crate_root }
         })
         .await
         .map_err(CacheError::from)?
@@ -354,19 +373,9 @@ pub async fn remove_crate(
     let mut freed_total = 0u64;
     let mut removed_any = false;
 
-    if crate_root_is_symlink && version.is_none() {
-        let link_path = root.join("crates").join(name.as_str());
-        tokio::task::spawn_blocking(move || {
-            fs::remove_file(&link_path).map_err(io_err(&link_path))
-        })
-        .await
-        .map_err(CacheError::from)??;
-        removed_any = true;
-    }
-
-    for (slot, target) in &slots_to_remove {
-        let _lock = cache.lock_slot(slot).await?;
-        let target_c = target.clone();
+    for removal in &plan.slots {
+        let _lock = cache.lock_slot(&removal.slot).await?;
+        let target_c = removal.target.clone();
         let removed_bytes =
             tokio::task::spawn_blocking(move || -> Result<Option<u64>, SourceLoadError> {
                 let Ok(meta) = fs::symlink_metadata(&target_c) else {
@@ -390,21 +399,31 @@ pub async fn remove_crate(
         if let Some(b) = removed_bytes {
             removed_any = true;
             freed_total = freed_total.saturating_add(b);
-            cache.evict_slot(slot).await;
+            cache.evict_slot(&removal.slot).await;
         }
     }
 
-    // Remove empty crate directory if all versions were removed.
-    if version.is_none() && !crate_root_is_symlink {
-        let crate_root = root.join("crates").join(name.as_str());
-        let _ = tokio::task::spawn_blocking(move || {
-            if fs::symlink_metadata(&crate_root).is_ok_and(|m| m.is_dir())
-                && fs::read_dir(&crate_root).is_ok_and(|mut it| it.next().is_none())
-            {
-                let _ = fs::remove_dir(&crate_root);
+    if version.is_none()
+        && let Some(crate_root) = plan.crate_root
+    {
+        match crate_root {
+            CrateRoot::Symlink(path) => {
+                tokio::task::spawn_blocking(move || fs::remove_file(&path).map_err(io_err(&path)))
+                    .await
+                    .map_err(CacheError::from)??;
+                removed_any = true;
             }
-        })
-        .await;
+            CrateRoot::Dir(dir) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+                        && fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none())
+                    {
+                        let _ = fs::remove_dir(&dir);
+                    }
+                })
+                .await;
+            }
+        }
     }
 
     let removed = removed_any.then_some(freed_total);
@@ -432,7 +451,7 @@ pub async fn cache_status(
         .crates
         .map(|list| {
             list.into_iter()
-                .map(|s| s.parse::<CrateName>().map(|n| n.as_str().to_owned()))
+                .map(|s| s.parse::<CrateName>().map(|n| n.normalized_key()))
                 .collect()
         })
         .transpose()?;
@@ -444,11 +463,14 @@ pub async fn cache_status(
     )
 }
 
-fn slot_matches(slot_dir: &Path, name: &str, version: Option<&str>) -> bool {
+fn slot_matches(slot_dir: &Path, name: &CrateName, version: Option<&str>) -> bool {
     let Some(meta) = read_json::<CrateMetadata>(&slot_dir.join("source.json")) else {
         return false;
     };
-    meta.crate_name.as_deref() == Some(name)
+    meta.crate_name
+        .as_deref()
+        .and_then(|raw| raw.parse::<CrateName>().ok())
+        .is_some_and(|recorded| recorded.same_package(name))
         && version.is_none_or(|v| meta.version.as_deref() == Some(v))
 }
 
@@ -536,5 +558,84 @@ mod tests {
         let msg = format_error_chain(&OuterErr(InnerErr));
         assert!(msg.contains("request failed"), "got: {msg}");
         assert!(msg.contains("caused by: root TLS failure"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn cache_status_and_remove_crate_handle_git_aliases_and_symlinks() {
+        use crate::cache::{DEFAULT_LRU_CAPACITY, write_atomic};
+        use crate::sources::SourceOrigin;
+
+        const MINIMAL: &[u8] = br#"{"root":0,"format_version":61,"index":{"0":{"id":0,"name":"demo","inner":{"module":{"items":[]}}}},"paths":{}}"#;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = DocsCache::new(dir.path().to_path_buf(), DEFAULT_LRU_CAPACITY);
+
+        let git_slot = CacheSlot::git("https://example.com/git-demo.git", "deadbeef1234".into());
+        let git_dir = cache.slot_dir(&git_slot);
+        write_atomic(&git_dir.join("docs.json"), MINIMAL).unwrap();
+        let git_meta = CrateMetadata {
+            crate_name: Some("git-demo".into()),
+            package_name: Some("git-demo".into()),
+            lib_name: None,
+            version: Some("0.1.0+git.deadbeef1234".into()),
+            origin: SourceOrigin::Git {
+                url: "https://example.com/git-demo.git".into(),
+                reference: "HEAD".into(),
+                commit: "deadbeef1234".into(),
+                full_commit: None,
+            },
+            source_path: None,
+        };
+        write_atomic(
+            &git_dir.join("source.json"),
+            &serde_json::to_vec(&git_meta).unwrap(),
+        )
+        .unwrap();
+        let st = cache_status(
+            &cache,
+            CacheStatusParams {
+                crates: Some(vec!["git_demo".into()]),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            st.entries.iter().any(|e| e.name == "git-demo"),
+            "got: {:?}",
+            st.entries
+        );
+        let removed_git = remove_crate(
+            &cache,
+            RemoveCrateParams {
+                crate_name: "git_demo".into(),
+                version: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(removed_git.starts_with("Removed "), "got: {removed_git}");
+        assert!(!git_dir.exists());
+
+        #[cfg(unix)]
+        {
+            let target = tempfile::TempDir::new().unwrap();
+            let marker = target.path().join("keep.txt");
+            fs::write(&marker, "untouched").unwrap();
+            fs::create_dir_all(dir.path().join("crates")).unwrap();
+            let link = dir.path().join("crates/linked-crate");
+            std::os::unix::fs::symlink(target.path(), &link).unwrap();
+            let removed_link = remove_crate(
+                &cache,
+                RemoveCrateParams {
+                    crate_name: "linked_crate".into(),
+                    version: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(removed_link.starts_with("Removed "), "got: {removed_link}");
+            assert!(fs::symlink_metadata(&link).is_err());
+            assert!(marker.is_file(), "symlink target must remain intact");
+        }
     }
 }
