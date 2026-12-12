@@ -27,7 +27,7 @@ use std::time::Duration;
 /// Tagged source selector for `cache_crate`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceParam {
     /// Crates.io crate (docs.rs JSON first, local nightly fallback).
     Registry {
@@ -64,8 +64,10 @@ pub enum SourceParam {
 /// Wire parameters for `cache_crate`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct CacheCrateParams {
     /// Source to load from (`registry`, `git`, or `path`).
+    #[serde(deserialize_with = "deserialize_source")]
     pub source: SourceParam,
     /// Workspace members to cache (package names or relative paths; omit for all library members).
     pub members: Option<Vec<String>>,
@@ -83,6 +85,7 @@ pub struct CacheCrateParams {
 /// Wire parameters for `remove_crate`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct RemoveCrateParams {
     /// Crate name to remove from the cache.
     #[serde(rename = "crate")]
@@ -94,9 +97,21 @@ pub struct RemoveCrateParams {
 /// Wire parameters for `cache_status`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 pub struct CacheStatusParams {
     /// Optional crate name filter.
     pub crates: Option<Vec<String>>,
+}
+
+pub(crate) fn deserialize_source<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
+    T::deserialize(d).map_err(
+        |err| match err.to_string().strip_prefix("unknown field `") {
+            Some(rest) => serde::de::Error::custom(format!("unknown field `source.{rest}")),
+            None => err,
+        },
+    )
 }
 
 /// Validates and parses a wire [`SourceParam`] into a domain [`Source`].
