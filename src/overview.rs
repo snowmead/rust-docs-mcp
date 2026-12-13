@@ -41,7 +41,7 @@ pub struct CrateOverviewParams {
     /// Crate name (for example `"clap"` or `"serde"`).
     #[serde(rename = "crate")]
     pub crate_name: String,
-    /// Exact version (`"4.6.10"`), semver requirement (`"^4"`), or `"latest"` (default: `"latest"`). `"latest"` and requirements read the newest matching version in the cache and ask crates.io only when none is cached; call `cache_crate` with `force: true` to move to the newest release.
+    /// Exact version (`"4.6.10"`), semver requirement (`"^4"`), or `"latest"` (default: `"latest"`). `"latest"` and requirements check crates.io at most once a day per crate and move to a newer matching release when docs.rs serves it, falling back to the newest cached match if crates.io or docs.rs is unavailable; call `cache_crate` with `force: true` to check now.
     pub version: Option<String>,
     /// Sections to include (`"structure"`, `"features"`, `"deps"`, `"tree"`). Defaults to `["structure", "features", "deps"]`.
     pub sections: Option<Vec<OverviewSection>>,
@@ -116,6 +116,7 @@ pub async fn crate_overview(
         features: params.features,
         no_default_features: params.no_default_features,
         all_features: params.all_features,
+        freshness: mcp::FreshnessPolicy::DailyCheck,
     };
     // Feature options select only the docs that `structure` reads, but are still validated.
     let flags = if sections.contains(&OverviewSection::Structure) {

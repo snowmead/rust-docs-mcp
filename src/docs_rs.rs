@@ -1,7 +1,8 @@
 //! crates.io version resolution and docs.rs prebuilt rustdoc JSON fetching.
 
 use crate::cache::{
-    CacheSlot, CachedDocs, DocsCache, VERSION_RESOLUTION_TTL, find_package_cache_dir, write_atomic,
+    CacheSlot, CachedDocs, DocsCache, INDEX_CHECK_INTERVAL, VERSION_RESOLUTION_TTL,
+    find_package_cache_dir, marker_remaining_ttl, write_atomic,
 };
 use crate::domain::{CrateName, CrateVersion, VersionSpec};
 use reqwest::StatusCode;
@@ -17,6 +18,7 @@ const INDEX_BASE_URL: &str = "https://index.crates.io";
 const DOCS_BASE_URL: &str = "https://docs.rs";
 const CRATE_ARCHIVE_BASE_URL: &str = "https://static.crates.io/crates";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const OPTIONAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RUSTDOC_RESPONSE_BYTES: u64 = 512 * 1024 * 1024;
@@ -170,9 +172,11 @@ pub enum SourceError {
 #[derive(Clone)]
 pub struct DocsRsClient {
     client: reqwest::Client,
+    optional_client: reqwest::Client,
     endpoints: Endpoints,
     hops: Arc<StdMutex<HopCache>>,
     failure_ttl: Duration,
+    index_check_interval: Duration,
 }
 
 /// Base URLs that a [`DocsRsClient`] fetches from, without trailing slashes.
@@ -212,17 +216,21 @@ impl DocsRsClient {
             env!("CARGO_PKG_VERSION"),
             env!("CARGO_PKG_REPOSITORY")
         );
-        let client = reqwest::Client::builder()
-            .user_agent(user_agent)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(SourceError::HttpClientInit)?;
+        let build = |connect| {
+            reqwest::Client::builder()
+                .user_agent(&user_agent)
+                .connect_timeout(connect)
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .map_err(SourceError::HttpClientInit)
+        };
         Ok(Self {
-            client,
+            client: build(CONNECT_TIMEOUT)?,
+            optional_client: build(OPTIONAL_CONNECT_TIMEOUT)?,
             endpoints,
             hops: Arc::default(),
             failure_ttl: VERSION_RESOLUTION_TTL,
+            index_check_interval: INDEX_CHECK_INTERVAL,
         })
     }
 
@@ -231,6 +239,20 @@ impl DocsRsClient {
     pub fn with_failure_ttl(mut self, ttl: Duration) -> Self {
         self.failure_ttl = ttl;
         self
+    }
+
+    /// Overrides how often cached crates check crates.io for newer releases (default 24h).
+    #[must_use]
+    pub fn with_index_check_interval(mut self, interval: Duration) -> Self {
+        self.index_check_interval = interval;
+        self
+    }
+
+    /// Returns a clone sharing state that uses the shorter connect timeout for optional upgrades.
+    pub(crate) fn optional(&self) -> Self {
+        let mut copy = self.clone();
+        copy.client = self.optional_client.clone();
+        copy
     }
 
     /// Returns the `.crate` archive download URL for `(name, version)`.
@@ -254,6 +276,109 @@ impl DocsRsClient {
         spec: &VersionSpec,
     ) -> Result<ResolvedCrate, SourceError> {
         let index = self.fetch_sparse_index(name).await?;
+        self.resolve_index(index, spec)
+    }
+
+    /// Resolves `(name, spec)` from a fresh stored index for `Latest`/`Req`, or fetches directly
+    /// for `Exact`. Refetches once if a stored body returns not-found/yanked. Ignores offline.
+    pub(crate) async fn resolve_crate_daily(
+        &self,
+        cache: &DocsCache,
+        name: &CrateName,
+        spec: &VersionSpec,
+    ) -> Result<ResolvedCrate, SourceError> {
+        let dir = match spec {
+            VersionSpec::Exact(_) => None,
+            VersionSpec::Latest | VersionSpec::Req(_) => find_package_cache_dir(cache.root(), name),
+        };
+        if let Some(d) = &dir
+            && let Some(body) = cache.stored_index(d, self.index_check_interval).await
+        {
+            let name = canonical_name_from_index(&body, d);
+            if let Ok(resolved) = self.resolve_index(ResolvedIndex { name, body }, spec) {
+                return Ok(resolved);
+            }
+        }
+        let index = self.fetch_sparse_index(name).await?;
+        if !matches!(spec, VersionSpec::Exact(_)) {
+            let store_dir = dir.as_ref().unwrap_or(&index.name);
+            cache.store_index(store_dir, &index.body).await;
+        }
+        self.resolve_index(index, spec)
+    }
+
+    /// Returns a newer matching release than `cached` from the daily index when an upgrade is due.
+    pub(crate) async fn newer_than_cached(
+        &self,
+        cache: &DocsCache,
+        cached: &ResolvedCrate,
+        spec: &VersionSpec,
+    ) -> Option<ResolvedCrate> {
+        if cache.is_offline(self.failure_ttl) {
+            return None;
+        }
+        let index = match cache
+            .stored_index(&cached.name, self.index_check_interval)
+            .await
+        {
+            Some(body) => ResolvedIndex {
+                name: canonical_name_from_index(&body, &cached.name),
+                body,
+            },
+            None => match self.optional().fetch_sparse_index(&cached.name).await {
+                Ok(index) => {
+                    cache.store_index(&cached.name, &index.body).await;
+                    index
+                }
+                Err(err) => {
+                    tracing::debug!("daily index check {}: {err}", cached.name);
+                    cache.mark_offline().await;
+                    let until = Instant::now() + self.failure_ttl;
+                    self.put_deps(cached.clone(), CachedDeps::Unavailable(until));
+                    return None;
+                }
+            },
+        };
+        let version = resolve_from_index_lines(&index.body, spec, &index.name).ok()?;
+        if version <= cached.version {
+            return None;
+        }
+        let slot = CacheSlot::registry(cached.name.clone(), version.clone());
+        let no_docs = cache.slot_dir(&slot).join(NO_DOCS_FILE);
+        if marker_remaining_ttl(&no_docs, self.failure_ttl).is_some() {
+            return None;
+        }
+        if let Some(raw) = find_index_line(&index.body, &version) {
+            let (name, version) = (cached.name.clone(), version.clone());
+            self.put_deps(
+                ResolvedCrate { name, version },
+                CachedDeps::Pending(raw.to_owned()),
+            );
+        }
+        let name = index.name;
+        Some(ResolvedCrate { name, version })
+    }
+
+    /// Marks the cache offline on transport outages or writes `no-docs` on other upgrade failures.
+    pub(crate) async fn note_upgrade_failure(
+        &self,
+        cache: &DocsCache,
+        slot: &CacheSlot,
+        err: Option<&SourceError>,
+    ) {
+        match err.map(classify_source_error) {
+            Some(DepFailure::Transport) => cache.mark_offline().await,
+            Some(DepFailure::NoDocs(_) | DepFailure::Other) | None => {
+                write_slot_file(cache, slot, SlotFile::NoDocs).await;
+            }
+        }
+    }
+
+    fn resolve_index(
+        &self,
+        index: ResolvedIndex,
+        spec: &VersionSpec,
+    ) -> Result<ResolvedCrate, SourceError> {
         let version = resolve_from_index_lines(&index.body, spec, &index.name)?;
         let name = index.name;
         let resolved = ResolvedCrate { name, version };
@@ -307,24 +432,25 @@ impl DocsRsClient {
     async fn load_deps(&self, cache: &DocsCache, p: &ResolvedCrate, walk: &mut HopWalk) -> Deps {
         let cached = self.hop_cache().deps.get(p).cloned();
         match cached {
-            Some(CachedDeps::Cached(deps)) => Deps::Ready(deps),
-            Some(CachedDeps::Unavailable(u)) if Instant::now() < u => Deps::FailedRecently,
-            Some(CachedDeps::Pending(raw)) => self.save_deps(cache, p, Some(raw)).await,
-            Some(CachedDeps::Unavailable(_)) | None => {
-                let slot = CacheSlot::registry(p.name.clone(), p.version.clone());
-                let path = cache.slot_dir(&slot).join(DEPS_FILE);
-                if let Ok(Ok(raw)) =
-                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await
-                    && let Some(deps) = parse_deps_line(&raw)
-                {
-                    self.put_deps(p.clone(), CachedDeps::Cached(deps.clone()));
-                    return Deps::Ready(deps);
-                }
-                match walk.mode {
-                    HopMode::Online => self.fetch_deps(cache, p, walk).await,
-                    HopMode::CacheOnly => Deps::FailedRecently,
-                }
-            }
+            Some(CachedDeps::Cached(deps)) => return Deps::Ready(deps),
+            Some(CachedDeps::Pending(raw)) => return self.save_deps(cache, p, Some(raw)).await,
+            Some(CachedDeps::Unavailable(_)) | None => {}
+        }
+        let slot = CacheSlot::registry(p.name.clone(), p.version.clone());
+        let path = cache.slot_dir(&slot).join(DEPS_FILE);
+        if let Ok(Ok(raw)) =
+            tokio::task::spawn_blocking(move || std::fs::read_to_string(&path)).await
+            && let Some(deps) = parse_deps_line(&raw)
+        {
+            self.put_deps(p.clone(), CachedDeps::Cached(deps.clone()));
+            return Deps::Ready(deps);
+        }
+        if matches!(cached, Some(CachedDeps::Unavailable(u)) if Instant::now() < u) {
+            return Deps::FailedRecently;
+        }
+        match walk.mode {
+            HopMode::Online => self.fetch_deps(cache, p, walk).await,
+            HopMode::CacheOnly => Deps::FailedRecently,
         }
     }
 
@@ -386,7 +512,7 @@ impl DocsRsClient {
                 }
             }
             let p = dir.join(newest?.to_string()).join(NO_DOCS_FILE);
-            ttl.checked_sub(std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok()?)
+            marker_remaining_ttl(&p, ttl)
         })
         .await
         {
@@ -478,6 +604,7 @@ impl DocsRsClient {
         max_bytes: u64,
         on_status: impl FnOnce(StatusCode) -> Option<SourceError>,
     ) -> Result<Vec<u8>, SourceError> {
+        tracing::debug!("GET {url}");
         let mut resp =
             self.client
                 .get(&url)
@@ -550,6 +677,15 @@ struct SparseIndexEntry {
     cksum: Option<String>,
     #[serde(default)]
     deps: Vec<RegistryDep>,
+}
+
+/// Returns `true` when `body`'s first and last non-empty lines parse as sparse-index entries.
+pub(crate) fn has_valid_index_entry(body: &str) -> bool {
+    let parses = |l: &str| {
+        serde_json::from_str::<SparseIndexEntry>(l).is_ok_and(|e| Version::parse(&e.vers).is_ok())
+    };
+    let mut lines = body.lines().filter(|l| !l.trim().is_empty());
+    lines.next().is_some_and(parses) && lines.next_back().is_none_or(parses)
 }
 
 /// Extracts the canonical package name from sparse index lines, falling back to `matched`

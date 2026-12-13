@@ -120,10 +120,13 @@ get_item / search_items / crate_overview
   error ──▶ run cache_crate ──▶ local nightly `cargo rustdoc` ──▶ cache
 ```
 
-- **Versions.** `latest` and semver requirements read the newest matching
-  version in the cache. If none is cached, the crates.io sparse index picks an
-  exact, non-yanked release, and the server keeps that answer for five
-  minutes. To move to a newer release, call `cache_crate` with `force: true`.
+- **Versions.** `latest` and semver requirements check the crates.io sparse
+  index at most once a day per crate and move to a newer matching, non-yanked
+  release when docs.rs serves it. Within the day, reads resolve from the stored
+  index and use cached docs without hitting the network. If crates.io or
+  docs.rs is unavailable, reads answer from the newest cached match and retry
+  after five minutes. To check immediately (which also re-downloads the docs
+  even when nothing is newer), call `cache_crate` with `force: true`.
 - **docs.rs first.** docs.rs serves prebuilt rustdoc JSON for releases it
   built since 2025-05-23. A download needs no Rust toolchain.
 - **Local build as the fallback.** `cache_crate` builds the docs with nightly
